@@ -1,5 +1,1 @@
 blank_issues_enabled: false
-contact_links:
-  - name: Ошибка внутри планетарного боя
-    url: https://github.com/OpenRangers/MatrixNet/issues/new/choose
-    about: Роботы, карта и сам бой — это отдельный проект MatrixNet
