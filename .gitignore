@@ -1,0 +1,7 @@
+/target/
+*.sav
+*.mvsave
+*.mvsave.gz
+*.pkg
+*.log
+*.key

@@ -1,0 +1,13 @@
+[package]
+name = "mv-film"
+description = "Multiverse: плёнка дня — запись движения объектов звезды и событий; пишет мир, проигрывает клиент"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

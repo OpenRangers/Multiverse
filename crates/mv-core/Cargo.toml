@@ -1,0 +1,13 @@
+[package]
+name = "mv-core"
+description = "Multiverse: общие типы — ID и хранилища, ГПСЧ"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

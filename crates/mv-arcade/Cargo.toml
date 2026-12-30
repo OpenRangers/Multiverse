@@ -1,0 +1,15 @@
+[package]
+name = "mv-arcade"
+description = "Multiverse: аркадные бои из главного меню — карта арены, шар, бой"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2.workspace = true
+libm.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

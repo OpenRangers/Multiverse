@@ -1,0 +1,19 @@
+[package]
+name = "mv-proto"
+description = "Multiverse: протокол клиент-сервер — кадры, сообщения, снимки (без зависимости от мира)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mv-core.workspace = true
+mv-film.workspace = true
+serde.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+ed25519-dalek.workspace = true
+
+[lints]
+workspace = true

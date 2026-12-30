@@ -1,0 +1,16 @@
+[package]
+name = "mv-gen"
+description = "Multiverse: генератор новой игры"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon = "1.11"
+mv-core.workspace = true
+mv-data.workspace = true
+mv-world.workspace = true
+
+[lints]
+workspace = true

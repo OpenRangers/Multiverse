@@ -1,0 +1,66 @@
+name: Ошибка
+description: Что-то работает не так, как должно
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что пишете. English is fine too.
+        Всё, что вы приложите, увидят все. В журнале и сохранениях бывают имена игроков, IP-адреса и имя пользователя Windows: просмотрите их перед отправкой.
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что вы сделали, что увидели и чего ждали.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      placeholder: |
+        1. Загрузить сохранение…
+        2. Сесть на планету…
+        3. Нажать…
+  - type: input
+    id: version
+    attributes:
+      label: Версия
+      description: Номер — в правом нижнем углу главного меню. Собирали сами — укажите коммит.
+      placeholder: v2.0.8
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Как играли
+      options:
+        - Один
+        - С друзьями, партия на моём компьютере
+        - С друзьями, партия на чужом компьютере
+        - На сервере
+        - Это ошибка сервера или сборки
+    validations:
+      required: true
+  - type: dropdown
+    id: game
+    attributes:
+      label: Чья у вас игра
+      options:
+        - Steam
+        - GOG
+        - Другая
+    validations:
+      required: true
+  - type: input
+    id: mods
+    attributes:
+      label: Моды
+      description: Какие моды были включены. Без модов — оставьте пустым.
+  - type: textarea
+    id: files
+    attributes:
+      label: Снимок экрана, журнал, сохранение
+      description: |
+        Перетащите файлы сюда. Журнал последнего запуска — `Документы\Multiverse\mv-client.log`, заберите его до следующего запуска.
+        Сохранение упакуйте в zip. Файлы самой игры не прикладывайте.

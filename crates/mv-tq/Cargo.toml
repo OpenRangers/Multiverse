@@ -1,0 +1,16 @@
+[package]
+name = "mv-tq"
+description = "Multiverse: текстовые квесты .qmm — формат, язык выражений, исполнение"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mv-core.workspace = true
+serde.workspace = true
+mv-data.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

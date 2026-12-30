@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+mv-arcade = { path = "crates/mv-arcade" }
+mv-core = { path = "crates/mv-core" }
+mv-data = { path = "crates/mv-data" }
+mv-media = { path = "crates/mv-media" }
+mv-film = { path = "crates/mv-film" }
+mv-world = { path = "crates/mv-world" }
+mv-proto = { path = "crates/mv-proto" }
+mv-script = { path = "crates/mv-script" }
+mv-tq = { path = "crates/mv-tq" }
+mv-gen = { path = "crates/mv-gen" }
+mv-server = { path = "crates/mv-server" }
+
+anyhow = "1"
+thiserror = "2"
+memmap2 = "0.9"
+flate2 = "1"
+libm = "0.2"
+encoding_rs = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+glam = "0.30"
+ed25519-dalek = "2"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace.lints.clippy]
+collapsible_if = "allow"
+collapsible_else_if = "allow"

@@ -1,0 +1,40 @@
+[package]
+name = "mv-server"
+description = "Multiverse: выделенный сервер партии"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mv-server"
+path = "src/main.rs"
+
+[dependencies]
+mv-world.workspace = true
+mv-core.workspace = true
+mv-data.workspace = true
+mv-script.workspace = true
+flate2.workspace = true
+mv-tq.workspace = true
+mv-gen.workspace = true
+mv-film.workspace = true
+mv-arcade.workspace = true
+mv-media.workspace = true
+mv-proto.workspace = true
+tokio.workspace = true
+socket2 = "0.6"
+rayon = "1.11"
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[lints]
+workspace = true

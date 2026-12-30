@@ -1,0 +1,20 @@
+[package]
+name = "mv-script"
+description = "Multiverse: скрипты .scr — разбор файла, ядро языка, состояние скриптов (без ввода-вывода)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
+[target.'cfg(not(windows))'.dependencies]
+encoding_rs.workspace = true
+
+[lints]
+workspace = true

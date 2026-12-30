@@ -1,0 +1,28 @@
+name: Предложение
+description: Чего не хватает или что сделать удобнее
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Что сейчас неудобно
+      description: Опишите случай из игры. English is fine too.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как хотелось бы
+    validations:
+      required: true
+  - type: dropdown
+    id: vanilla
+    attributes:
+      label: Как это в обычной игре
+      description: По умолчанию мы повторяем обычную игру, а отличия делаем настройкой.
+      options:
+        - Так и есть в обычной игре, а здесь нет
+        - В обычной игре этого нет
+        - Не знаю
+    validations:
+      required: true
