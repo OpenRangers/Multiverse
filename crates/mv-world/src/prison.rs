@@ -382,7 +382,7 @@ impl World {
     /// Шаги ареста: флаг «в тюрьме»; победы в системе «обычные» и «пираты» := 0; отношения — у пиратской
     /// планеты главная пиратская (нет — эта) `+80`, иначе эта `+80`, массовое «не ниже 20» по коалиции галактики (запись
     /// прямо, событие `[1, 20, 31]`) и `+30` коалиции созвездия игрока правилом; военные и пираты клана звезды игрока,
-    /// у кого враг — игрок: враг := нет, приказ на игрока — снят.
+    /// у кого враг — игрок: враг := нет, приказ на игрока — снят, кроме корабля с абсолютным приказом скрипта.
     pub(crate) fn prison_arrest(&mut self, sid: ShipId, planet: PlanetId) {
         let Some(s) = self.ships.get_mut(&sid) else {
             return;
@@ -433,7 +433,8 @@ impl World {
                 || (x.look.label == crate::ai::view::LABEL_PIRATE && x.look.pirate_kind != 0);
             if guard && x.ai.enemy == sid {
                 x.ai.enemy = 0;
-                if aims_at(&x.order, sid) {
+                // Приказ под замком скрипта остаётся, как и при задержании NPC ([`Arrest::forgive`]).
+                if x.ai.script_absolute == 0 && aims_at(&x.order, sid) {
                     x.order.clear();
                     x.ai.absolute = false;
                 }

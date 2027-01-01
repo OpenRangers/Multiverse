@@ -518,7 +518,7 @@ impl World {
         let scripted: Vec<ShipId> = self
             .ships
             .values()
-            .filter(|s| super::special::under_script(self, s))
+            .filter(|s| self.script_led(s))
             .map(|s| s.id)
             .collect();
         for s in self.ships.values_mut() {

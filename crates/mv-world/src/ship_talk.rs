@@ -255,6 +255,9 @@ pub enum ShipAct {
     Exchange,
     ExchangeYes,
     ExchangeNo,
+    /// Помириться с другим игроком после случайного выстрела: предложить, согласиться.
+    Peace,
+    PeaceYes,
     /// Серая строка быстрого выхода (`AddDialogBlock` режима 1): без действия, но «закрыть» доступна.
     BlockedExit,
 }
@@ -709,8 +712,10 @@ impl World {
         let peer = self.player_of(k);
         // Террон «у звезды» — щелчком по ней: он в гипере на месте, а запреты разговора не проверяются.
         let at_star = !me.hyper && self.star_terron(me.star) == Some(k);
-        // Корабль «без разговора» или общий запрет игрока.
-        if !at_star && (x.ai.no_talk || me.ai.talk_closed) {
+        // Корабль «без разговора» или общий запрет игрока. Напарника зовут и щелчком по значку, где
+        // запреты не проверяются, а команда та же, — его щелчок по кораблю проверяет клиент.
+        let mate = x.ai.partner == sid;
+        if !at_star && !mate && (x.ai.no_talk || me.ai.talk_closed) {
             return Err(Reject::TalkImpossible);
         }
         if x.is_station() {
@@ -733,6 +738,10 @@ impl World {
             } else {
                 Reject::OutOfRange
             });
+        }
+        // Доминатор под программой «отключение» не отвечает.
+        if crate::dom_program::program_on(x) == Some(11) {
+            return Err(Reject::TalkImpossible);
         }
         if let Some(other) = peer {
             if self.ship_talking(player) {
@@ -990,13 +999,6 @@ impl World {
                 .replace("<FullShipBad>", &yellow(&full));
         }
         t
-    }
-
-    /// Имя цели в ответе игрока без цвета, со ссылкой-значком, если цель в звезде игрока.
-    pub(crate) fn target_link(&self, me: &Ship, t: ShipId) -> String {
-        self.ships.get(&t).map_or_else(String::new, |x| {
-            format!("{}{}", x.name, crate::talk::ship_link(me, x))
-        })
     }
 
     /// Реплика корабля `k` по ключу `Talk.*` с подстановками (`<TalkShip>` — игрок).
@@ -1333,16 +1335,20 @@ impl World {
         let mut messages = Vec::new();
         let v = View::new(self);
         for p in self.players.values().filter(|p| ready(p)) {
-            let Some(me) = v.ship(p.ship).filter(|s| s.star == star && v.in_space(s)) else {
+            // Запрет разговора у корабля игрока или у говорящего — реплики нет, счётчик не тронут.
+            let Some(me) =
+                (v.ship(p.ship)).filter(|s| s.star == star && v.in_space(s) && !s.ai.no_talk)
+            else {
                 continue;
             };
             for &id in v.ships_in(star) {
                 let Some(k) = v.ship(id) else { continue };
                 if !ordinary(k)
+                    || k.ai.no_talk
                     || k.order.kind == OrderKind::None
                     || !v.in_space(k)
                     || (k.seed.wrapping_mul(self.day) as i32) % 7 != 0
-                    || crate::path::dist((k.x, k.y), (me.x, me.y)) > v.radar_range(k)
+                    || crate::path::dist((k.x, k.y), (me.x, me.y)) >= self.radar_dist(k)
                     || self.ai.groups.iter().any(|g| g.ships.contains(&id))
                     || self.ai.script_ships.iter().any(|b| b.ship == id)
                     || self.script_state_order(id).is_some()
@@ -2259,10 +2265,13 @@ impl World {
             }
         }
         for t in targets {
+            let x = &self.ships[&t];
+            // Полное имя цели, значок — после всей строки, за знаками препинания.
+            let text = self
+                .player_says(me, k, "Talk.Attack.PlayerSend")
+                .replace("<Target>", &self.card_name(x));
             out.push(ShipLine {
-                text: self
-                    .player_says(me, k, "Talk.Attack.PlayerSend")
-                    .replace("<Target>", &self.target_link(me, t)),
+                text: text + &crate::talk::ship_link(me, x),
                 act: ShipAct::Attack(t),
             });
         }
@@ -2333,10 +2342,7 @@ impl World {
                 self.ship_talk_end(player);
                 return Ok(());
             }
-            ShipAct::Cancel => {
-                let g = self.ship_greeting(me, k);
-                Some(self.ship_menu3(me, k, g, true))
-            }
+            ShipAct::Cancel => Some(self.greet_menu(me, k)),
             ShipAct::Inject(i) => {
                 self.with_talk_code(TalkCode::Space, |w| w.ship_inject(me, k, &i, &talk))
             }
@@ -2348,22 +2354,18 @@ impl World {
             }
             ShipAct::Truce => Some(self.truce_open(me, k)),
             ShipAct::TruceSum => Some(self.truce_sum(me, k, talk.money)),
-            ShipAct::TruceLess => {
-                self.truce_activity(me, k, false);
-                Some(
-                    self.truce_bargain(
-                        me,
-                        k,
-                        (talk.money / self.rules.balance.bargaining.bargain)
-                            .max(self.rules.balance.bargaining.truce_min),
-                    ),
-                )
-            }
+            ShipAct::TruceLess => Some(
+                self.truce_show(
+                    me,
+                    k,
+                    (talk.money / self.rules.balance.bargaining.bargain)
+                        .max(self.rules.balance.bargaining.truce_min),
+                ),
+            ),
             ShipAct::TruceMore => {
-                self.truce_activity(me, k, false);
                 let cap = self.ships[&me].ai.money;
                 Some(
-                    self.truce_bargain(
+                    self.truce_show(
                         me,
                         k,
                         talk.money
@@ -2375,10 +2377,10 @@ impl World {
             ShipAct::Pay => Some(self.pay_open(me, k)),
             ShipAct::PaySum => Some(self.pay_sum(me, k, talk.money)),
             ShipAct::PayLess => {
-                Some(self.pay_bargain(me, k, talk.money / self.rules.balance.bargaining.bargain))
+                Some(self.pay_show(me, k, talk.money / self.rules.balance.bargaining.bargain))
             }
             ShipAct::PayMore => Some(
-                self.pay_bargain(
+                self.pay_show(
                     me,
                     k,
                     talk.money
@@ -2417,10 +2419,30 @@ impl World {
         Ok(())
     }
 
-    /// Текст корабля по ключу и меню под ним.
-    pub(crate) fn say_menu(&self, me: ShipId, k: ShipId, key: &str) -> ShipTalk {
+    /// Возврат в меню с ответом корабля `text`: третий блок скриптов «с сохранением текста» —
+    /// строки вставок есть, замена приветствия вытесняет ответ.
+    pub(crate) fn answer_menu(&mut self, me: ShipId, k: ShipId, text: String) -> ShipTalk {
+        self.ship_menu3(me, k, text, true)
+    }
+
+    /// То же с текстом корабля по ключу.
+    pub(crate) fn say_menu(&mut self, me: ShipId, k: ShipId, key: &str) -> ShipTalk {
         let text = self.ship_says(&self.ships[&me], &self.ships[&k], key);
-        self.talk_menu(me, k, text)
+        self.answer_menu(me, k, text)
+    }
+
+    fn refuse_menu(&mut self, me: ShipId, k: ShipId, key: &str) -> ShipTalk {
+        let text = self.ship_says(&self.ships[&me], &self.ships[&k], key);
+        ShipTalk {
+            text: text.clone(),
+            ..self.answer_menu(me, k, text)
+        }
+    }
+
+    /// Возврат к приветствию (там же): приветствие заново, третий блок — как при входе, со всеми текстами вставок.
+    pub(crate) fn greet_menu(&mut self, me: ShipId, k: ShipId) -> ShipTalk {
+        let text = self.ship_greeting(me, k);
+        self.ship_menu3(me, k, text, false)
     }
 
     /// Текст корабля по ключу и одна строка «выход».
@@ -2441,23 +2463,33 @@ impl World {
         }
     }
 
-    /// «Уже договорились»: у игрока перемирие с кораблём, или корабль отдавал игроку груз (флаг договора),
-    /// или игрок вытряс из него деньги или груз меньше 30 суток назад.
-    fn pact(&self, me: ShipId, k: ShipId) -> bool {
+    /// У игрока перемирие с кораблём.
+    fn truced(&self, me: ShipId, k: ShipId) -> bool {
         self.ships.get(&me).is_some_and(|s| s.ai.truce == k)
-            || self
+    }
+
+    /// Игрок вытряс из корабля деньги или груз меньше 30 суток назад (там же, 3).
+    fn extorted_lately(&self, me: ShipId, k: ShipId) -> bool {
+        // При импорте .sav есть только дата у корабля. Для совместной
+        // партии с уже известным получателем храним договор по паре.
+        (!self.talk_pacts.iter().any(|p| p.ship == k)
+            && self
                 .ships
                 .get(&k)
-                .is_some_and(|s| me != 0 && s.ai.cargo_pact == me)
-            // При импорте .sav есть только дата у корабля. Для совместной
-            // партии с уже известным получателем храним договор по паре.
-            || (!self.talk_pacts.iter().any(|p| p.ship == k)
-                && self.ships.get(&k).is_some_and(|s| !crate::hail::tribute_ready(self, s)))
+                .is_some_and(|s| !crate::hail::tribute_ready(self, s)))
             || self.talk_pacts.iter().any(|p| {
                 p.ship == k
                     && p.player == me
                     && self.day.saturating_sub(p.day) < self.rules.balance.bargaining.pact_days
             })
+    }
+
+    /// «Уже договорились» в самом ответе корабля — все три условия: ещё и флаг «договор» (корабль отдавал игроку
+    /// груз). Вход в торг и его показ смотрят меньше: «мир» — перемирие, «плати» — перемирие или 30 суток.
+    fn pact(&self, me: ShipId, k: ShipId) -> bool {
+        self.truced(me, k)
+            || (self.ships.get(&k)).is_some_and(|s| me != 0 && s.ai.cargo_pact == me)
+            || self.extorted_lately(me, k)
     }
 
     /// «День вымогательства игрока» у корабля := сегодня.
@@ -2707,14 +2739,18 @@ impl World {
         World::truce_answer(&View::new(self), &self.ships[&me], &self.ships[&k], m).0
     }
 
-    /// Ответ `k` на «мир» с суммой `m` в разговоре: пересчёт страха остаётся у корабля и при отказе.
-    fn truce_reply(&mut self, me: ShipId, k: ShipId, m: u32) -> bool {
+    /// Ответ `k` на «мир» с суммой `m` в разговоре: пересчёт страха остаётся у корабля и при отказе; `None` —
+    /// «уже договорились», страх не пересчитывается.
+    fn truce_reply(&mut self, me: ShipId, k: ShipId, m: u32) -> Option<bool> {
+        if self.pact(me, k) {
+            return None;
+        }
         let (yes, recount) =
             World::truce_answer(&View::new(self), &self.ships[&me], &self.ships[&k], m);
         if let (Some(r), Some(s)) = (recount, self.ships.get_mut(&k)) {
             r.apply(s);
         }
-        yes
+        Some(yes)
     }
 
     /// Страх собеседника `k` пересчитан в разговоре: новый враг, давление
@@ -2808,7 +2844,7 @@ impl World {
     }
 
     /// Согласие `k` на «мир» с `me` за `sum`: у пирата —
-    /// добавки пирата ([`Self::pirate_extras`]), затем деньги `me → k` и перемирие `k` с `me`; у военного — деньги,
+    /// добавки пирата ([`Self::pirate_extras`]), у рейнджера клана — очки, затем деньги `me → k` и перемирие `k` с `me`; у военного — деньги,
     /// перемирие, затем добавки военного ([`Self::military_extras`]); у прочих — деньги и перемирие. `pay` — снять сумму
     /// с `me` (у NPC-предлагающего выкуп она уже снята в его решении); `rerun` — сутки заново у военного, который
     /// следовал за `me` (между сутками — да, внутри применения решений звезды — нет).
@@ -2818,6 +2854,9 @@ impl World {
         };
         if label == LABEL_PIRATE {
             self.pirate_extras(me, k);
+        }
+        if label == LABEL_RANGER {
+            self.clan_ranger_points(me, k);
         }
         if pay && let Some(i) = self.ships.get_mut(&me) {
             i.ai.money = i.ai.money.saturating_sub(sum);
@@ -2834,18 +2873,29 @@ impl World {
         }
     }
 
-    /// «Мир за деньги»: уже договорились — только «выход»; отказ по принадлежности — меню; проба даром —
-    /// перемирие сразу; иначе торг с суммой `min(деньги, ДБ(3) игрока)`.
+    /// «Мир за деньги»: торг с суммой `min(деньги, ДБ(3) игрока)`.
     fn truce_open(&mut self, me: ShipId, k: ShipId) -> ShipTalk {
+        let i = &self.ships[&me];
+        let start = f64::from(i.ai.money).min(crate::ai::extort::wealth_share(
+            &self.rules.balance.factors,
+            self.ship_wealth(i),
+            3,
+        ));
+        self.truce_show(me, k, start as u32)
+    }
+
+    /// Показ торга «мира» с суммой `sum` — вход, «меньше», «больше»: перемирие уже есть — только
+    /// «выход»; отказ по принадлежности — меню; проба даром — перемирие сразу; иначе торг.
+    fn truce_show(&mut self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
         let (i, s) = (&self.ships[&me], &self.ships[&k]);
-        if self.pact(me, k) {
+        if self.truced(me, k) {
             let t = self.ship_says(i, s, "Talk.Truce.WeAlreadyHavePact");
             return self.say_exit(me, k, t);
         }
         if let Some(key) = self.truce_refusal(i, s) {
-            return self.say_menu(me, k, key);
+            return self.refuse_menu(me, k, key);
         }
-        let agrees = self.truce_reply(me, k, 0);
+        let agrees = self.truce_reply(me, k, 0) == Some(true);
         self.truce_activity(me, k, agrees);
         if agrees {
             self.truce_deal(me, k, 0, true, true);
@@ -2856,13 +2906,7 @@ impl World {
             );
             return self.say_exit(me, k, t);
         }
-        let i = &self.ships[&me];
-        let start = f64::from(i.ai.money).min(crate::ai::extort::wealth_share(
-            &self.rules.balance.factors,
-            self.ship_wealth(i),
-            3,
-        ));
-        self.truce_bargain(me, k, start as u32)
+        self.truce_bargain(me, k, sum)
     }
 
     fn truce_bargain(&self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
@@ -2903,10 +2947,12 @@ impl World {
     fn truce_sum(&mut self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
         let kind = crate::hail::sender_kind(&self.ships[&k]);
         let sum = sum.min(self.ships[&me].ai.money);
-        let agrees = self.truce_reply(me, k, sum);
-        self.truce_activity(me, k, agrees);
-        if !agrees {
-            return self.say_menu(me, k, &format!("Talk.Truce.{kind}No"));
+        let reply = self.truce_reply(me, k, sum);
+        self.truce_activity(me, k, reply == Some(true));
+        match reply {
+            None => return self.say_menu(me, k, "Talk.Truce.WeAlreadyHavePact"),
+            Some(false) => return self.say_menu(me, k, &format!("Talk.Truce.{kind}No")),
+            Some(true) => {}
         }
         self.truce_deal(me, k, sum, true, true);
         let t = self.ship_says(
@@ -2915,6 +2961,23 @@ impl World {
             &format!("Talk.Truce.{kind}Ok"),
         );
         self.say_exit(me, k, t)
+    }
+
+    /// Рейнджер `k` владельца 7, согласившийся на «мир» с `me`, — пиратские очки: платит рейнджер или игрок — 2, транспорт
+    /// — 1, прочие — 0.
+    fn clan_ranger_points(&mut self, me: ShipId, k: ShipId) {
+        let rates = &self.rules.balance.extortion_rates;
+        let points = match self.ships.get(&me) {
+            Some(i) if i.player.is_some() || i.look.label == LABEL_RANGER => rates.ranger_points,
+            Some(i) if i.look.label == LABEL_TRANSPORT => rates.trader_points,
+            _ => 0,
+        };
+        if points > 0
+            && let Some(s) = self.ships.get_mut(&k)
+            && s.owner == OWNER_PIRATES
+        {
+            self.rules.balance.rank.add_pirate_points(s, points);
+        }
     }
 
     /// Добавки согласия пирата `k` на «мир» с `me`, по порядку: `me` больше не
@@ -3073,11 +3136,12 @@ impl World {
         })
     }
 
-    /// Отказы «плати» до торга: ключ отказа или `None`.
+    /// Отказы «плати» до торга: ключ отказа или `None`. Военный — как все, только «может оторваться» у
+    /// него не проверяется.
     fn pay_refusal(&self, me: ShipId, k: ShipId) -> Option<String> {
         let (i, s) = (&self.ships[&me], &self.ships[&k]);
         let kind = crate::hail::sender_kind(s);
-        if self.pact(me, k) {
+        if self.truced(me, k) || self.extorted_lately(me, k) {
             return Some("Talk.Money.WeAlreadyHavePact".into());
         }
         let v = View::new(self);
@@ -3087,21 +3151,27 @@ impl World {
             .filter_map(|id| self.ships.get(&id));
         let accepts =
             accepts_ransom(&v, s, i) || mates.into_iter().any(|m| accepts_ransom(&v, s, m));
-        if s.look.label == LABEL_MILITARY || !accepts {
+        if !accepts {
             return Some(format!("Talk.Money.{kind}No"));
         }
-        crate::ai::extort::can_hide(&v, &self.with_shown_path(s), i)
-            .then(|| format!("Talk.Money.{kind}LongDistance"))
+        (s.look.label != LABEL_MILITARY
+            && crate::ai::extort::can_hide(&v, &self.with_shown_path(s), i))
+        .then(|| format!("Talk.Money.{kind}LongDistance"))
     }
 
-    /// «Плати»: отказ — обида и меню; иначе торг с суммой `(ДБ(3) корабля + ДБ(3) игрока) div 2`.
+    /// «Плати»: торг с суммой `(ДБ(3) корабля + ДБ(3) игрока) div 2`.
     fn pay_open(&mut self, me: ShipId, k: ShipId) -> ShipTalk {
+        let both = self.pay_base(me, k);
+        self.pay_show(me, k, (both / self.rules.balance.bargaining.pay_div) as u32)
+    }
+
+    /// Показ торга «плати» с суммой `sum` — вход, «меньше», «больше»: отказ — обида и меню; иначе торг.
+    fn pay_show(&mut self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
         if let Some(key) = self.pay_refusal(me, k) {
             self.offend(me, k);
             return self.say_menu(me, k, &key);
         }
-        let both = self.pay_base(me, k);
-        self.pay_bargain(me, k, (both / self.rules.balance.bargaining.pay_div) as u32)
+        self.pay_bargain(me, k, sum)
     }
 
     /// `ДБ(3)` корабля + `ДБ(3)` игрока.
@@ -3146,10 +3216,11 @@ impl World {
         }
     }
 
-    /// Требование `sum`: обида, затем уже договорились, отказы и платёж; затем текст и меню.
+    /// Требование `sum`: обида, затем уже договорились, отказы и платёж; затем текст и меню. Военный «уже договорились» на деньги и груз не
+    /// отвечает — всегда отказ.
     fn pay_sum(&mut self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
         self.offend(me, k);
-        if self.pact(me, k) {
+        if self.ships[&k].look.label != LABEL_MILITARY && self.pact(me, k) {
             let key = if self.ships[&k].look.label == LABEL_RANGER {
                 "Talk.Truce.WeAlreadyHavePact"
             } else {
@@ -3164,7 +3235,7 @@ impl World {
     /// текст и меню; иначе ответ корабля.
     fn goods_open(&mut self, me: ShipId, k: ShipId) -> ShipTalk {
         self.offend(me, k);
-        if self.pact(me, k) {
+        if self.ships[&k].look.label != LABEL_MILITARY && self.pact(me, k) {
             return self.say_menu(me, k, "Talk.Goods.WeAlreadyHavePact");
         }
         self.demand(me, k, true, 0)
@@ -3239,8 +3310,7 @@ impl World {
             x.star == self.ships[&k].star && in_open_space(x) && !matches!(x.ai.target_limit, 1 | 2)
         });
         if !there {
-            let g = self.ship_greeting(me, k);
-            return self.talk_menu(me, k, g);
+            return self.greet_menu(me, k);
         }
         // Страх пересчитан, цель — не цель приказа собеседника: только «выход», ни обиды цели,
         // ни активности.
@@ -3298,33 +3368,37 @@ impl World {
         let afraid = self.recount_fear(k);
         let partner = self.ships[&k].ai.partner == me;
         if afraid && !partner {
-            return self.say_menu(me, k, "Talk.Attack.ComputerInFear");
+            return self.refuse_menu(me, k, "Talk.Attack.ComputerInFear");
         }
         if self.is_my_drone(me, k) {
             return self.drone_together(me, k);
         }
         let (i, s) = (&self.ships[&me], &self.ships[&k]);
         let v = View::new(self);
-        let kind = crate::hail::sender_kind(s);
-        if s.look.label == LABEL_DOMINATOR || relation(&v, s, i) < 30 {
-            return self.say_menu(me, k, &format!("Talk.Attack.{kind}Suspect"));
-        }
-        let busy = || self.say_menu(me, k, &format!("Talk.Attack.{kind}HaveBusiness"));
-        if !partner && s.look.label != LABEL_MILITARY && help::pinned(s) {
-            return busy();
-        }
         let target = ordered_ship(s).and_then(|id| self.ships.get(&id));
-        let text = if let Some(e) = target {
-            if level(relation(&v, s, e)) != 0
-                || matches!(e.ai.target_limit, 1 | 2)
-                || self.ship_aimable(i, e.id).is_err()
-            {
-                return busy();
-            }
-            self.ship_says(i, s, "Talk.Attack.ComputerReadyAttack")
-                .replace("<Target>", &yellow(&e.name))
+        let refused = if s.look.label == LABEL_DOMINATOR || relation(&v, s, i) < 30 {
+            Some("Suspect")
+        } else if (!partner && s.look.label != LABEL_MILITARY && help::pinned(s))
+            || target.is_some_and(|e| {
+                level(relation(&v, s, e)) != 0
+                    || matches!(e.ai.target_limit, 1 | 2)
+                    || self.ship_aimable(i, e.id).is_err()
+            })
+        {
+            Some("HaveBusiness")
         } else {
-            self.ship_says(i, s, "Talk.Attack.ComputerAsk")
+            None
+        };
+        if let Some(why) = refused {
+            let key = format!("Talk.Attack.{}{why}", crate::hail::sender_kind(s));
+            return self.refuse_menu(me, k, &key);
+        }
+        // Полное имя цели со ссылкой.
+        let text = match target {
+            Some(e) => self
+                .ship_says(i, s, "Talk.Attack.ComputerReadyAttack")
+                .replace("<Target>", &yellow(&self.full_ship_link(i, e))),
+            None => self.ship_says(i, s, "Talk.Attack.ComputerAsk"),
         };
         let mut list = self.radar_ships(i, s);
         list.retain(|id| !matches!(self.ships[id].ai.target_limit, 1 | 2));

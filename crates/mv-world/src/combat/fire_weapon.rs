@@ -11,6 +11,8 @@ pub(crate) struct FireFrame {
     star: StarId,
     k: usize,
     steps: usize,
+    /// Сделанные проходы разлёта ([`Fight::passes`]).
+    passes: usize,
     out: CombatDay,
     dead: BTreeMap<ShipId, usize>,
     falling: Vec<ShipId>,
@@ -53,6 +55,7 @@ impl Fight<'_> {
             star: self.star,
             k: self.step.get(),
             steps: self.steps,
+            passes: self.passes.get(),
             ways: self.ways_now(),
             ..Default::default()
         });
@@ -236,7 +239,8 @@ impl World {
         } else {
             None
         };
-        let (k, steps) = frame.as_ref().map_or((0, 1), |a| (a.k, a.steps));
+        // Вне суток звезды проходов разлёта нет: выпавшее сразу ложится в точку назначения.
+        let (k, steps, passes) = (frame.as_ref()).map_or((0, 1, 1), |a| (a.k, a.steps, a.passes));
         let ids = self.ships.in_star(star).map(|s| s.id).collect::<Vec<_>>();
         let plans = BTreeMap::new();
         let mut f = Fight::new(self, star, &ids, &plans, steps);
@@ -258,6 +262,7 @@ impl World {
             f.read_script_missiles(seen.into_iter().map(|t| t.m).collect(), tick);
         }
         f.step.set(k);
+        f.passes.set(passes);
         let r = run(&mut f, k);
         if let Some(mut a) = frame {
             // Наружный бой применит общий итог в конце суток. Следующая команда

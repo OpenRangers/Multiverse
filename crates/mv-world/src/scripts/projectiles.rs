@@ -186,7 +186,7 @@ impl Host<'_> {
                 .find_map(|(s, st)| st.asteroids.iter().position(|a| a.id == id).map(|i| (s, i)))
                 .ok_or_else(bad)?;
             if name == "AsteroidRespawn" {
-                let d = self.w.map_diameter(&self.w.stars[&sid]);
+                let d = self.w.kept_diameter(&self.w.stars[&sid]);
                 let st = self.w.stars.get_mut(&sid).unwrap();
                 let mut rng = ShipRng(st.rng);
                 st.asteroids[i].respawn_with(&self.w.rules.balance.debris, &mut rng, d);

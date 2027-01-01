@@ -32,6 +32,8 @@ pub struct ShopView {
     pub noted: i64,
     /// Остаточная цена своего корпуса — зачёт при покупке корпуса.
     pub hull_sell: Option<u32>,
+    /// Она же для рамки «не по карману»: запрет выброса и привязка корпуса к скрипту зачёт отменяют, а рамку — нет.
+    pub hull_left: Option<u32>,
     /// Раса населения 0…4 и пиратская ли планета — узор расы.
     pub race: i32,
     pub pirate: bool,
@@ -327,6 +329,7 @@ pub fn demo() -> ShopView {
         free: 120,
         noted: 120,
         hull_sell: Some(9_000),
+        hull_left: Some(9_000),
         race: 2,
         pirate: false,
     }
@@ -464,7 +467,7 @@ impl ShopGrid {
             let poor = c
                 .item
                 .as_ref()
-                .is_some_and(|it| shop::unaffordable(it, v.money, v.free, v.hull_sell));
+                .is_some_and(|it| shop::unaffordable(it, v.money, v.free, v.hull_left));
             let key = if poor { "2SlotBorderH" } else { "2SlotBorderN" };
             f.nodes[c.border]
                 .p
@@ -861,7 +864,7 @@ impl ShopGrid {
         let cost = shop::price(it, v.money, v.hull_sell);
         // Цена меньше цены предмета (изношен) — красным, у корпуса — без красного.
         let red = it.kind != HULL && shop::full_price(it) < it.price;
-        let (window, w, _) = fill_card(f, it, cost, red, &CardAt::default(), lang, frame, measure);
+        let (window, w, h) = fill_card(f, it, cost, red, &CardAt::default(), lang, frame, measure);
         // Место: середина ячейки по горизонтали, верх — низ ячейки, но не ниже `низ PanelShop − 82 − 24`.
         let r = f.nodes[c.panel].rect;
         let shop_bottom = f
@@ -872,9 +875,17 @@ impl ShopGrid {
             (r.y + r.h).min(shop_bottom - 82 - 24),
         );
         let (x, y) = tip_position(super::settings::live().dynamic_tips_pos, (x, y));
+        let (x, y) = card_on_screen((x, y), (w, h), f.size);
         f.move_to(window, x, y);
         f.set_active(window, true);
     }
+}
+
+/// Карточка целиком на экране: у обычной игры длинное описание (модули и корпуса модов) у нижних ячеек уходит за край, и
+/// цены не видно. Помещается — место прежнее.
+fn card_on_screen(at: (i32, i32), card: (i32, i32), screen: (i32, i32)) -> (i32, i32) {
+    let fit = |v: i32, len: i32, max: i32| v.min(max - len).max(0);
+    (fit(at.0, card.0, screen.0), fit(at.1, card.1, screen.1))
 }
 
 /// Чем карточка экрана отличается от карточки магазина.
@@ -888,6 +899,8 @@ pub struct CardAt {
     pub scan: bool,
     /// Находка на поверхности планеты: у товара нет строки «Куплено за…».
     pub found: bool,
+    /// Предмет в космосе на плёнке дня: полоса корпуса — [`film_bar`].
+    pub film: bool,
 }
 
 /// Заполнить карточку предмета: имя, строки, вес, цена `cost` (красным при
@@ -908,15 +921,19 @@ pub fn fill_card(
 }
 
 /// Карточка предмета в космосе: как [`fill_card`], цена — цена
-/// предмета.
+/// предмета; `film` — на плёнке дня.
 pub fn fill_space_card(
     f: &mut Form,
     it: &ItemInfo,
+    film: bool,
     lang: &dyn Fn(&str) -> Option<String>,
     frame: &Frame<'_>,
     measure: &Measure<'_>,
 ) -> (&'static str, i32, i32) {
-    let at = CardAt::default();
+    let at = CardAt {
+        film,
+        ..CardAt::default()
+    };
     fill_card_in(f, it, it.price, false, &at, lang, frame, measure, true)
 }
 
@@ -959,7 +976,11 @@ fn fill_card_in(
         };
         let (w, h) = card_size(k, &text_h);
         // Полоса прочности: окно не уже `L + 157`.
-        let bar = durable_bar(it, lang);
+        let bar = if at.film {
+            film_bar(it, lang)
+        } else {
+            durable_bar(it, lang)
+        };
         let w = bar.map_or(w, |(l, _)| w.max(l + 157));
         set_bar(
             f,
@@ -1116,6 +1137,23 @@ fn durable_bar(it: &ItemInfo, lang: &dyn Fn(&str) -> Option<String>) -> Option<(
     }
     let l = round(64.0 / frag).clamp(32, 192);
     Some((l, round(f64::from(it.condition) / 100.0 * f64::from(l))))
+}
+
+/// [`durable_bar`] на плёнке дня: корпусу в сведениях начала суток пишутся «100 %» и хрупкость 1 —
+/// полоса целая, её ширина — по одному весу.
+fn film_bar(it: &ItemInfo, lang: &dyn Fn(&str) -> Option<String>) -> Option<(i32, i32)> {
+    if it.kind != HULL {
+        return durable_bar(it, lang);
+    }
+    let whole = ItemInfo {
+        fragility: 1.0,
+        stats: (it.stats.iter())
+            .filter(|s| s.label != "Size")
+            .cloned()
+            .collect(),
+        ..it.clone()
+    };
+    durable_bar(&whole, lang)
 }
 
 /// Узлы полосы прочности `base` (`InfoDurable` / `InfoHullDurable`) по длине и отметке: внешняя

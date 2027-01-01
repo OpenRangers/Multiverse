@@ -109,6 +109,7 @@ impl Host<'_> {
             "ConvertToABShip" => {
                 let id = a.first().and_then(|v| Self::obj(v, REF_SHIP))?;
                 let image = self.w.ships.get(&id).map(|s| s.graph.clone())?;
+                self.w.normalize_places(id);
                 let copy = self.w.arcade_ship(id);
                 let s = Self::ab_options(
                     a,

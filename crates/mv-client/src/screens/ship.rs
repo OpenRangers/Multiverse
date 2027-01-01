@@ -158,10 +158,9 @@ impl ShipView {
         self.afterburner.is_some() && self.open_space && self.engine_ok()
     }
 
-    /// `F`: включить — [`Self::can_burn`]; выключить на экране корабля — всегда, на карте системы (`map`) — по
-    /// тому же условию.
-    pub fn burn_key(&self, map: bool) -> bool {
-        self.can_burn() || self.burning && !map
+    /// `F`: включить — [`Self::can_burn`]; выключить — всегда, и на экране корабля, и на карте системы.
+    pub fn burn_key(&self) -> bool {
+        self.can_burn() || self.burning
     }
 }
 
@@ -955,6 +954,43 @@ fn strip_put(list: &mut Vec<Hold>, e: Hold, c: usize) {
     trim_holes(list);
 }
 
+/// Часть товара `key` со склада щелчком по ячейке `c` полосы, а такой вид в ней уже есть: прежняя
+/// ячейка правее — товар в щёлкнутой, прежняя удаляется; левее — в щёлкнутом месте ничего, на прежнем дыра, товар в начале.
+fn strip_part(list: &mut Vec<Hold>, key: HoldKey, c: usize) {
+    let Some(was) = list.iter().position(|h| h.key() == Some(key)) else {
+        return;
+    };
+    if was < c {
+        let e = std::mem::replace(&mut list[was], Hold::Hole);
+        list.insert(0, e);
+    } else if was > c {
+        let e = list[was].clone();
+        if list[c].key().is_some() {
+            list.insert(c, e);
+        } else {
+            list[c] = e;
+            if list.get(c + 1).is_some_and(|h| h.key().is_none()) {
+                list.remove(c + 1);
+            }
+        }
+        if let Some(was) = list.iter().rposition(|h| h.key() == Some(key)) {
+            list.remove(was);
+        }
+    }
+    trim_holes(list);
+}
+
+/// То же в раскрытом трюме: товар — в клетке 0, её жилец — в наименьшей свободной.
+fn grid_part(list: &mut Vec<Hold>, key: HoldKey) {
+    let Some(was) = list.iter().position(|h| h.key() == Some(key)) else {
+        return;
+    };
+    let e = std::mem::replace(&mut list[was], Hold::Hole);
+    let old = std::mem::replace(&mut list[0], e);
+    grid_add(list, old);
+    trim_holes(list);
+}
+
 /// Положить запись в клетку `c` раскрытого трюма; прежний жилец клетки — итог.
 fn grid_put(list: &mut Vec<Hold>, e: Hold, c: usize) -> Option<Hold> {
     make_room(list, &e, c);
@@ -1178,6 +1214,12 @@ pub struct ShipGrid {
     /// Щелчок взял предмет или товар с корабля в руку либо положил его: экран строится заново, даже
     /// если команды серверу нет.
     pub moved: bool,
+    /// Экран открыт или перестроен, правая панель доехала: предмет под мышью снова «новый» — событие 49 и звук.
+    pub card_again: bool,
+    /// Перенесена часть товара со склада (в окне количества меньше, чем есть): ячейки — своим правилом.
+    pub part: bool,
+    /// `Alt` + правая увела вещь с корабля: задвинутый склад выезжает, когда закрыто окно отказа.
+    shelf_due: bool,
     /// Сокращение правой кнопки оставило взятое в руке под окном: отказ (в том числе по надетому при обмене со
     /// складом), вопрос или число в продаже. Окно закрыто без команды — перестройка сокращения всё равно идёт, одна.
     pub short: bool,
@@ -1377,6 +1419,10 @@ impl ShipGrid {
                     usable: self.view.usable.clone(),
                     ..v.clone()
                 };
+        // Игра ищет предмет под мышью каждый кадр: новые данные — и карточка нового предмета под неподвижной.
+        if !same && !self.scan {
+            self.leave_t = Some(0);
+        }
         self.view = v.clone();
         if answered {
             self.ring_wait = false;
@@ -1501,6 +1547,47 @@ impl ShipGrid {
         }
     }
 
+    /// Кнопки сортировки раскрытого трюма: порядок полосы — по ключу склада, но разряды свои
+    /// (товар, снаряжение, артефакты); дыры убираются, клетки — по порядку полосы.
+    fn hold_sort(
+        &mut self,
+        f: &mut Form,
+        key: mv_core::ml::StorageSort,
+        lang: &dyn Fn(&str) -> Option<String>,
+    ) {
+        use mv_core::ml::StorageSort;
+        self.squeeze();
+        let v = &self.view;
+        // Уровень цвета модуля — в имени его значка; прочим он не нужен.
+        let tier = |it: &ItemInfo| {
+            let icon = it.icon.as_deref().and_then(|i| i.split_once("2MM"));
+            icon.map_or(0, |(_, n)| n.bytes().next().unwrap_or(0))
+        };
+        self.hold.sort_by_cached_key(|h| {
+            let (group, kind, tier, name, size, price) = match h {
+                Hold::Goods { kind, count } => {
+                    let cost = v.cargo.get(usize::from(*kind)).map_or(0, |c| c.cost);
+                    let count = i64::from(*count);
+                    (0, *kind, 0, String::new(), count, cost)
+                }
+                Hold::Item(it) => {
+                    let art = v.artifacts.iter().any(|a| a.id == it.id);
+                    let name = shop::name(it, lang);
+                    let size = i64::from(it.size);
+                    (1 + u8::from(art), it.kind, tier(it), name, size, it.price)
+                }
+                Hold::Hole => (3, 0, 0, String::new(), 0, 0),
+            };
+            (
+                (key == StorageSort::Type).then_some((group, kind, tier, name)),
+                (key != StorageSort::Money).then_some(size),
+                price,
+            )
+        });
+        self.grid = self.hold.clone();
+        self.draw(f, lang);
+    }
+
     /// Щелчок состоялся (окна количества не было или в нём «Ok»): предмет — в выбранную ячейку, дыры — по правилу.
     pub fn commit(&mut self, f: &mut Form, lang: &dyn Fn(&str) -> Option<String>) {
         self.commit_cells();
@@ -1508,8 +1595,22 @@ impl ShipGrid {
     }
 
     fn commit_cells(&mut self) {
+        let part = std::mem::take(&mut self.part);
         match self.after.take() {
             Some(After::Squeeze) => self.squeeze(),
+            // Часть товара со склада, а такой вид в трюме уже есть.
+            Some(After::Put {
+                key: key @ HoldKey::Goods(_),
+                cell,
+                ..
+            }) if part && self.hold.iter().any(|h| h.key() == Some(key)) => {
+                if self.rh {
+                    grid_part(&mut self.grid, key);
+                    self.hold = compact(&self.grid);
+                } else {
+                    strip_part(&mut self.hold, key, cell);
+                }
+            }
             Some(After::Put { key, cell, swap }) if self.rh => {
                 // Обмен в раскрытом трюме: жилец клетки — в руку, своей ячейки у него больше нет.
                 let old = (self.grid.get(cell))
@@ -1545,6 +1646,7 @@ impl ShipGrid {
     /// Щелчок не состоялся: окно количества закрыто, сервер отказал.
     pub fn rollback(&mut self) {
         self.after = None;
+        self.part = false;
         self.arrive.clear();
         self.wait = None;
     }
@@ -1697,6 +1799,8 @@ impl ShipGrid {
             self.hold_own = false;
         }
         self.squeeze();
+        self.card_again = true;
+        self.shelf_due = false;
     }
 
     /// Рука при окне количества и вопросе: до ответа взятое остаётся в ней.
@@ -1934,7 +2038,7 @@ impl ShipGrid {
         f.set_active("InfoHull", false);
         f.shown_card = None;
         // Пока правая панель выезжает, карточек нет.
-        if self.right_x != 0 && self.right_x < RIGHT_TO {
+        if self.sliding() {
             return;
         }
         let (Some(it), Some(z)) = (self.under.as_ref().or(self.under_goods.as_ref()), zone) else {
@@ -1961,7 +2065,7 @@ impl ShipGrid {
             portrait,
             tail: shop::boost_text(it, &self.view.gear, lang),
             scan: self.scan,
-            found: false,
+            ..Default::default()
         };
         let (window, w, h) =
             super::shop_form::fill_card(f, it, cost, false, &at, lang, frame, measure);
@@ -2017,6 +2121,16 @@ impl ShipGrid {
         // При показе экрана все три полосы — на кадре 0.
         self.slot_frame = [0; 3];
         self.slot_t = None;
+    }
+
+    /// Склад выезжает обычным ходом, прочие части экрана на местах.
+    pub fn storage_out(&mut self) {
+        self.store_out = true;
+    }
+
+    /// Сокращение `Alt` + правая кончилось, окна отказа нет: задвинутый склад выезжает.
+    pub fn shelf_out(&mut self) {
+        self.store_out |= std::mem::take(&mut self.shelf_due);
     }
 
     /// Часы экрана (мс) — для задержки карточки ([`CARD_HIDE_MS`]).
@@ -2196,8 +2310,18 @@ impl ShipGrid {
         }
         self.right_t = Some(t + steps as u64 * RIGHT_STEP_MS);
         self.right_x = right_step(self.right_x, steps);
+        if self.right_x >= RIGHT_TO {
+            // Поиск предмета под мышью начинается.
+            self.card_again = true;
+            self.leave_t = Some(0);
+        }
         self.place_right(f);
         f.relayout();
+    }
+
+    /// Правая панель выезжает: предмет под мышью не ищется.
+    pub fn sliding(&self) -> bool {
+        self.right_x != 0 && self.right_x < RIGHT_TO
     }
 
     /// Правая панель и раскрытый трюм — в `x` выезда (в покое — 410, их место в данных).
@@ -2267,6 +2391,11 @@ impl ShipGrid {
     /// Предмет, чья карточка под мышью — для события 49.
     pub fn card_item(&self) -> Option<u32> {
         self.under.as_ref().map(|i| i.id)
+    }
+
+    /// Товар под мышью — для звука карточки: что пишет окно и на складе ли он.
+    pub fn card_goods(&self) -> Option<((u32, i32, u32), bool)> {
+        (self.under_goods.as_ref()).map(|g| ((g.id, g.size, g.price), g.id < u32::MAX - 15))
     }
 
     /// Предмет `id` стоит на схеме корабля экрана, и это не корпус.
@@ -3093,9 +3222,10 @@ impl ShipGrid {
     pub(super) fn moved_by_hand(&self, was: Option<&Hand>) -> bool {
         match (was, &self.hand) {
             (None, Some(h)) => h.own_key().is_some(),
+            // Щелчок по дыре полосы.
+            (None, None) => self.moved,
             (Some(_), None) => self.put_snd,
             (Some(_), Some(_)) => self.idle,
-            _ => false,
         }
     }
 
@@ -3184,6 +3314,9 @@ impl ShipGrid {
             Some("SortStorageByMoney") => {
                 return vec![ShipCmd::SortStorage(mv_core::ml::StorageSort::Money)];
             }
+            Some("SortTypeRH") => self.hold_sort(f, mv_core::ml::StorageSort::Type, lang),
+            Some("SortSizeRH") => self.hold_sort(f, mv_core::ml::StorageSort::Size, lang),
+            Some("SortMoneyRH") => self.hold_sort(f, mv_core::ml::StorageSort::Money, lang),
             // Только корабль игрока и его транклюкатор; порядок обхода — у мира.
             Some(b @ ("StorageToShip" | "ShipToStorage")) => {
                 let hand = self.script_hand();
@@ -3238,6 +3371,7 @@ impl ShipGrid {
         self.moved = false;
         self.short = false;
         let mut home = false;
+        let mut hole = false;
         let out = match (button, self.hand.clone()) {
             // Починенный предмет сервер сам ставит на место; до ответа и при отказе он в руке.
             (Some("SC_Slot1_But"), Some(Hand::Item { it, .. })) => {
@@ -3288,11 +3422,14 @@ impl ShipGrid {
             (Some(_), _) => return vec![],
             (None, None) => {
                 if let Some(z) = self.zone(f) {
+                    hole = matches!(z, Zone::Hold(c) if self.strip_hole(c));
                     self.take(z);
                     if let Some(h) = &self.hand {
                         self.moved = h.own_key().is_some();
                         self.clear_card(f);
                     }
+                    // Дыра полосы — как взятие, хотя в руке ничего; в гипере — перерисовка.
+                    self.moved |= hole && !self.redraw_only();
                 }
                 vec![]
             }
@@ -3353,7 +3490,7 @@ impl ShipGrid {
         // Звуки руки: взять — `SlotGet`; поставить, в трюм, на склад — `SlotPut`; в шлюз —
         // `Drop`; замена корпуса, свой корпус обратно и возврат — без звука.
         // Стопка товара больше одной штуки уходит в окно количества — звук там, на «ОК».
-        let sound = if empty && self.hand.is_some() {
+        let sound = if empty && (self.hand.is_some() || hole) {
             Some("Sound.SlotGet")
         } else if !home
             && (self.put_snd
@@ -3416,7 +3553,7 @@ impl ShipGrid {
                 Some(Hand::Goods { store, .. }) => !store,
                 None => false,
             };
-        if (took || self.put_snd || self.idle) && !self.redraw_only() {
+        if (took || hole || self.put_snd || self.idle) && !self.redraw_only() {
             self.ring_again(!out.is_empty());
         }
         self.draw(f, lang);
@@ -3959,6 +4096,13 @@ impl ShipGrid {
         self.drone && self.store_item(c).is_some_and(|it| it.no_drop != 0)
     }
 
+    /// Дыра внутри полосы трюма: дальше есть занятые ячейки.
+    fn strip_hole(&self, c: usize) -> bool {
+        !self.rh
+            && matches!(self.hold.get(c), Some(Hold::Hole))
+            && self.hold[c..].iter().any(|h| h.key().is_some())
+    }
+
     fn take(&mut self, z: Zone) {
         let from_storage = matches!(z, Zone::Storage(_));
         if matches!(z, Zone::Storage(c) if self.kept_off(c)) {
@@ -4107,6 +4251,10 @@ impl ShipGrid {
         });
         if sold {
             f.events.push(Event::Sound("Sound.Sell".into()));
+        }
+        // При отказе — после его окна ([`Self::shelf_out`]).
+        if self.refusal.is_none() && self.refusal_ban.is_none() {
+            self.shelf_out();
         }
         self.draw(f, lang);
         out
@@ -4312,6 +4460,7 @@ impl ShipGrid {
             _ => vec![],
         };
         let had = !out.is_empty();
+        self.shelf_due = had && from_ship && m.alt;
         let out = self.check_removal(out);
         // Отказ (запрет выброса, нужное станции) — окно, а предмет, взятый сокращением, остаётся в руке.
         // Продажа с вопросом или окном количества — то же до ответа: «Отмена» оставляет взятое в руке.

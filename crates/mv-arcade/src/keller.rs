@@ -25,7 +25,7 @@ fn on_sphere(cam: &crate::view::Camera, x: f64, y: f64) -> Option<(f64, f64)> {
 
 /// Направления частей на экране.
 pub const PART_DIRS: [f64; 4] = [0.0, 240.0, 120.0, 270.0];
-/// Скорость части, шаг камеры вида 4 за такт, «дошла».
+/// Скорость части в начале, она же предел; шаг камеры вида 4 за такт, «дошла».
 const PART_SPEED: f64 = 10.0;
 const CAM_STEP: f64 = 28.0;
 pub const CAM_NEAR: f64 = 5.0;
@@ -118,6 +118,9 @@ pub struct KellerFight {
     /// Точка распада и части: точка и курс от точки распада.
     pub center: Pos,
     pub parts: Vec<(Pos, f64)>,
+    /// Скорость частей (у всех одна) и путь от точки распада.
+    pub part_speed: f64,
+    pub part_path: f64,
     pub max_dist: f64,
     /// «Добить» — из разговора.
     pub kill: bool,
@@ -128,6 +131,12 @@ pub struct KellerFight {
     pub talked: bool,
     /// Тактов едет камера вида 4.
     pub cam_ticks: u32,
+}
+
+/// Скорость части после шага движения с трением, тяга 0.
+fn part_slows(speed: f64) -> f64 {
+    let s = speed.min(PART_SPEED);
+    (s - crate::sphere::remap(s, 0.0, PART_SPEED, 0.007, 0.18)).max(0.0)
 }
 
 /// Направление движения отдельно от поля курса картинки (части не поворачивают).
@@ -284,6 +293,9 @@ impl Battle {
                     return;
                 };
                 k.center = c;
+                // Первый шаг — сразу при появлении.
+                k.part_speed = part_slows(PART_SPEED);
+                k.part_path = k.part_speed;
                 let camera = self.camera();
                 let screen = camera.project(self.xyz(c));
                 k.parts = PART_DIRS
@@ -300,7 +312,7 @@ impl Battle {
                             course: heading,
                             ..c
                         }
-                        .moved(PART_SPEED, r);
+                        .moved(k.part_path, r);
                         at.course = course;
                         (at, heading)
                     })
@@ -318,8 +330,10 @@ impl Battle {
                 k.decay += 1;
                 let c = k.center;
                 if k.decay < 150 {
-                    // Часть летит по своему курсу от точки распада со скоростью 10.
-                    let d = PART_SPEED * f64::from(k.decay + 1);
+                    // Часть летит по своему курсу от точки распада и тормозит.
+                    k.part_speed = part_slows(k.part_speed);
+                    k.part_path += k.part_speed;
+                    let d = k.part_path;
                     for p in &mut k.parts {
                         let at = Pos { course: p.1, ..c }.moved(d, r);
                         p.0 = Pos {

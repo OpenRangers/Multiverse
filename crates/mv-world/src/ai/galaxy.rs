@@ -75,7 +75,7 @@ fn is_garrison_candidate(s: &Ship) -> bool {
 
 /// Список «своих военных» планет при загрузке: сначала гарнизон планеты в его порядке,
 /// затем обход списков кораблей звёзд (звёзды по порядку сейва, корабли по порядку списка) — каждый военный в конец
-/// списка своей родной планеты. Военные в гипере в список не попадают.
+/// списка своей родной планеты. Военные в гипере — наравне с прочими.
 pub fn rebuild_military_order(w: &mut World) {
     let mut order: BTreeMap<PlanetId, Vec<ShipId>> = BTreeMap::new();
     for (pid, list) in &w.garrison {
@@ -86,7 +86,7 @@ pub fn rebuild_military_order(w: &mut World) {
     }
     let mut by_star: BTreeMap<StarId, Vec<(u32, ShipId, PlanetId)>> = BTreeMap::new();
     for s in w.ships.values() {
-        if is_garrison_candidate(s) && !s.hyper && s.ai.home != 0 {
+        if is_garrison_candidate(s) && s.ai.home != 0 {
             by_star
                 .entry(s.star)
                 .or_default()
@@ -166,12 +166,12 @@ pub fn carry_military_order(
     out
 }
 
-/// В мирный день не участвуют военные под скриптом и в группе освобождения.
+/// В мирный день не участвуют военные, привязанные к скрипту при любом состоянии, и в группе освобождения; замок
+/// приказов здесь не смотрится.
 pub(super) fn free_guard(w: &World, s: &Ship, pid: PlanetId) -> bool {
     is_garrison_candidate(s)
         && s.planet == Some(pid)
-        && s.ai.script_absolute == 0
-        && !w.ai.script_ships.iter().any(|b| b.ship == s.id)
+        && !w.script_bound(s)
         && !w.ai.groups.iter().any(|g| g.ships.contains(&s.id))
 }
 
@@ -597,8 +597,10 @@ fn group_target_taken(w: &World, star: StarId) -> bool {
             .any(|s| s.ai.station_fly_to.0 == star && w.station_kind(s.id) == "WB")
 }
 
+/// Военный, которого можно взять в группу освобождения: не привязан к скрипту. Замок приказов мешает только на
+/// этапе 2, из космоса.
 fn recruitable(w: &World, s: &Ship) -> bool {
-    is_garrison_candidate(s) && s.ai.script_absolute == 0 && !w.script_bound(s)
+    is_garrison_candidate(s) && !w.script_bound(s)
 }
 
 fn emergency_power(w: &World, power: f64) -> f64 {
@@ -786,6 +788,7 @@ fn create_group(w: &mut World, rng: &mut ShipRng, log: &mut GalaxyLog) -> bool {
                 for &id in v.ships_in(sid) {
                     let Some(s) = v.ship(id) else { continue };
                     let free = recruitable(w, s)
+                        && s.ai.script_absolute == 0
                         && s.ai.home != 0
                         && w.planets.get(&s.ai.home).is_some_and(|p| p.star == sid)
                         && !s.human
@@ -1157,7 +1160,7 @@ pub fn hole_point(w: &World, star: StarId, k: i32) -> (f64, f64) {
     }
     #[allow(clippy::approx_constant)]
     let a = f64::from((f64::from(u) * (3.141_592_6 / 180.0)) as f32);
-    let d = w.map_diameter(st);
+    let d = w.kept_diameter(st);
     let r = crate::news::si(
         (d * 0.5 * w.rules.balance.galaxy.hole_min).round_ties_even() as i32,
         (d * 0.5 * w.rules.balance.galaxy.hole_max).round_ties_even() as i32,
@@ -1245,7 +1248,7 @@ fn cb_ready(w: &World, star: StarId) -> Option<ShipId> {
         && s.docked.is_none()
         && s.order.kind == OrderKind::None
         && s.ai.script_absolute == 0
-        && w.script_of(id).is_none()
+        && !w.script_bound(s)
         && s.ai.station_fly_to.0 == 0)
         .then_some(id)
 }
@@ -1451,7 +1454,7 @@ fn raid_ready(w: &World, v: &View, s: &Ship) -> bool {
         && !s.ai.absolute
         && s.ai.script_absolute == 0
         && s.ai.partner == 0
-        && w.script_of(s.id).is_none()
+        && !w.script_bound(s)
 }
 
 /// Рейды клановых пиратов: считает главная пиратская

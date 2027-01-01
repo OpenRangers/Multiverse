@@ -429,6 +429,19 @@ impl World {
         None
     }
 
+    /// Показанный планетный квест ещё можно взять ([`World::offer_held`]).
+    pub(crate) fn tq_offer_alive(&self, v: &View, s: &Ship, from: &Planet, q: &Quest) -> bool {
+        self.planets.get(&q.target).is_some_and(|p| {
+            p.ai.text_quest == Some(u32::from(q.number))
+                && !p.no_landing
+                && p.owner != OWNER_DOMINATORS
+                && self.tq_star_ok(s.id, p.star)
+                && planet_relation(v, p, s) >= self.rules.balance.authority.min_relation
+                && self.tq_header_ok(s, from, p, u32::from(q.number))
+                && !self.tq_target_taken(s.id, p.id)
+        })
+    }
+
     /// Срок и награда вида 2.
     fn tq_certificate(&self, q: &mv_tq::Quest) -> Option<bool> {
         q.certificate.or_else(|| {

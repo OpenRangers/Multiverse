@@ -322,11 +322,11 @@ impl Host<'_> {
             }
             "CreatePlanet" => self.create_planet(a),
             "PlanetOrbitRadius" => {
-                let Some(p) = a
-                    .first()
-                    .and_then(|v| Self::obj(v, REF_PLANET))
-                    .and_then(|id| self.w.planets.get_mut(&id))
-                else {
+                let id = a.first().and_then(|v| Self::obj(v, REF_PLANET));
+                if let Some(id) = id.filter(|_| a.len() > 1) {
+                    self.w.keep_diameter_of(id);
+                }
+                let Some(p) = id.and_then(|id| self.w.planets.get_mut(&id)) else {
                     return Some(Ok(Value::Int(0)));
                 };
                 let old = p.orbit_r.round_ties_even() as i32;
@@ -484,13 +484,7 @@ impl Host<'_> {
                 if a.len() < 2 {
                     return Some(Err(few(name)));
                 }
-                if self.w.modal.in_day()
-                    && (text(a.first()), text(a.get(1))) == ("StarMap".into(), "CenterShip".into())
-                {
-                    self.ui_event(crate::modal::ScriptUi::CenterShip);
-                    return Some(Ok(Value::Empty));
-                }
-                self.ui_ask(name, a)
+                self.button_press(a)
             }
             "InterfacePos" => {
                 let [f, p, x, y, z] = a else {
@@ -498,6 +492,7 @@ impl Host<'_> {
                 };
                 let (f, p) = (text(Some(f)), text(Some(p)));
                 let v = [x.as_i64() as i32, y.as_i64() as i32, z.as_i64() as i32];
+                self.w.ui_for_all(|u| &mut u.pos, &f, &p);
                 let personal = self
                     .w
                     .ui_owner

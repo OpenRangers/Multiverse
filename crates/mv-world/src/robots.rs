@@ -717,6 +717,7 @@ impl World {
                             },
                         );
                     }
+                    self.after_terron.insert(call.owner);
                     if let Some(p) = self.players.values_mut().find(|p| p.ship == call.owner) {
                         p.ready = true;
                         p.one_day = true;

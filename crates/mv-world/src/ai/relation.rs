@@ -299,12 +299,12 @@ fn to_other(v: &View, a: &Ship, b: &Ship, truce: bool) -> i32 {
     }
 }
 
-/// Рейнджер видит клановых пиратов врагами: коалиция жива, а доля звёзд пиратов ×2 больше доли звёзд коалиции ×3 при
+/// Рейнджер видит клановых пиратов врагами: коалиция не разгромлена (сколько у неё звёзд, не важно), а доля звёзд пиратов ×2 больше доли звёзд коалиции ×3 при
 /// доле пиратов выше 7 %.
 fn ranger_hates_clan(v: &View) -> bool {
     let cfg = &v.w.rules.balance.diplomacy;
     let total = v.star_ids.len().max(1) as f64;
     let share = |n: usize| (n as f64 * 100.0 / total).round_ties_even();
     let (p, c) = (share(v.pirate_stars), share(v.coalition_stars));
-    v.coalition_stars > 0 && p * cfg.pirate_share > c * cfg.coalition_share && p > cfg.hate_from
+    v.coalition_lives() && p * cfg.pirate_share > c * cfg.coalition_share && p > cfg.hate_from
 }

@@ -24,6 +24,8 @@ pub const LOTS: usize = 6;
 const REFUSALS: u8 = 3;
 /// …и столько суток после этого ждать до нового.
 const REFUSED_DAYS: u32 = 5;
+/// Ровное отношение между рейнджерами: не хуже него оно после примирения.
+const NEUTRAL: u8 = 50;
 
 /// Что предлагают: предмет с номером или товар вида 0…7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -135,6 +137,14 @@ impl World {
             _ => String::new(),
         };
         let mut answers = Vec::new();
+        if let Some(me) = me
+            && (self.holds_grudge(me.id, k) || self.holds_grudge(k, me.id))
+        {
+            answers.push(ShipLine {
+                text: "Помириться".into(),
+                act: ShipAct::Peace,
+            });
+        }
         if trade {
             answers.push(ShipLine {
                 text: "Обмен".into(),
@@ -152,6 +162,94 @@ impl World {
             peer: true,
             ..ShipTalk::default()
         }
+    }
+
+    /// Держит ли корабль `a` зло на корабль `b`: тот стрелял по нему последним или личное отношение — «враждебно».
+    fn holds_grudge(&self, a: ShipId, b: ShipId) -> bool {
+        let Some(s) = self.ships.get(&a) else {
+            return false;
+        };
+        let k = self.ai.ranger_ids.iter().position(|&r| r == b);
+        let relation = k.and_then(|k| s.ai.relations.get(k)).copied();
+        s.ai.enemy == b || relation.is_some_and(|r| i32::from(r) < self.rules.balance.hits.hostile)
+    }
+
+    /// Корабль `a` (и его транклюкаторы) больше не считает `b` врагом: отношение — не хуже, чем между их расами сначала.
+    fn forgive(&mut self, a: ShipId, b: ShipId) {
+        let races = (self.ships.get(&a)).zip(self.ships.get(&b));
+        let Some(start) = races.map(|(a, b)| {
+            self.rules
+                .balance
+                .relations
+                .between(a.race, b.race)
+                .max(NEUTRAL)
+        }) else {
+            return;
+        };
+        let k = self.ai.ranger_ids.iter().position(|&r| r == b);
+        for s in self.ships.values_mut() {
+            let drone = s.ai.drone.as_ref().is_some_and(|d| d.master == a);
+            if (s.id == a || drone) && s.ai.enemy == b {
+                s.ai.enemy = 0;
+            }
+            if s.id == a
+                && let Some(r) = k.and_then(|k| s.ai.relations.get_mut(k))
+            {
+                *r = (*r).max(start);
+            }
+        }
+    }
+
+    /// Строки чата о примирении; забирает сервер.
+    pub fn take_peace_told(&mut self) -> Vec<(PlayerId, String)> {
+        std::mem::take(&mut self.peace_told)
+    }
+
+    fn peace_tell(&mut self, from: PlayerId, to: PlayerId) {
+        let name = self.players.get(&from).map_or("", |p| p.name.as_str());
+        let text = format!("Мир: {name} больше не считает вас врагом.");
+        self.peace_told.push((to, text));
+    }
+
+    /// «Помириться»: своё зло игрок `player` снимает сразу, а если зло держит и второй,
+    /// решает он сам. Просить можно столько же раз, сколько и об обмене.
+    fn peace(&mut self, player: PlayerId, me: ShipId, k: ShipId, other: PlayerId) -> ShipTalk {
+        self.forgive(me, k);
+        let name = self.player_name(other);
+        let trade = !self.exchange_refused(player, other);
+        if !self.holds_grudge(k, me) {
+            let text = format!("Мир. {name} вам больше не враг.");
+            self.peace_tell(player, other);
+            return self.peer_menu(player, k, text, trade);
+        }
+        if !trade || !self.can_exchange(other, me) {
+            let text = format!(
+                "С вашей стороны вражды нет. {name} пока не может ответить — предложите мир позже."
+            );
+            return self.peer_menu(player, k, text, trade);
+        }
+        let day = self.day;
+        let r = (self.exchange_refused.entry((player, other))).or_default();
+        *r = (r.0.saturating_add(1), day);
+        let ask = ShipTalk {
+            ship: me,
+            text: format!("{} предлагает помириться.", self.player_name(player)),
+            answers: vec![
+                ShipLine {
+                    text: "Согласиться".into(),
+                    act: ShipAct::PeaceYes,
+                },
+                ShipLine {
+                    text: "Отказаться".into(),
+                    act: ShipAct::Exit,
+                },
+            ],
+            peer: true,
+            ..ShipTalk::default()
+        };
+        self.peer_talk_set(other, ask);
+        let text = format!("С вашей стороны вражды нет. {name} решает, мириться ли.");
+        self.peer_menu(player, k, text, trade)
     }
 
     /// Щелчок «разговор» по кораблю `k` игрока `other`; условия разговора уже проверены.
@@ -269,6 +367,21 @@ impl World {
     ) -> Option<ShipTalk> {
         let other = self.player_of(k)?;
         match act {
+            ShipAct::Peace => Some(self.peace(player, me, k, other)),
+            ShipAct::PeaceYes => {
+                self.forgive(me, k);
+                self.exchange_refused.remove(&(other, player));
+                self.peace_tell(player, other);
+                // Окно просившего, если оно ещё открыто, — уже с ответом.
+                let waits = self.players.get(&other).and_then(|p| p.ship_talk.as_ref());
+                if waits.is_some_and(|t| t.peer && t.ship == me) {
+                    let text = format!("Мир. {} вам больше не враг.", self.player_name(player));
+                    let trade = !self.exchange_refused(other, player);
+                    let talk = self.peer_menu(other, me, text, trade);
+                    self.peer_talk_set(other, talk);
+                }
+                None
+            }
             ShipAct::Exchange => {
                 let name = self.player_name(other);
                 if !self.can_exchange(other, me) {

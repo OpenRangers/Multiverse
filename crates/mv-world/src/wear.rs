@@ -31,16 +31,18 @@ impl World {
             it,
             None,
             1.0 / self.rules.balance.economy.durability[usize::from(it.owner.min(7))].max(0.001),
+            r24,
         )
     }
 
     /// У корпуса в карточке и HullDamageSuspectibility коэффициент расы
-    /// уже учтён по классу урона. Повторно множитель износа не берём.
+    /// уже учтён по классу урона. Повторно множитель износа не берём. `r24` — точность действий: в сутках 24 бита.
     pub(crate) fn with_module_fragility(
         &self,
         it: &GearItem,
         class: Option<usize>,
         mut f: f64,
+        r24: fn(f64) -> f64,
     ) -> f64 {
         let list = &self.rules.shop.modules;
         let k = |m: &ModRef| {
@@ -409,21 +411,26 @@ impl World {
             .get(&s.order.obj)
             .map_or_else(String::new, |z| z.name.clone());
         if let Some(at) = at
-            && let Some(s) = self.ships.get_mut(&sid)
+            && let Some(s) = (self.ships.get_mut(&sid)).filter(|s| s.ai.script_absolute == 0)
         {
             (s.order.x, s.order.y) = at;
         }
         self.jump_fails(sid, "Items.FuelTanks.NoFuelJump", &star);
     }
 
-    /// Прыжок не выйдет: пузырь вида 8 и «полёт в точку» к прежней точке ухода.
+    /// Прыжок не выйдет: пузырь вида 8 и «полёт в точку» к прежней точке ухода. Под замком скрипта приказ остаётся:
+    /// корабль уйдёт в гипер и без нужного топлива, бак станет 0; при скорости не больше 0 приказ снимается.
     fn jump_fails(&mut self, sid: ShipId, key: &str, star: &str) {
         if let Some(t) = self.lines_opt(key) {
             let t = t.replace("<Star>", &crate::talk::yellow(star));
             self.trouble_message(sid, t);
         }
-        if let Some(s) = self.ships.get_mut(&sid) {
-            s.order = Order::fly(s.order.x, s.order.y);
+        if let Some(s) = (self.ships.get_mut(&sid)).filter(|s| s.ai.script_absolute == 0) {
+            s.order = if s.speed > 0.0 {
+                Order::fly(s.order.x, s.order.y)
+            } else {
+                Order::none().keeping_point(&s.order)
+            };
         }
     }
 

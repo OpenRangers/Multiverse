@@ -466,7 +466,8 @@ fn name_from(
         .find(|n| !taken(n));
     match free {
         Some(n) => n.clone(),
-        None => format!("{}{tail}", names[i]),
+        // Заняты все — приписка к проверенному последним, перед вытянутым по кругу.
+        None => format!("{}{tail}", names[(i + names.len() - 1) % names.len()]),
     }
 }
 
@@ -1302,6 +1303,8 @@ impl World {
         s.speed = self.formula_speed(&s);
         s.ai.smooth_speed = rd(s.speed);
         s.ai.enemy_speed = s.ai.smooth_speed;
+        // Гладкие показатели — после стыковки и навыков, до отношения и напарничества.
+        crate::ai::buy::first_smooth(&View::new(self), &mut s);
         s.list_pos = self.next_list_pos;
         self.next_list_pos += 1;
         self.ai.pirate_counts[1] += 1;

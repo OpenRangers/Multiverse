@@ -788,12 +788,20 @@ pub struct AiWorld {
     /// Уровень корпуса сильнейшего рейнджера при последнем пересчёте силы галактики.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strongest_hull_level: Option<i32>,
+    /// Богатейший и сильнейший рейнджеры последнего пересчёта: ушёл из списка — пересчёт сразу.
+    #[serde(default)]
+    pub richest: u32,
+    #[serde(default)]
+    pub strongest: u32,
     /// Средний капитал рейнджеров.
     #[serde(default)]
     pub avg_capital: i32,
     /// Закрепление UtilityFunctions. В сейве игры отсутствует.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_capital: Option<i32>,
+    /// Последнее переданное `SetRangersCapital` число (≥ 0): его закрепляет режим 1 без числа.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub pinned_capital: i32,
     /// Общий для скриптов результат последнего поиска.
     #[serde(skip)]
     pub nearby_ships: Vec<u32>,
@@ -858,6 +866,9 @@ pub struct AiWorld {
     pub next_ship_id: u32,
     #[serde(default)]
     pub next_item_id: u32,
+    /// Номер первой планеты скрипта в партии без загрузок: «последняя + 2».
+    #[serde(default)]
+    pub next_planet_id: u32,
     #[serde(default)]
     pub planet_order: Vec<u32>,
     #[serde(default)]
@@ -876,6 +887,10 @@ pub struct AiWorld {
     /// Г6 они вчерашние. Пусто — старое сохранение, до первого пересчёта берутся счёты звёзд.
     #[serde(default)]
     pub sector_counts: BTreeMap<u32, [u32; 14]>,
+    /// Ярусы удалённости созвездий 0…3: считаются при создании партии и при каждой загрузке
+    /// ([`World::recount_sector_tiers`](crate::World::recount_sector_tiers)), в сейв не пишутся; нет созвездия — 3.
+    #[serde(skip)]
+    pub sector_tiers: BTreeMap<u32, usize>,
     #[serde(default)]
     pub galaxy_counts: Option<[u32; 14]>,
     /// Следующий номер чёрной дыры: в сейв не пишется, после загрузки — наибольший номер
@@ -962,6 +977,10 @@ impl AiWorld {
 }
 
 /// Для `skip_serializing_if`: ноль.
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 pub(crate) fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }

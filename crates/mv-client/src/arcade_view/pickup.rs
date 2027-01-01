@@ -257,7 +257,8 @@ pub(super) fn item_info(f: &mut Form, res: &mut Res, it: &ItemInfo) -> &'static 
         };
         (crate::forms::label::rows(font, text, w), font.line_height())
     };
-    let (window, _, _) = shop_form::fill_space_card(f, it, &lang, &|k| res.frame(k), &measure);
+    let (window, _, _) =
+        shop_form::fill_space_card(f, it, false, &lang, &|k| res.frame(k), &measure);
     f.set_active(window, true);
     f.relayout();
     window

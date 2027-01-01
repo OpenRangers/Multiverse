@@ -776,6 +776,7 @@ impl World {
                 return n.clone();
             }
         }
-        format!("{} -{}-", names[first], c.int(10, 99))
+        let last = names[(first + names.len() - 1) % names.len()];
+        format!("{last} -{}-", c.int(10, 99))
     }
 }

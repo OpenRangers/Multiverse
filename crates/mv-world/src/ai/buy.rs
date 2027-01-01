@@ -456,10 +456,11 @@ pub(crate) fn install(v: &View, it: &mut GearItem, pos: usize, m: &crate::shopda
         TANK => it.cap = add8(it.cap, b("bonFuel")),
         ENGINE => {
             it.speed += b("bonSpeed") as i32;
-            it.jump = add8(it.jump, b("bonJump"));
+            // Прыжок и сканер — байт со знаком: бонус мода уводит их и в минус.
+            it.jump = (i64::from(it.jump_range()) + b("bonJump")) as u8;
         }
         RADAR => it.radar = add16(it.radar, b("bonRadar")),
-        SCANNER => it.scanner = add8(it.scanner, b("bonScan")),
+        SCANNER => it.scanner = (i64::from(it.scan_level()) + b("bonScan")) as u8,
         DROID => it.droid = add8(it.droid, b("bonDroid")),
         HOOK => {
             it.hook_power = add16(it.hook_power, b("bonHook"));
@@ -577,8 +578,8 @@ pub(crate) fn improve_as(v: &View, it: &mut GearItem, weapon: u8, grade: u32, su
             let (pa, pb, sa, sb, ja, jb) = bonus.engine[usize::from(pick() != 1)][g];
             let add = rd10(sp * sf(m(374571), pa, pb) + f64::from(si(sa, sb, m(254571))));
             it.speed += add as i32;
-            let jump = i32::from(it.jump) + si(ja, jb, m(354571));
-            it.jump = jump.clamp(0, 255) as u8;
+            let jump = it.jump_range() + si(ja, jb, m(354571));
+            it.jump = jump as u8;
         }
         RADAR => {
             let (a, b) = bonus.radar[g];
@@ -591,11 +592,11 @@ pub(crate) fn improve_as(v: &View, it: &mut GearItem, weapon: u8, grade: u32, su
         }
         SCANNER => {
             let (a, b) = bonus.scanner[g];
-            let p = i64::from(it.scanner);
+            let p = i64::from(it.scan_level());
             let p = p
                 + rd(p as f64 * sf(m(254571), bonus.scanner_rate.0, bonus.scanner_rate.1))
                 + i64::from(si(a, b, m(354571)));
-            it.scanner = p.clamp(0, 255) as u8;
+            it.scanner = p as u8;
         }
         DROID => {
             let (a, b) = bonus.droid[g];
@@ -1130,7 +1131,7 @@ impl<'a, 'w> Judge<'a, 'w> {
             };
             count as f64 * (w.artifact_number(("kArtefactScaner", 10.)) + extra)
         };
-        let power = (f64::from(sc.scanner) + bonus + art).max(0.);
+        let power = (f64::from(sc.scan_level()) + bonus + art).max(0.);
         if factor && crate::health::full(self.s, 21) {
             power + self.v.w.rules.balance.judgement.scanner_boost
         } else {
@@ -1529,7 +1530,7 @@ impl<'a, 'w> Judge<'a, 'w> {
                     .min(weights.speed_base)
                     .max(own + self.bonus("bonSpeed", it, eq, skip));
                 self.op(2, sp, radar > 0)
-                    + self.op(3, with(f64::from(it.jump), "bonJump"), radar > 0)
+                    + self.op(3, with(f64::from(it.jump_range()), "bonJump"), radar > 0)
             }
             RADAR => self.op(4, with(f64::from(it.radar), "bonRadar"), true),
             SCANNER => {
@@ -2913,7 +2914,7 @@ fn arrange_artifacts(
     let short_jump = eq.iter().any(|i| {
         i.installed
             && i.kind == ENGINE
-            && f64::from(i.jump) * shop_rates.jump_bonus < shop_rates.jump_floor
+            && f64::from(i.jump_range()) * shop_rates.jump_bonus < shop_rates.jump_floor
     });
     let rows: [(u8, bool); 26] = [
         (22, true),
@@ -3393,6 +3394,78 @@ impl Stored {
     }
 }
 
+/// Обновление гладких показателей `Э, Б, Д, С`: богатство — `stored` или свежая сумма.
+fn smooth_update(v: &View, ship: &Ship, money: i64, smooth: &mut Smooth, stored: Option<Stored>) {
+    let Some(hull) = v.hull(ship) else {
+        return;
+    };
+    let shop_rates = &v.w.rules.balance.purchase;
+    let eq = &ship.gear.equipment;
+    let wealth_now = stored.map(|x| x.wealth).map_or_else(
+        || {
+            money
+                + eq.iter()
+                    .chain(&ship.gear.artifacts)
+                    .map(|i| i64::from(i.price))
+                    .sum::<i64>()
+                + ship.ai.cargo.iter().map(|c| i64::from(c.cost)).sum::<i64>()
+        },
+        i64::from,
+    );
+    smooth_funds(smooth, money, wealth_now, shop_rates);
+    // `Э` — эффективности предметов, множители оценки в них не участвуют.
+    if let Some(j) = Judge::new(v, ship, smooth) {
+        let worn: Vec<(usize, &GearItem)> = eq
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.installed && i.kind != HULL)
+            .collect();
+        // Сумма — `f32` по одному прибавлению, среднее — `f32`; `Э := (4·Э + Эср)·0,2` — три округления до `f32`.
+        let mut sum = 0f32;
+        for (n, i) in &worn {
+            sum += j.eff(i, eq, is_weapon(i.kind).then_some(*n)) as f32;
+        }
+        let avg = f64::from(sum / worn.len().max(1) as f32);
+        smooth.eff = if smooth.eff != 0.0 {
+            single(single(single(shop_rates.memory * smooth.eff) + avg) * shop_rates.smoothing)
+        } else {
+            avg
+        };
+    }
+    let worn_w: i32 = eq
+        .iter()
+        .filter(|i| i.installed && i.kind != HULL)
+        .chain(ship.gear.artifacts.iter().filter(|i| i.installed))
+        .map(|i| i.size)
+        .sum();
+    let free = (f64::from(hull.size - worn_w) / f64::from(hull.size.max(1))).max(0.0);
+    smooth.free_share = single(if smooth.free_share != 0.0 {
+        (shop_rates.memory * smooth.free_share + free) * shop_rates.smoothing
+    } else {
+        free
+    });
+}
+
+/// Гладкие показатели пирата, собранного на базе доминиона: прежние — нули, поэтому `Э, Б, Д, С` равны текущим;
+/// чувствительность к цене не меняется.
+pub(crate) fn first_smooth(v: &View, s: &mut Ship) {
+    let mut smooth = Smooth {
+        eff: s.ai.smooth[0],
+        wealth: s.ai.wealth,
+        money_share: s.ai.smooth[1],
+        free_share: s.ai.smooth[2],
+        price_sense: s.ai.smooth[3],
+    };
+    smooth_update(v, s, i64::from(s.ai.money), &mut smooth, None);
+    s.ai.wealth = smooth.wealth;
+    s.ai.smooth = [
+        smooth.eff,
+        smooth.money_share,
+        smooth.free_share,
+        smooth.price_sense,
+    ];
+}
+
 /// Один вызов покупки торговца или пирата по предложениям `offers` (предметы набора или настоящего
 /// магазина; `None` — предложение без значений): меняет снаряжение, деньги и гладкие показатели; возвращает номер
 /// купленного предложения.
@@ -3410,52 +3483,7 @@ fn call(
     let trade = skill(v, ship, 3);
     let hull = v.hull(ship).cloned()?;
     // 1. Гладкие показатели.
-    {
-        let eq = ship.gear.equipment.clone();
-        let wealth_now = stored.map(|x| x.wealth).map_or_else(
-            || {
-                *money
-                    + eq.iter()
-                        .chain(&ship.gear.artifacts)
-                        .map(|i| i64::from(i.price))
-                        .sum::<i64>()
-                    + ship.ai.cargo.iter().map(|c| i64::from(c.cost)).sum::<i64>()
-            },
-            i64::from,
-        );
-        smooth_funds(smooth, *money, wealth_now, shop_rates);
-        // `Э` — эффективности предметов, множители оценки в них не участвуют.
-        if let Some(j) = Judge::new(v, ship, smooth) {
-            let worn: Vec<(usize, &GearItem)> = eq
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| i.installed && i.kind != HULL)
-                .collect();
-            // Сумма — `f32` по одному прибавлению, среднее — `f32`; `Э := (4·Э + Эср)·0,2` — три округления до `f32`.
-            let mut sum = 0f32;
-            for (n, i) in &worn {
-                sum += j.eff(i, &eq, is_weapon(i.kind).then_some(*n)) as f32;
-            }
-            let avg = f64::from(sum / worn.len().max(1) as f32);
-            smooth.eff = if smooth.eff != 0.0 {
-                single(single(single(shop_rates.memory * smooth.eff) + avg) * shop_rates.smoothing)
-            } else {
-                avg
-            };
-        }
-        let worn_w: i32 = eq
-            .iter()
-            .filter(|i| i.installed && i.kind != HULL)
-            .chain(ship.gear.artifacts.iter().filter(|i| i.installed))
-            .map(|i| i.size)
-            .sum();
-        let free = (f64::from(hull.size - worn_w) / f64::from(hull.size.max(1))).max(0.0);
-        smooth.free_share = single(if smooth.free_share != 0.0 {
-            (shop_rates.memory * smooth.free_share + free) * shop_rates.smoothing
-        } else {
-            free
-        });
-    }
+    smooth_update(v, ship, *money, smooth, stored);
     // 2. Сдать бесполезное.
     'sell: loop {
         let j = Judge::new(v, ship, smooth)?;
@@ -3702,18 +3730,15 @@ fn calls(
     draws: &mut shop::Draws,
     next_id: &mut u32,
     sets: &mut Vec<OfferSet>,
+    stored: &mut Option<i32>,
 ) {
+    let mut stored = stored.take();
     for _ in 0..v.w.rules.balance.purchase.attempts {
         let Some(set) = seller.offer_set(v, ship, draws, *next_id) else {
             break;
         };
         *draws = set.draws();
         let before = *money;
-        let cached = if sets.is_empty() {
-            garrison_wealth(ship, seller)
-        } else {
-            None
-        };
         if call(
             v,
             ship,
@@ -3721,7 +3746,7 @@ fn calls(
             smooth,
             &set_items(v, &set),
             log,
-            cached.map(Stored::wealth),
+            stored.take().map(Stored::wealth),
         )
         .is_some()
         {
@@ -3766,7 +3791,7 @@ fn set_items(v: &View, set: &OfferSet) -> Vec<Option<GearItem>> {
 /// набор не создаётся (тяг генераторов нет), предложения — не надетые предметы магазина планеты или станции, кроме
 /// взятых раньше в эти сутки; купленное уходит из магазина (`Bought::taken`), снятое старое уничтожается (за остаточную
 /// цену, как без правила). Повтор — пока вызов делает корабль богаче.
-fn shop_purchase(v: &View, s: &Ship, seller: Seller) -> Option<Bought> {
+fn shop_purchase(v: &View, s: &Ship, seller: Seller, mut stored: Option<i32>) -> Option<Bought> {
     let shop = match seller {
         Seller::Planet(p) => &p.shop,
         Seller::Station(st) => &v.ship(st.id).unwrap_or(st).shop,
@@ -3803,7 +3828,6 @@ fn shop_purchase(v: &View, s: &Ship, seller: Seller) -> Option<Bought> {
         taken: Vec::new(),
         wear_log: Vec::new(),
     };
-    let mut cached = garrison_wealth(s, seller);
     for _ in 0..v.w.rules.balance.purchase.attempts {
         let before = money;
         if let Some(k) = call(
@@ -3813,7 +3837,7 @@ fn shop_purchase(v: &View, s: &Ship, seller: Seller) -> Option<Bought> {
             &mut smooth,
             &offers,
             &mut log,
-            cached.take().map(Stored::wealth),
+            stored.take().map(Stored::wealth),
         ) && let Some(it) = offers[k].take()
         {
             log.taken.push(it.id);
@@ -3840,7 +3864,19 @@ fn shop_purchase(v: &View, s: &Ship, seller: Seller) -> Option<Bought> {
 /// торговли товарами. Возвращает наборы предложений по порядку (тяги генераторов) и итог; без покупок и продаж итог —
 /// только новые гладкие показатели.
 pub fn purchase(v: &View, s: &Ship, seller: Seller, kit: bool) -> (Vec<OfferSet>, Option<Bought>) {
-    purchase_impl(v, s, seller, true, kit)
+    purchase_impl(v, s, seller, true, kit, garrison_wealth(s, seller))
+}
+
+/// [`purchase`] на стоянке: `stored` — богатство последнего пересчёта, если после него корабль платил —
+/// рейнджер за заправку после продажи груза; платы не было — `None`.
+pub(super) fn purchase_stored(
+    v: &View,
+    s: &Ship,
+    seller: Seller,
+    stored: Option<i32>,
+) -> (Vec<OfferSet>, Option<Bought>) {
+    let stored = stored.or_else(|| garrison_wealth(s, seller));
+    purchase_impl(v, s, seller, true, true, stored)
 }
 
 /// «Необходимый комплект» в отдельном действии, без предварительной обычной покупки.
@@ -3848,7 +3884,7 @@ pub(super) fn purchase_kit(v: &View, s: &Ship, seller: Seller) -> (Vec<OfferSet>
     if !kit_needed(v, s) {
         return (Vec::new(), None);
     }
-    purchase_impl(v, s, seller, false, true)
+    purchase_impl(v, s, seller, false, true, garrison_wealth(s, seller))
 }
 
 fn purchase_impl(
@@ -3857,6 +3893,7 @@ fn purchase_impl(
     seller: Seller,
     regular: bool,
     kit: bool,
+    mut stored: Option<i32>,
 ) -> (Vec<OfferSet>, Option<Bought>) {
     let shop_rates = &v.w.rules.balance.purchase;
     // Без таблиц предметов (слепок снят без папки игры) значений предложений нет — только тяги набора.
@@ -3897,7 +3934,7 @@ fn purchase_impl(
         .unwrap_or(v.next_item_id());
     let from_shop = regular && v.w.rule_on(32) && !flagship;
     if from_shop {
-        let Some(b) = shop_purchase(v, s, seller) else {
+        let Some(b) = shop_purchase(v, s, seller, stored.take()) else {
             return (Vec::new(), None);
         };
         if !kit
@@ -3941,6 +3978,7 @@ fn purchase_impl(
             &mut draws,
             &mut next_id,
             &mut sets,
+            &mut stored,
         );
     }
     // «Необходимый комплект»: обычные вызовы с повтором по наборам генератора (и при байте 32),
@@ -3959,6 +3997,7 @@ fn purchase_impl(
                 &mut draws,
                 &mut next_id,
                 &mut sets,
+                &mut stored,
             );
             if !kit_needed(v, &ship) {
                 break;

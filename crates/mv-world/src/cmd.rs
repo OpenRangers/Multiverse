@@ -903,6 +903,7 @@ impl World {
                 shop_seen: None,
                 shop_left: None,
                 gov_said: None,
+                offer_day: None,
                 hull_note: None,
                 one_day: false,
                 one_day_ready: false,
@@ -1099,6 +1100,20 @@ impl World {
         }
     }
 
+    /// «Конец хода» на карте системы: у корабля в обычном космосе с расчётной скоростью ровно 0 снимается любой приказ, телепорт тоже; под
+    /// замком приказов скрипта — остаётся. Сутки, которые идут без нажатия, этого не делают.
+    fn drop_stuck_order(&mut self, sid: ShipId) {
+        let stuck = (self.ships.get(&sid)).is_some_and(|s| {
+            s.order.kind != OrderKind::None
+                && crate::targets::in_space(s)
+                && self.day_speed(s) == 0.0
+        });
+        if stuck && self.give_order(sid, Order::none()) {
+            let s = self.ships.get_mut(&sid).expect("корабль игрока есть");
+            s.ai.absolute = false;
+        }
+    }
+
     fn apply_cmd(&mut self, player: PlayerId, cmd: &Command) -> Result<(), Reject> {
         let p = self.players.get(&player).ok_or(Reject::NoPlayer)?;
         let sid = p.ship;
@@ -1224,6 +1239,7 @@ impl World {
             Command::Ready(r) => {
                 // «Конец хода» в ангаре военной базы в день вылета: с базой или взлёт.
                 if *r {
+                    self.drop_stuck_order(sid);
                     self.wb_depart_choice(sid);
                 } else {
                     self.takeoff_undone(player, sid);
@@ -1236,6 +1252,7 @@ impl World {
                 return Ok(());
             }
             Command::ReadyNoFlight => {
+                self.drop_stuck_order(sid);
                 let p = self.players.get_mut(&player).ok_or(Reject::NoPlayer)?;
                 p.ready = true;
                 if !p.one_day {

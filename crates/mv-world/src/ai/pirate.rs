@@ -8,12 +8,19 @@ use super::view::*;
 use super::{Act, Patch};
 use crate::model::*;
 
+/// Пират живёт по порядку клана: подвид 1…3 **и** владелец
+/// 7. С другим владельцем (его меняет только скрипт мода) — порядок независимого, а по одному подвиду решаются очередь,
+/// «сервисная» планета, выбор врага, свободное место, починка надетого, оценка покупок и отношение к рейнджеру.
+pub(crate) fn is_clan(s: &Ship) -> bool {
+    s.look.pirate_kind != 0 && s.owner == OWNER_PIRATES
+}
+
 /// «Прыжок на бой рядом» независимого пирата, без тяг: трюм без товаров;
-/// только подвид 0; звёзды по таблице расстояний своей звезды с элемента 1, пока расстояние ≤ радиуса прыжка; первая, где идёт бой, звезда коалиционная или `топливо div 2 >` расстояния, `кораблей − 3 ≥ доминаторов` и
+/// не клановый; звёзды по таблице расстояний своей звезды с элемента 1, пока расстояние ≤ радиуса прыжка; первая, где идёт бой, звезда коалиционная или `топливо div 2 >` расстояния, `кораблей − 3 ≥ доминаторов` и
 /// кораблей < 13. Сторона звезды не проверяется.
 fn battle_near(v: &View, s: &Ship) -> Option<StarId> {
     let raider = &v.w.rules.balance.raider;
-    if s.look.pirate_kind != 0 || s.ai.cargo.iter().any(|c| c.count != 0) {
+    if is_clan(s) || s.ai.cargo.iter().any(|c| c.count != 0) {
         return None;
     }
     let here = s.star;
@@ -42,10 +49,10 @@ fn battle_near(v: &View, s: &Ship) -> Option<StarId> {
 
 pub fn decide(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
     let mut tree = Tree::new(s);
-    if s.look.pirate_kind == 0 {
-        independent(v, s, rng, patch, &mut tree);
-    } else {
+    if is_clan(s) {
         clan(v, s, rng, patch, &mut tree);
+    } else {
+        independent(v, s, rng, patch, &mut tree);
     }
     let (act, abs) = tree.finish();
     patch.absolute = abs;
@@ -145,11 +152,7 @@ fn nearest_target(v: &View, s: &Ship, tree: &Tree) -> Option<Goal> {
     };
     let mut goal = None;
     for p in v.planets_of(s.star) {
-        let fits = if s.look.pirate_kind == 0 {
-            coalition(p.owner) || p.owner == OWNER_PIRATES
-        } else {
-            p.owner == OWNER_PIRATES
-        };
+        let fits = p.owner == OWNER_PIRATES || (!is_clan(s) && coalition(p.owner));
         let t = turns(crate::path::dist(me, v.planet_pos(p)), speed);
         if fits && t < best {
             (best, goal) = (t, Some(Goal::Land(p.id)));
@@ -197,10 +200,10 @@ fn repeat_partner(v: &View, s: &Ship, p: &Ship, tree: &mut Tree) -> bool {
     }
     let fits = |planet: PlanetId| {
         v.w.planets.get(&planet).is_some_and(|x| {
-            if s.look.pirate_kind == 0 {
-                x.owner != OWNER_DOMINATORS
-            } else {
+            if is_clan(s) {
                 x.owner == OWNER_PIRATES
+            } else {
+                x.owner != OWNER_DOMINATORS
             }
         })
     };
@@ -211,15 +214,9 @@ fn repeat_partner(v: &View, s: &Ship, p: &Ship, tree: &mut Tree) -> bool {
     };
     let full = v.tank_full(s);
     if p.star != s.star || p.hyper {
-        let fuel = |z: StarId| {
-            v.tank(s)
-                .is_some_and(|(f, _)| i64::from(f / rates.fuel_div) >= v.dist_round(s.star, z))
-        };
-        let go = |z: StarId| {
-            coalition_star(v, z)
-                && z != s.star
-                && (v.dist_round(s.star, z) <= v.jump_radius(s) || full)
-        };
+        // Обе проверки — по точному расстоянию между звёздами.
+        let fuel = |z: StarId| v.half_tank_reaches(s, z);
+        let go = |z: StarId| coalition_star(v, z) && z != s.star && (v.jump_reaches(s, z) || full);
         let z = p.order.obj;
         let to = if p.order.kind == OrderKind::Jump && (coalition_star(v, z) || fuel(z)) {
             z
@@ -274,7 +271,8 @@ fn repeat_partner(v: &View, s: &Ship, p: &Ship, tree: &mut Tree) -> bool {
                 return true;
             }
         }
-        OrderKind::Follow if days < rates.repeat_follow && obj != s.id => {
+        // И когда лидер следует за самим пиратом: следование за собой.
+        OrderKind::Follow if days < rates.repeat_follow => {
             tree.set(Goal::Follow(obj, 0), false);
             return true;
         }
@@ -306,7 +304,7 @@ fn clan(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut Tre
     let here = s.star;
     drop_dead_follow(v, s, tree);
     drop_gone_dock(v, s, tree);
-    let queue = local_queue(v, here, |p| p.owner == s.owner);
+    let queue = local_queue(v, s, |p| p.owner == s.owner);
     patch.planet_queue = Some(queue.clone());
     // Пересчёты страха клана: в общей части суток и в дереве — с одним входом,
     // третий — после выбора врага и погони. Каждый со страхом делит давление набега пополам, кроме страха «нет годного
@@ -370,28 +368,42 @@ fn clan(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut Tre
                 land_abs(tree, e, here);
             } else if let Some(st) = nearest_station(v, s) {
                 tree.set(Goal::Dock(st), true);
+            } else {
+                pursue(v, me, tree, patch, rng, pursuit_enemy, raider.pursuit);
             }
         }
-        // Страх в пиратской звезде: форсаж, если приказ — посадка или прыжок.
-        super::afterburner::call_if_fleeing(v, s, tree, patch);
-        board_base(v, s, patch, tree);
-        return;
+        // Страх в пиратской звезде: форсаж, если приказ — посадка или прыжок; иначе ещё
+        // одна погоня. Пропускается только п. 5, пп. 6–12 идут как обычно.
+        if matches!(tree.kind(), OrderKind::Land | OrderKind::Jump) {
+            super::afterburner::call(v, s, tree, patch);
+        } else {
+            pursue(v, me, tree, patch, rng, pursuit_enemy, raider.pursuit);
+        }
     }
+    let fled = fear && pirate_star;
 
     // Обычный путь: предметы в радиусе крюка — в список подбора.
-    let mut list = pickup_list(v, s);
-    patch.pickups = Some(list.clone());
-    // Есть напарник — повтор его приказа; сделан или свой приказ «абсолютный» — сутки кончены.
-    if with_partner(v, s, patch, tree) {
-        return;
+    let mut list = if fled {
+        s.ai.pickups.clone()
+    } else {
+        pickup_list(v, s)
+    };
+    if !fled {
+        patch.pickups = Some(list.clone());
+        // Есть напарник — повтор его приказа; сделан или свой приказ «абсолютный» — сутки кончены.
+        if with_partner(v, s, patch, tree) {
+            return;
+        }
     }
 
     // Повреждён и приказа нет — случайная планета очереди, не «абсолютно».
-    patch.tag = if tree.empty() {
-        "clan:пусто"
-    } else {
-        "clan:с приказом"
-    };
+    if !fled {
+        patch.tag = if tree.empty() {
+            "clan:пусто"
+        } else {
+            "clan:с приказом"
+        };
+    }
     if v.damaged(s) && tree.empty() && !queue.is_empty() {
         patch.tag = "clan:ремонт";
         let i = rng.int(0, queue.len() as i32 - 1) as usize;
@@ -617,7 +629,7 @@ fn independent(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tre
     let here = s.star;
     // Страх; цикл угроз может сменить врага — дальше решение видит нового.
     // Два пересчёта страха за сутки и давление набега.
-    let (fear0, changed, pressure) = super::fear::independent_pirate_day(v, s, patch.released);
+    let (fear0, changed, pressure) = super::fear::independent_pirate_day(v, s, patch);
     patch.in_fear = Some(fear0);
     let renewed;
     let s = if changed.is_some() || pressure != s.ai.pressure {
@@ -643,7 +655,13 @@ fn independent(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tre
         patch.tag = "нез:отступление";
         return;
     }
-    let queue = pirate_queue(v, s);
+    // Подвид 1…3 с владельцем не 7: очередь — планеты его владельца в этой звезде.
+    let odd = s.look.pirate_kind != 0;
+    let queue = if odd {
+        local_queue(v, s, |p| p.owner == s.owner)
+    } else {
+        pirate_queue(v, s)
+    };
     patch.planet_queue = Some(queue.clone());
     let fear = fear0;
 
@@ -706,7 +724,7 @@ fn independent(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tre
         got
     };
 
-    if !fear && !got && desired_free(v, s, false) > free_space(s) {
+    if !fear && !got && desired_free(v, s, odd) > free_space(s) {
         // Станция — первая по списку звезды, на которую можно сесть, как в шаге страха. Нет такой
         // — приказ не меняется: к планете — только при `U ≤ 0,8`.
         if rng.unit() > v.w.rules.balance.pirate.station {
@@ -731,10 +749,20 @@ fn independent(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tre
     if (!tree.absolute || tree.empty()) && !got && (!fear || tree.empty()) {
         let mut enemy = (s.ai.enemy != 0).then_some(s.ai.enemy);
         patch.tag = "нез:погоня";
-        let hunt = (can_pick && v.armed(s) && !enemy_ok(v, s, false))
+        let hunt = (!odd && can_pick && v.armed(s) && !enemy_ok(v, s, false))
             .then(|| guarded_prey(v, s))
             .flatten();
-        if let Some(g) = hunt {
+        if odd {
+            // Выбор врага решает подвид: по-клановому — без крюка и вымогательства, прежний враг забывается
+            // после трёх суток стоянки.
+            if v.armed(s) && !enemy_ok(v, s, true) {
+                patch.tag = "нез:выбор клана";
+                enemy = clan_pick(v, s, rng);
+                patch.enemy = Some(enemy.unwrap_or(0));
+            } else if !enemy_ok(v, s, true) {
+                enemy = None;
+            }
+        } else if let Some(g) = hunt {
             // Охраняемый игроком корабль — враг до обычного выбора, без тяг и вымогательства.
             patch.tag = "нез:охраняемый";
             enemy = Some(g);
@@ -750,12 +778,14 @@ fn independent(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tre
                 // полёт к цели, за деньги приказ прежний, а следовавший за целью решает сутки заново.
                 // Ранний выход упрощённой ветви (Шанс > 0,5) — «тяг нет, вымогательства нет».
                 // Враг — игрок: оклик, ответ — команда суток, погоня идёт (Ч-56).
+                // С врага с ограничением цели 6 при выборе не вымогают ([`extort::at_pick`]).
                 let mut paid = false;
+                let ask = !quick && extort::at_pick(&f);
                 if f.player.is_some() {
-                    if !quick {
+                    if ask {
                         extort::demand(v, s, &f, rng, patch);
                     }
-                } else if !quick
+                } else if ask
                     && let Some(x) = extort::attempt(v, s, &f, rng, extort::next_id(v, patch))
                 {
                     if x.paid {
@@ -794,7 +824,8 @@ fn independent(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tre
     }
     // Приказа нет и страха нет — «сервисная» планета: первая запись очереди или случайная; посадка не «абсолютная».
     if tree.empty() && !fear && !queue.is_empty() {
-        let first = !v.tank_full(s) || v.damaged(s) || rng.unit() < raider.priority;
+        // У подвида 1…3 — всегда случайная, без проверок и без `U`.
+        let first = !odd && (!v.tank_full(s) || v.damaged(s) || rng.unit() < raider.priority);
         let e = if first {
             queue[0]
         } else {

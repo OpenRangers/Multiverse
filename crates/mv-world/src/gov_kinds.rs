@@ -434,6 +434,25 @@ impl World {
         None
     }
 
+    /// Показанное задание вида 1, 3 или 4 ещё выполнимо ([`World::offer_held`]).
+    pub(crate) fn kind_offer_alive(&self, v: &View, sid: ShipId, from: &Planet, q: &Quest) -> bool {
+        if q.kind == DEF_SYSTEM {
+            let counts = self.stars.get(&q.target).map(|s| s.ai.quest_counts);
+            return counts.is_some_and(|c| c.dominators == 0 && c.pirates > 0);
+        }
+        let Some(k) = self.ships.get(&q.target) else {
+            return false;
+        };
+        if q.kind == DEF_SHIP {
+            return self.guard_star_ok(sid, k.star);
+        }
+        self.victim_fits(v, k, from)
+            && self.quest_star_open(sid, k.star)
+            && self.stars.get(&k.star).is_some_and(|st| {
+                st.ai.control[0] != crate::ai::view::SIDE_DOMINATORS && !st.ai.faction
+            })
+    }
+
     /// Корабль годен целью уничтожения.
     fn victim_fits(&self, v: &View, k: &Ship, from: &Planet) -> bool {
         let script = self.ai.script_ships.iter().any(|x| x.ship == k.id);

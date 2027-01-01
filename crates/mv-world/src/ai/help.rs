@@ -71,11 +71,11 @@ fn order_on(x: &Ship, t: ShipId) -> bool {
     }
 }
 
-/// У корабля есть враг в его звезде.
+/// У корабля есть враг в его звезде: сравнивается звезда, в которой враг числится, — и летящий сюда гипером.
 fn has_enemy_here(v: &View, x: &Ship) -> bool {
     x.ai.enemy != 0
         && v.ship(x.ai.enemy)
-            .is_some_and(|e| e.id != x.id && e.star == x.star && !e.hyper)
+            .is_some_and(|e| e.id != x.id && e.star == x.star)
 }
 
 /// Кандидат в помощники до тяги. `reach` — квадрат радиуса связи просящего.
@@ -313,7 +313,8 @@ pub fn ask(
                 target: t.id,
                 money: 0,
                 day: v.day(),
-                answer: None,
+                // Под маскировкой окно не открывается: сразу «нет», со всеми последствиями отказа.
+                answer: crate::cloak::hides_from_talk(v.w, x, a).then_some(false),
             });
             slight();
             rate(asked_activity(cfg, t, x));

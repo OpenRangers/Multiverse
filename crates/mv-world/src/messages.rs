@@ -229,6 +229,10 @@ impl World {
     /// только перед последними сутками ([`World::player_travel_runs`]).
     pub(crate) fn turn_end_messages(&mut self) {
         for sid in self.message_ships() {
+            // Сутки после боя с Терроном — не конец хода.
+            if self.after_terron.contains(&sid) {
+                continue;
+            }
             let flying = (self.players.values()).any(|p| {
                 p.ship == sid && p.auto && !p.ready && !self.continuous_turn.contains(&p.id)
             });

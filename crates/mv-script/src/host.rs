@@ -8,9 +8,20 @@ pub trait ScriptHost {
     fn library_import(&self, lib: &str, _name: Option<&str>) -> Result<Vec<crate::Var>, String> {
         Err(format!("Failed to load library {lib}"))
     }
-    /// Доступ к переменным состояния или диалога скрипта.
-    fn block_vars(&mut self, _key: usize) -> Option<&mut Vec<crate::Var>> {
-        None
+    /// Переменные кода с ключом `key`: состояния, диалога, кода действия. Код уже
+    /// идёт — переменные идущего ([`Self::park_vars`]).
+    fn load_vars(&mut self, _key: usize) -> Vec<crate::Var> {
+        Vec::new()
+    }
+    /// Вернуть их после запуска — туда, откуда взяты.
+    fn store_vars(&mut self, _key: usize, _vars: Vec<crate::Var>) {}
+    /// Код с ключом `key` зовёт мир, а тот может войти в этот же код: на время вызова переменные лежат у хоста. Негде — хост отдаёт их назад.
+    fn park_vars(&mut self, _key: usize, vars: Vec<crate::Var>) -> Result<(), Vec<crate::Var>> {
+        Err(vars)
+    }
+    /// Забрать отданное последним [`Self::park_vars`] — с правками вложенных запусков.
+    fn unpark_vars(&mut self) -> Vec<crate::Var> {
+        Vec::new()
     }
 
     /// `Rnd(a, b)` — одна тяга `I[a, b]` генератора галактики хоста.

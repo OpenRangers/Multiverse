@@ -166,22 +166,20 @@ pub(super) fn alarm_repair(v: &View, s: &Ship) -> (Option<i32>, bool) {
 }
 
 pub(crate) fn under_script(v: &View, s: &Ship) -> bool {
-    if s.ai.script_absolute != 0 {
-        return true;
-    }
-    if let Some(o) = v.w.script_state_order(s.id) {
-        return o != crate::scripts::StateOrder::Ai;
-    }
-    v.w.ai
-        .script_ships
-        .iter()
-        .find(|b| b.ship == s.id && b.state > 0)
-        .is_some_and(|b| super::ranger::script_kind(&b.script, b.state, s) != Some(None))
+    v.w.under_script(s)
+}
+
+/// Сутки стоянки ведёт скрипт: корабль привязан к нему, и при этом вид состояния
+/// не 5 либо стоит абсолютный приказ. Замок без привязки дел не отменяет: торговля, починка, покупки и тяги идут каждые
+/// сутки, не ставится только приказ.
+fn held(v: &View, s: &Ship) -> bool {
+    (v.w.script_bound_to(s.id) || v.w.ai.script_ships.iter().any(|b| b.ship == s.id))
+        && under_script(v, s)
 }
 
 /// Планета, на которой корабль торгует: жилая коалиционная или пиратская, корабль не под скриптом.
 fn market<'w>(v: &View<'w>, s: &Ship, planet: Option<&'w Planet>) -> Option<&'w Planet> {
-    planet.filter(|p| trade::trade_planet(p) && !under_script(v, s))
+    planet.filter(|p| trade::trade_planet(p) && !held(v, s))
 }
 
 /// Продавец шага «покупка снаряжения»: планета владельца 0…4 или 7 либо станция вида 6…13, к которой корабль
@@ -246,131 +244,114 @@ pub(super) fn sell_removed(v: &View, s: &mut Ship) -> Vec<u32> {
     sold
 }
 
+/// Итог дел без покупки: снаряжение и деньги корабля `s` как есть.
+fn unbought(v: &View, s: &Ship) -> super::buy::Bought {
+    super::buy::Bought {
+        equipment: s.gear.equipment.clone(),
+        artifacts: None,
+        nodes_in: None,
+        money: s.ai.money,
+        wealth: s.ai.wealth,
+        smooth: s.ai.smooth,
+        next_item_id: v.next_item_id(),
+        bought: Vec::new(),
+        sold: Vec::new(),
+        taken: Vec::new(),
+        wear_log: Vec::new(),
+    }
+}
+
+/// «Надеть лучшее» и оптимизация трюма: сразу после починки —
+/// до продажи груза, прогресса и ремонта корпуса, поэтому и в сутки, «занятые» ремонтом. Раскладка;
+/// лишнее надетое при нехватке желаемого места; снятое — продать (протоплазма в исключениях — сдача узлами с
+/// тренировкой, [`surrender_removed`]); места всё ещё не хватает — товары месту стоянки. Корабль под скриптом шага не
+/// делает. Итог — корабль после них (в `patch` — снаряжение, деньги, сделки); ничего не изменилось — `None`.
+fn optimize(v: &View, s: &Ship, planet: Option<&Planet>, patch: &mut Patch) -> Option<Ship> {
+    if held(v, s) {
+        return None;
+    }
+    let mut cur = s.clone();
+    let mut changed = super::buy::arrange(v, &mut cur);
+    let mut sold = super::buy::shed_excess(v, &mut cur);
+    if surrender_removed(v, &mut cur) {
+        patch.nodes_in = Some(super::buy::NodesIn::of(&cur));
+        changed = true;
+    }
+    sold.extend(sell_removed(v, &mut cur));
+    patch.wear_log.append(&mut cur.ai.wear_log);
+    if let Some(t) = trade::sell_overload(v, &cur, seller(v, s, planet), patch.trade.as_ref()) {
+        load_trade(&mut cur, &t);
+        patch.trade = Some(t);
+        changed = true;
+    }
+    if !changed && sold.is_empty() {
+        return None;
+    }
+    if cur.gear.artifacts != s.gear.artifacts {
+        patch.artifacts = Some(cur.gear.artifacts.clone());
+    }
+    let b = patch.bought.get_or_insert_with(|| unbought(v, &cur));
+    b.equipment.clone_from(&cur.gear.equipment);
+    b.money = cur.ai.money;
+    b.sold.extend(sold);
+    Some(cur)
+}
+
+/// Трюм и деньги корабля после сделок `t`.
+fn load_trade(s: &mut Ship, t: &trade::Trade) {
+    (s.ai.cargo, s.ai.money, s.gear.cargo) = (t.cargo, t.money, t.weight);
+}
+
+/// Торговля товарами посадки: итог `next` — поверх продажи перегруза, деньги — и в итог починки и оптимизации. Возвращает
+/// корабль после сделок.
+fn traded(s: &Ship, next: Option<trade::Trade>, patch: &mut Patch) -> Ship {
+    let mut cur = s.clone();
+    patch.trade = trade::after(patch.trade.take(), next);
+    if let Some(t) = &patch.trade {
+        load_trade(&mut cur, t);
+        if let Some(b) = &mut patch.bought {
+            b.money = t.money;
+        }
+    }
+    cur
+}
+
 /// Шаг «покупка снаряжения»: корабль не под скриптом, продавец —
 /// планета или станция. Звезда не игрока — продавец выдумывает набор предложений: на планете покупают транспорт и пират, у станции — пират
-/// и воин (`super::buy`, повтор наборов); рейнджер — только тяги одного набора; торговец у станции шага не делает.
-/// После покупки на планете — доход лайнера и дипломата.
+/// и воин (`super::buy`, повтор наборов); рейнджер — только тяги одного набора; торговец до станции не доходит. `s` —
+/// корабль после починки, оптимизации и торговли. После покупки на планете — доход лайнера и дипломата.
 fn buy(v: &View, s: &Ship, planet: Option<&Planet>, rng: &mut ShipRng, patch: &mut Patch) {
-    buy_then(v, s, planet, rng, patch, Landing::Finish);
+    // Воин у станции уже тренировался перед ремонтом корпуса.
+    if buy_then(v, s, planet, None, patch) && s.look.label != LABEL_MILITARY {
+        land_finish(v, s, planet, rng, patch);
+    }
 }
 
-enum Landing {
-    SortOnly,
-    BeforeGoods,
-    Finish,
-}
-
-/// Покупка; `Finish` — сразу и конец дел посадки ([`land_finish`]: прогресс, тренировка). Рейнджер на планете
-/// заканчивает дела сам — после покупки товара и незаконных сделок ([`illegal_deals`]). `true` — покупка дошла до конца
-/// дел (ранние выходы — под сценарием, нет продавца, транспорт у станции — без прогресса, как раньше).
+/// Покупка без конца дел посадки ([`land_finish`]: прогресс, тренировка). Рейнджер на планете заканчивает дела сам — после
+/// покупки товара и незаконных сделок ([`illegal_deals`]). `stored` — богатство до платы за заправку. `true` — покупка была (корабль не под сценарием, продавец есть).
 fn buy_then(
     v: &View,
     s: &Ship,
     planet: Option<&Planet>,
-    rng: &mut ShipRng,
+    stored: Option<i32>,
     patch: &mut Patch,
-    stage: Landing,
 ) -> bool {
-    if under_script(v, s) {
+    if held(v, s) {
         return false;
     }
     let Some(seller) = seller(v, s, planet) else {
         return false;
     };
     let sets = v.offer_sets;
-    // Итог покупки, записанный ранней сдачей узлов (флагман, рейнджер у центра рейнджеров): снаряжение после раскладки и
-    // продажи ниже его заменяет — оно строится от корабля после сдачи.
-    let early = patch.bought.is_some();
-    // Оптимизация инвентаря на посадке — у всех кораблей с продавцом, до покупки.
-    let mut opt = s.clone();
-    if let Some(t) = &patch.trade {
-        opt.ai.money = t.money;
-    }
-    // Сначала раскладка «надеть лучшее».
-    let arranger = matches!(
-        s.look.label,
-        LABEL_RANGER | LABEL_PIRATE | LABEL_TRANSPORT | LABEL_MILITARY
-    );
-    let arranged = arranger && super::buy::arrange(v, &mut opt);
-    let mut sold = if arranger {
-        super::buy::shed_excess(v, &mut opt)
-    } else {
-        Vec::new()
-    };
-    // Протоплазма в исключениях — сдача узлами с тренировкой, а не продажа: только если продажа до неё дошла
-    // бы (незащищённая, со второго предмета). Флагман сдаёт её раньше, до починки ([`flagship_surrender`]), рейнджер у
-    // центра рейнджеров — в начале дел у станции ([`ranger_center`]); здесь остаются «дней без игрока > 100».
-    let surrendered = keeps_nodes(v, &opt)
-        && opt
-            .gear
-            .equipment
-            .iter()
-            .skip(1)
-            .any(|i| i.kind == crate::item_look::PROTOPLASM && !i.no_drop)
-        && super::buy::surrender_nodes(v, &mut opt) > 0;
-    if surrendered {
-        patch.nodes_in = Some(super::buy::NodesIn::of(&opt));
-    }
-    sold.extend(sell_removed(v, &mut opt));
-    patch.wear_log.append(&mut opt.ai.wear_log);
-    let mut goods = opt.clone();
-    if let Some(t) = &patch.trade {
-        goods.ai.cargo = t.cargo;
-        goods.gear.cargo = t.weight;
-    }
-    let goods_sold = match trade::sell_overload(v, &goods, Some(seller), patch.trade.as_ref()) {
-        Some(t) => {
-            opt.ai.money = t.money;
-            patch.trade = Some(t);
-            true
-        }
-        None => false,
-    };
-    // Артефакты после раскладки и продажи до самой покупки.
-    if opt.gear.artifacts != s.gear.artifacts {
-        patch.artifacts = Some(opt.gear.artifacts.clone());
-    }
-    // Проданное или переложенное без покупки — итогом покупки без наборов (снаряжение и деньги корабля).
-    let sold_only = |patch: &mut Patch, purchased: bool| {
-        if (arranged || goods_sold || surrendered || !sold.is_empty())
-            && (patch.bought.is_none() || (early && !purchased))
-        {
-            patch.bought = Some(super::buy::Bought {
-                equipment: opt.gear.equipment.clone(),
-                artifacts: None,
-                nodes_in: None,
-                money: opt.ai.money,
-                wealth: s.ai.wealth,
-                smooth: s.ai.smooth,
-                next_item_id: v.next_item_id(),
-                bought: Vec::new(),
-                sold: sold.clone(),
-                taken: Vec::new(),
-                wear_log: Vec::new(),
-            });
-        }
-    };
-    if matches!(stage, Landing::SortOnly) {
-        sold_only(patch, false);
-        return false;
-    }
     let buyer = match seller {
         Seller::Planet(_) => matches!(s.look.label, LABEL_TRANSPORT | LABEL_PIRATE | LABEL_RANGER),
         Seller::Station(_) => {
-            if s.look.label == LABEL_TRANSPORT {
-                sold_only(patch, false);
-                return false;
-            }
             matches!(s.look.label, LABEL_PIRATE | LABEL_MILITARY | LABEL_RANGER)
         }
     };
-    let mut purchased = false;
     if buyer {
-        // Корабль после ремонта корпуса, торговли товарами (пират продал весь груз) и продажи снятого: прочность, трюм,
-        // снаряжение и деньги.
+        // Корабль и после ремонта корпуса.
         let mut cur = s.clone();
-        cur.gear.equipment = opt.gear.equipment.clone();
-        cur.gear.artifacts = opt.gear.artifacts.clone();
         if let Some(hp) = patch.hull_hp
             && let Some(h) = cur
                 .gear
@@ -380,13 +361,8 @@ fn buy_then(
         {
             h.hp = hp;
         }
-        if let Some(t) = &patch.trade {
-            cur.ai.cargo = t.cargo;
-            cur.gear.cargo = t.weight;
-        }
-        cur.ai.money = opt.ai.money;
         if sets {
-            let (offers, bought) = super::buy::purchase(v, &cur, seller, true);
+            let (offers, bought) = super::buy::purchase_stored(v, &cur, seller, stored);
             patch.offers = offers;
             if let Some(mut b) = bought {
                 patch.wear_log.append(&mut b.wear_log);
@@ -401,8 +377,10 @@ fn buy_then(
                 cur.gear.equipment = b.equipment.clone();
                 crate::model::World::sync_hull_look(&mut cur);
                 cur.ai.money = b.money;
+                if let Some(early) = &patch.bought {
+                    b.sold.splice(0..0, early.sold.iter().copied());
+                }
                 patch.bought = Some(b);
-                purchased = true;
             }
         }
         if let Seller::Planet(p) = seller
@@ -413,11 +391,6 @@ fn buy_then(
     } else if sets {
         let set = seller.offer_set(v, s, &seller.draws(v), v.next_item_id());
         patch.offers = set.into_iter().collect();
-    }
-    sold_only(patch, purchased);
-    // Воин у станции уже тренировался перед ремонтом корпуса.
-    if matches!(stage, Landing::Finish) && s.look.label != LABEL_MILITARY {
-        land_finish(v, s, planet, rng, patch);
     }
     true
 }
@@ -498,30 +471,12 @@ fn land_finish(v: &View, s: &Ship, planet: Option<&Planet>, rng: &mut ShipRng, p
     }
 }
 
-/// Флагман военных на коалиционной планете (владелец 0…4) или у станции: до починки и прочего вся незащищённая протоплазма трюма сдаётся узлами (опыт ×2) с
+/// Флагман военных на коалиционной планете или у носителя — станции, а по приказу скрипта и другого корабля: до починки и прочего вся
+/// протоплазма трюма, и под запретом выброса или с привязкой к скрипту, сдаётся узлами (опыт ×2) с
 /// тренировкой — каждые сутки на месте, и в «занятые» починкой. Итог — корабль после сдачи (в `patch` — узлы и
 /// снаряжение без протоплазмы); сдачи нет — `None`.
-fn flagship_surrender(
-    v: &View,
-    s: &Ship,
-    planet: Option<&Planet>,
-    patch: &mut Patch,
-) -> Option<Ship> {
-    let place = match planet {
-        Some(p) => matches!(p.owner, 0..=4),
-        None => s
-            .docked
-            .and_then(|b| v.ship(b))
-            .is_some_and(|b| b.is_station()),
-    };
-    let has = s
-        .gear
-        .equipment
-        .iter()
-        .skip(1)
-        .any(|i| i.kind == crate::item_look::PROTOPLASM && !i.no_drop);
-    if s.look.label != LABEL_MILITARY || s.ai.sub_kind != 1 || !place || !has || under_script(v, s)
-    {
+fn flagship_surrender(v: &View, s: &Ship, patch: &mut Patch) -> Option<Ship> {
+    if s.look.label != LABEL_MILITARY || s.ai.sub_kind != 1 || held(v, s) {
         return None;
     }
     let mut t = s.clone();
@@ -529,19 +484,7 @@ fn flagship_surrender(
         return None;
     }
     patch.nodes_in = Some(super::buy::NodesIn::of(&t));
-    patch.bought = Some(super::buy::Bought {
-        equipment: t.gear.equipment.clone(),
-        artifacts: None,
-        nodes_in: None,
-        money: t.ai.money,
-        wealth: s.ai.wealth,
-        smooth: s.ai.smooth,
-        next_item_id: v.next_item_id(),
-        bought: Vec::new(),
-        sold: Vec::new(),
-        taken: Vec::new(),
-        wear_log: Vec::new(),
-    });
+    patch.bought = Some(unbought(v, &t));
     Some(t)
 }
 
@@ -720,16 +663,6 @@ fn mend_purchase(v: &View, s: &Ship, limit: f64, patch: &mut Patch) {
     patch.speed_recalc = true;
 }
 
-/// Итог починки записан раньше торговли — деньги итога берутся после неё (иначе запись итога вернула бы выручку назад).
-fn sync_mend_money(patch: &mut Patch) {
-    if let (Some(b), Some(t)) = (patch.bought.as_mut(), patch.trade.as_ref())
-        && b.bought.is_empty()
-        && b.sold.is_empty()
-    {
-        b.money = t.money;
-    }
-}
-
 /// Починка на планете. Сначала заправка и её оплата, затем надетые вещи
 /// с конца списка. Следующая продажа и выбор снаряжения должны видеть уже починенный комплект.
 fn ranger_repair(v: &View, s: &Ship, p: &Planet, patch: &mut Patch) -> Option<Ship> {
@@ -791,10 +724,13 @@ pub(super) fn rearm(it: &mut GearItem) {
     }
 }
 
-/// Боезапас корабля, давно не видевшего игрока, пополняется и сам, раз в 50 суток по номеру корабля; у станций — нет.
-pub(super) fn rearm_due(v: &View, s: &Ship) -> bool {
+/// Боезапас надетых орудий корабля, давно не видевшего игрока, пополняется и сам, раз в 50 суток по номеру корабля; у
+/// станций и дронов — нет.
+pub(crate) fn rearm_due(v: &View, s: &Ship) -> bool {
     const PERIOD: u32 = 50;
     !s.is_station()
+        && s.ai.drone.is_none()
+        && s.look.label != crate::drone::LABEL_TRANCLUCATOR
         && s.ai.no_player_days > v.w.rules.balance.on_ground.alone
         && v.day().wrapping_add(s.id).is_multiple_of(PERIOD)
 }
@@ -805,12 +741,46 @@ fn at_station(v: &View, s: &Ship) -> bool {
         && (s.docked.and_then(|b| v.ship(b))).is_some_and(|b| (6..=13).contains(&b.ship_type))
 }
 
+/// Носитель, к которому корабль пристыкован.
+fn host<'a>(v: &'a View, s: &Ship) -> Option<&'a Ship> {
+    s.docked
+        .filter(|_| s.planet.is_none())
+        .and_then(|b| v.ship(b))
+}
+
+/// Взлёт без дел: с чужой планеты, а от носителя — если он в обычном
+/// космосе, иначе приказ снимается. Заправки нет.
+fn leave(v: &View, s: &Ship, patch: &mut Patch) -> Act {
+    patch.refuel = false;
+    lift(v, s)
+}
+
+/// Взлёт; носитель не в обычном космосе — приказ снимается.
+fn lift(v: &View, s: &Ship) -> Act {
+    if s.planet.is_none() && s.docked.is_some() && !host(v, s).is_some_and(|b| v.in_space(b)) {
+        Act::Clear
+    } else {
+        Act::Set(Goal::TakeOff)
+    }
+}
+
+/// Военная база «в переходе»: звезда перелёта задана, а база ещё не в ней или не в обычном космосе.
+fn base_moves(v: &View, b: &Ship) -> bool {
+    let z = b.ai.station_fly_to.0;
+    b.is_station() && v.w.station_kind(b.id) == "WB" && z != 0 && (b.star != z || !v.in_space(b))
+}
+
+/// Корабль остаётся на борту военной базы, которая собралась в перелёт: обычный
+/// военный — своей; рейнджер и флагман — только первой такой по списку звёзд и их кораблей.
 fn riding(v: &View, s: &Ship) -> bool {
-    s.planet.is_none()
-        && s.docked.and_then(|b| v.ship(b)).is_some_and(|b| {
-            let z = b.ai.station_fly_to.0;
-            b.is_station() && z != 0 && (b.hyper || b.star != z)
-        })
+    host(v, s).filter(|b| base_moves(v, b)).is_some_and(|b| {
+        (s.look.label == LABEL_MILITARY && s.ai.sub_kind != 1)
+            || (v.star_ids.iter())
+                .flat_map(|&t| v.ships_in(t))
+                .filter_map(|&id| v.ship(id))
+                .find(|x| base_moves(v, x))
+                .is_some_and(|x| x.id == b.id)
+    })
 }
 
 pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
@@ -841,26 +811,24 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
         }
         return Act::Keep;
     }
-    // Пристыкованный к кораблю, который не в космосе, остаётся.
-    if let Some(host) = s.docked
-        && s.planet.is_none()
-        && v.ship(host).is_none_or(|h| !v.in_space(h) && !h.is_fixed())
-    {
-        return Act::Keep;
-    }
     let planet = s.planet.and_then(|p| v.w.planets.get(&p));
     match s.look.label {
         LABEL_DOMINATOR => {
             // Сначала общая часть — лечение дроидом с двумя тягами.
             droid(v, s, rng, patch);
-            // На планете и у станции доминатор чинится сразу.
-            // Стыковка с кораблём эскорта не даёт обслуживания станции.
-            let serviced = planet.is_some()
-                || s.docked
-                    .and_then(|id| v.ship(id))
-                    .is_some_and(Ship::is_fixed);
-            if serviced
-                && let Some((size, hp)) = v.hull_points(s)
+            // Чинится и заправляется он только на планете. От Блазера и Келлера взлетает, «Бертор» — от любого носителя;
+            // у станции и прочих кораблей обычный стоит, прежний приказ остаётся. Носитель сам не в обычном космосе — взлетать неоткуда.
+            if s.planet.is_none() {
+                patch.refuel = false;
+                let leaves = s.docked.is_some_and(|d| d != 0 && bosses.contains(&d))
+                    || s.look.dominator.is_some_and(|d| d.0 == 6);
+                return if leaves && host(v, s).is_some_and(|b| v.in_space(b)) {
+                    takeoff
+                } else {
+                    Act::Keep
+                };
+            }
+            if let Some((size, hp)) = v.hull_points(s)
                 && hp < size
             {
                 patch.hull_hp = Some(size);
@@ -868,82 +836,68 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             // Надетое снаряжение с состоянием ниже 10 % — до 100 %: в сейвах обеих партий 12 из 12 таких предметов
             // доминаторов на планете, а от 10 % и выше — 0 из 1 909 (`regress_menu_A` 310: 1261, двигатель 8 → 100;
             // `r007tape_A` 343: 1345, радар 6 → 100).
-            if serviced {
-                let mut cur = s.clone();
-                let mut changed = false;
-                for it in cur.gear.equipment.iter_mut() {
-                    if it.installed
-                        && matches!(it.kind, 43..=68)
-                        && (it.broken || it.condition < v.w.rules.balance.on_ground.dominator_mend)
-                    {
-                        it.condition = 100.0;
-                        it.broken = false;
-                        changed = true;
-                    }
+            let mut cur = s.clone();
+            let mut changed = false;
+            for it in cur.gear.equipment.iter_mut() {
+                if it.installed
+                    && matches!(it.kind, 43..=68)
+                    && (it.broken || it.condition < v.w.rules.balance.on_ground.dominator_mend)
+                {
+                    it.condition = 100.0;
+                    it.broken = false;
+                    changed = true;
                 }
-                if changed {
-                    if let Some(hp) = patch.hull_hp
-                        && let Some(h) = cur
-                            .gear
-                            .equipment
-                            .iter_mut()
-                            .find(|i| i.kind == crate::speed::HULL)
-                    {
-                        h.hp = hp;
-                    }
-                    patch.speed_recalc = true;
-                    patch.bought = Some(super::buy::Bought {
-                        equipment: cur.gear.equipment.clone(),
-                        artifacts: None,
-                        nodes_in: None,
-                        money: cur.ai.money,
-                        wealth: s.ai.wealth,
-                        smooth: s.ai.smooth,
-                        next_item_id: v.next_item_id(),
-                        bought: Vec::new(),
-                        sold: Vec::new(),
-                        taken: Vec::new(),
-                        wear_log: Vec::new(),
-                    });
+            }
+            if changed {
+                if let Some(hp) = patch.hull_hp
+                    && let Some(h) = cur
+                        .gear
+                        .equipment
+                        .iter_mut()
+                        .find(|i| i.kind == crate::speed::HULL)
+                {
+                    h.hp = hp;
                 }
+                patch.speed_recalc = true;
+                patch.bought = Some(unbought(v, &cur));
             }
             takeoff
         }
-        // Транспорт: лечение дроидом, ремонт корпуса («занят» — день окончен), торговля товарами, покупка
-        // снаряжения, взлёт.
+        // Транспорт на планете рас или пиратов: лечение дроидом, починка, оптимизация трюма, ремонт корпуса («занят» — день
+        // окончен), торговля товарами, покупка снаряжения, взлёт. На чужой планете и у любого носителя — сразу взлёт.
         LABEL_TRANSPORT => {
             droid(v, s, rng, patch);
-            // Починка: всё ниже 20 %, и снятое, бесплатно; у станции её нет.
-            let mended = planet
-                .filter(|p| matches!(p.owner, 0..=4 | OWNER_PIRATES))
-                .and_then(|_| mend(v, s, cfg.trader_mend, Mend::All, patch));
-            let s = mended.as_ref().unwrap_or(s);
-            patch.rearm |= planet.is_some_and(|p| matches!(p.owner, 0..=4 | OWNER_PIRATES));
-            match repair(v, s, patch) {
-                Some(false) => Act::Keep,
-                _ => {
-                    if let Some(p) = market(v, s, planet) {
-                        patch.trade = trade::transport(v, s, p, rng);
-                    }
-                    sync_mend_money(patch);
-                    buy(v, s, planet, rng, patch);
-                    takeoff
-                }
+            if !planet.is_some_and(trade::trade_planet) {
+                return leave(v, s, patch);
             }
+            // Починка: всё ниже 20 %, и снятое, бесплатно.
+            let mended = mend(v, s, cfg.trader_mend, Mend::All, patch);
+            let s = mended.as_ref().unwrap_or(s);
+            let sorted = optimize(v, s, planet, patch);
+            let s = sorted.as_ref().unwrap_or(s);
+            patch.rearm = true;
+            if repair(v, s, patch) == Some(false) {
+                return Act::Keep;
+            }
+            let deals = market(v, s, planet).and_then(|p| trade::transport(v, s, p, rng));
+            let s = &traded(s, deals, patch);
+            buy(v, s, planet, rng, patch);
+            takeoff
         }
-        // Пират: лечение дроидом; задержание (независимый не на пиратской планете); продажа всего груза; ремонт
-        // корпуса; покупка снаряжения; взлёт.
+        // Пират: лечение дроидом; задержание (независимый не на пиратской планете); починка, оптимизация трюма; продажа
+        // всего груза; ремонт корпуса; покупка снаряжения; взлёт.
         LABEL_PIRATE => {
             droid(v, s, rng, patch);
-            let clan = s.look.pirate_kind != 0;
+            let clan = super::pirate::is_clan(s);
             let pirate_planet = planet.is_some_and(|p| p.owner == OWNER_PIRATES);
+            // Чужая планета (необитаемая и доминаторская, у кланового — любая не пиратская) и носитель не вида 6…13 — взлёт
+            // без дел, задержания и его тяги.
+            let home = planet.is_some_and(|p| pirate_planet || (!clan && coalition(p.owner)));
+            if !home && !at_station(v, s) {
+                return leave(v, s, patch);
+            }
             let mut freed = None;
-            if clan {
-                if planet.is_some() && !pirate_planet {
-                    patch.refuel = false;
-                    return takeoff;
-                }
-            } else if s.ai.prison > 0 {
+            if !clan && s.ai.prison > 0 {
                 // Тюрьма: на пиратской планете и в звезде с боем, где доминаторы были
                 // вчера или сегодня, срок обнуляется; иначе −1, и пока он > 0, сутки окончены. Срок дошёл до 0 —
                 // корабль в этот же день работает и взлетает.
@@ -954,7 +908,8 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
                     return Act::Keep;
                 }
                 freed = Some(with_term(v, s, left, patch));
-            } else if let Some(p) = planet.filter(|_| !pirate_planet)
+            } else if !clan
+                && let Some(p) = planet.filter(|_| !pirate_planet)
                 && pirate_arrest(v, s, p, rng)
             {
                 // Задержание: срок `I[61, 140]`, враг сбрасывается; последствия — в мире.
@@ -971,27 +926,29 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             if let Some(p) = planet.filter(|_| !pirate_planet) {
                 patch.last_planet = Some(p.id);
             }
-            // Починка: тип 0 — за деньги, порог 50 %; клановые — бесплатно, порог 30 %.
-            let mended = if clan {
+            // Починка: тип 0 — за деньги, порог 50 %; клановые — бесплатно, порог 30 %. Здесь решает
+            // один подвид, владелец не смотрится.
+            let mended = if s.look.pirate_kind != 0 {
                 mend(v, s, cfg.clan_mend, Mend::Free, patch)
             } else {
                 mend(v, s, cfg.repair, Mend::Paid, patch)
             };
             let s = mended.as_ref().unwrap_or(s);
-            if let Some(p) = market(v, s, planet) {
-                patch.trade = trade::pirate(v, s, p);
-            } else if planet.is_none()
-                && !under_script(v, s)
-                && let Some(st) = s.docked.and_then(|b| v.ship(b))
-                && (6..=13).contains(&st.ship_type)
+            let sorted = optimize(v, s, planet, patch);
+            let s = sorted.as_ref().unwrap_or(s);
+            let deals = if let Some(p) = market(v, s, planet) {
+                trade::pirate(v, s, p)
+            } else if !held(v, s)
+                && let Some(st) = host(v, s)
                 && let Some(m) = st.market.as_ref()
             {
                 // У станции пират продаёт весь груз по ценам станции.
-                patch.trade = trade::station_sale(v, s, st.id, m, &[], true, false);
-            }
-            sync_mend_money(patch);
-            patch.rearm |= planet.is_some_and(|p| matches!(p.owner, 0..=4 | OWNER_PIRATES))
-                || at_station(v, s);
+                trade::station_sale(v, s, st.id, m, &[], &|_| true, false)
+            } else {
+                None
+            };
+            let s = &traded(s, deals, patch);
+            patch.rearm = true;
             // У станции клановый пират после ремонта корпуса «занят» день не кончает.
             let clan_at_station = clan && planet.is_none() && s.docked.is_some();
             match repair(v, s, patch) {
@@ -1020,26 +977,25 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
                     c
                 });
             let s = paid.as_ref().unwrap_or(s);
-            // Флагман на коалиционной планете и у станции — сначала сдача протоплазмы, дальше дела идут от корабля после
-            // неё.
-            let early = flagship_surrender(v, s, planet, patch);
-            let s = early.as_ref().unwrap_or(s);
-            // Починка воина и флагмана на планете коалиции и у станции: всё ниже 30 %, и снятое,
-            // бесплатно; до прогресса и ремонта корпуса.
+            // Планета не коалиции и (у обычного) носитель не вида 6…13 — взлёт без дел; флагман вид носителя не проверяет.
+            let flagship = s.ai.sub_kind == 1;
             let service = match planet {
                 Some(p) => coalition(p.owner),
-                None => s
-                    .docked
-                    .and_then(|b| v.ship(b))
-                    .is_some_and(|b| (6..=13).contains(&b.ship_type)),
+                None => at_station(v, s) || (flagship && host(v, s).is_some()),
             };
-            let mended = if service {
-                mend(v, s, cfg.military_mend, Mend::All, patch)
-            } else {
-                None
-            };
-            patch.rearm |= service;
+            if !service {
+                return leave(v, s, patch);
+            }
+            // Флагман — сначала сдача протоплазмы, дальше дела идут от корабля после неё.
+            let early = flagship_surrender(v, s, patch);
+            let s = early.as_ref().unwrap_or(s);
+            // Починка воина и флагмана: всё ниже 30 %, и снятое, бесплатно; до прогресса и ремонта
+            // корпуса. За ней — раскладка и оптимизация трюма с продажей перегруза.
+            let mended = mend(v, s, cfg.military_mend, Mend::All, patch);
             let s = mended.as_ref().unwrap_or(s);
+            let sorted = optimize(v, s, planet, patch);
+            let s = sorted.as_ref().unwrap_or(s);
+            patch.rearm = true;
             // «Невидимый прогресс» воина — на планете и у станции, до ремонта и покупок.
             let place = match planet {
                 Some(p) => progress::Place::Planet(p),
@@ -1047,8 +1003,7 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             };
             let mut progressed = progress::run_early(v, s, place, rng, patch);
             // Военный тренируется после прогресса, до ремонта корпуса и покупки у станции. После ранней сдачи узлов сохраняем и опыт прогресса.
-            let carrier = s.ai.sub_kind == 1 && planet.is_none() && s.docked.is_some();
-            if (service || carrier) && !under_script(v, s) {
+            if !held(v, s) {
                 let t = progressed.get_or_insert_with(|| s.clone());
                 if super::buy::train_skills(v, t) || patch.nodes_in.is_some() {
                     patch.nodes_in = Some(super::buy::NodesIn::of(t));
@@ -1068,6 +1023,7 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             if fixing == Some(false) {
                 return Act::Keep;
             }
+            let landed = host(v, s).is_none_or(|b| v.in_space(b));
             let native = planet.is_some_and(|p| p.id == s.ai.home);
             let group = v.w.ai.groups.iter().find(|g| g.ships.contains(&s.id));
             let in_group = group.is_some();
@@ -1081,7 +1037,12 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
                     patch.group_step = Some(step as u16 + 1);
                 }
             }
-            if !native || in_group || patrol_day_with(&v.w.rules.balance.military, s.id, v.day()) {
+            // Носитель не в обычном космосе — прежний приказ остаётся.
+            if landed
+                && (!native
+                    || in_group
+                    || patrol_day_with(&v.w.rules.balance.military, s.id, v.day()))
+            {
                 takeoff
             } else {
                 Act::Keep
@@ -1103,10 +1064,10 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
                 };
             }
             // Планета не расы и не пиратов — взлёт, больше ничего: ведомый садится за
-            // напарником и на необитаемую.
-            if planet.is_some_and(|p| !matches!(p.owner, 0..=4 | OWNER_PIRATES)) {
-                patch.refuel = false;
-                return takeoff;
+            // напарником и на необитаемую. Носитель не вида 6…13 — тоже.
+            let at_station = at_station(v, s);
+            if !at_station && !planet.is_some_and(trade::trade_planet) {
+                return leave(v, s, patch);
             }
             // Тюрьма: срок −1 (досрочно — 0 в звезде с боем,
             // где доминаторы были вчера или сегодня), пока он > 0, сутки окончены; дошёл до 0 — рейнджер в этот день
@@ -1150,10 +1111,6 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             let promoted = military_base(v, s, patch);
             let s = promoted.as_ref().unwrap_or(s);
             // «Невидимый прогресс» у станции 6…13 — перед починкой и покупками.
-            let at_station = planet.is_none()
-                && s.docked
-                    .and_then(|b| v.ship(b))
-                    .is_some_and(|b| (6..=13).contains(&b.ship_type));
             let progressed = if at_station {
                 progress::run_early(v, s, progress::Place::Station, rng, patch)
             } else {
@@ -1161,100 +1118,117 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             };
             let s = progressed.as_ref().unwrap_or(s);
             // Починка у станции — за полную цену, до продажи груза; ещё раз — после покупки.
-            let service = at_station && !under_script(v, s);
+            let service = at_station && !held(v, s);
             let serviced = if service {
                 mend(v, s, cfg.repair, Mend::Paid, patch)
             } else {
                 None
             };
             let s = serviced.as_ref().unwrap_or(s);
-            // Дела на планете: заправка за деньги, продажа груза, ремонт корпуса («занят» —
-            // сутки окончены без взлёта и без покупок), покупка товара рейнджером без напарника и ведомых.
-            let busy = repair(v, s, patch) == Some(false);
+            // Дела на планете: заправка за деньги, починка, оптимизация трюма, продажа груза, ремонт
+            // корпуса («занят» — сутки окончены без взлёта и без покупок), покупка товара рейнджером без напарника и
+            // ведомых. У станции порядок тот же, заправка — после продажи.
             let mut goods = None;
             let place = market(v, s, planet);
-            patch.rearm |= service || place.is_some();
-            let repaired = place.and_then(|p| ranger_repair(v, s, p, patch));
-            let s = repaired.as_ref().unwrap_or(s);
+            patch.rearm = service || place.is_some();
+            let landed_money = s.ai.money;
+            let prepared = place.and_then(|p| {
+                let mended = ranger_repair(v, s, p, patch);
+                if let Some(x) = &mended {
+                    patch.bought = Some(unbought(v, x));
+                }
+                mended.or_else(|| {
+                    let mut full = trade::refueled(v.w, s, p)?;
+                    full.ai.money -= trade::fuel_cost(v.w, s, p) as u32;
+                    Some(full)
+                })
+            });
+            let s = prepared.as_ref().unwrap_or(s);
+            let sorted = if service || place.is_some() {
+                optimize(v, s, planet, patch)
+            } else {
+                None
+            };
+            let mut s = sorted.as_ref().unwrap_or(s);
+            let sold;
+            // Плата за заправку после продажи: полного пересчёта за ней нет, и первая покупка берёт богатство до неё.
+            let mut fuel_paid = 0;
             if let Some(p) = place {
                 // Очередь Б — после первой заправки: дальность прыжка с полным баком. Иначе у рейнджера с
                 // почти пустым баком в очереди только своя звезда и сбыта нет.
-                let full = trade::refueled(v.w, s, p);
-                let queue = super::queue::ranger_queue(v, full.as_ref().unwrap_or(s), false);
+                // Страх очереди — единственный пересчёт этих суток, «враг здесь и сильнее».
+                let fear = patch.in_fear.unwrap_or(s.ai.in_fear);
+                let queue = super::queue::ranger_queue(v, s, fear);
                 patch.planet_queue = Some(queue.clone());
-                let need = super::ranger::catching_up(v, s);
                 let lone = s.ai.partner == 0 && !v.w.ships.values().any(|x| x.ai.partner == s.id);
-                let (deals, fueled) = trade::ranger(v, s, p, &queue, need, false);
-                patch.trade = deals;
+                let need = |wealth: f64| super::ranger::catching_up_at(v, s, wealth);
+                let (deals, fueled) = trade::ranger(v, s, p, &queue, &need);
                 patch.refuel = fueled;
-                if repaired.is_some() {
-                    // Ремонт сохраняется и при занятом корпусе. Баланс уже включает продажу груза.
-                    patch.bought = Some(super::buy::Bought {
-                        equipment: s.gear.equipment.clone(),
-                        artifacts: None,
-                        nodes_in: None,
-                        money: patch.trade.as_ref().map_or(s.ai.money, |t| t.money),
-                        wealth: s.ai.wealth,
-                        smooth: s.ai.smooth,
-                        next_item_id: v.next_item_id(),
-                        bought: Vec::new(),
-                        sold: Vec::new(),
-                        taken: Vec::new(),
-                        wear_log: Vec::new(),
+                if fueled {
+                    fuel_paid = trade::fuel_cost(v.w, s, p);
+                }
+                sold = traded(s, deals, patch);
+                s = &sold;
+                // Одна заправка, без сделок и починки, — тоже итог: деньги уплачены.
+                if patch.trade.is_none() && patch.bought.is_none() && s.ai.money != landed_money {
+                    patch.trade = Some(trade::Trade {
+                        planet: p.id,
+                        station: None,
+                        ..trade::money_only(s, 0)
                     });
                 }
                 // Покупка товара — рейнджер без напарника и ведомых; подбираемые предметы звезды
                 // проверяются на момент покупки (ниже).
-                if !busy && lone {
-                    goods = Some((p, queue, need));
+                if lone {
+                    goods = Some((p, queue));
                 }
             } else if service
-                && let Some(st) = s.docked.and_then(|b| v.ship(b))
+                && let Some(st) = host(v, s)
                 && let Some(m) = st.market.as_ref()
             {
                 // Очередь Б и продажа груза по правилу планеты с ценами станции.
-                let queue = super::queue::ranger_queue(v, s, false);
-                let need = super::ranger::catching_up(v, s);
-                let sold = trade::station_sale(v, s, st.id, m, &queue, need, true);
+                let fear = patch.in_fear.unwrap_or(s.ai.in_fear);
+                let queue = super::queue::ranger_queue(v, s, fear);
+                let need = |wealth: f64| super::ranger::catching_up_at(v, s, wealth);
+                let deals = trade::station_sale(v, s, st.id, m, &queue, &need, true);
                 // Заправка у станции за деньги — после продажи (в отличие от планеты): цена как у необитаемой планеты
                 // (владелец 6), частичной нет. Сейвы: рейнджеры у станций платят 0,72 за единицу (`regress_menu_A`
                 // 301: рейнджер 36 у станции 719 — 25 единиц, на 18 меньше денег; 314: рейнджер 187 с 10 кредитами
                 // заправляется на выручку от груза).
-                let mut t = sold.unwrap_or_else(|| trade::money_only(s, st.id));
+                let mut t = deals.unwrap_or_else(|| trade::money_only(s, st.id));
                 let cost = trade::fuel_cost_owner(v.w, s, 6);
-                if cost > 0 && cost <= i64::from(t.money) {
+                let deals = if cost > 0 && cost <= i64::from(t.money) {
                     t.money -= cost as u32;
-                    patch.trade = Some(t);
+                    fuel_paid = cost;
+                    Some(t)
                 } else {
                     if cost > 0 {
                         patch.refuel = false;
                     }
-                    patch.trade = (t.stock != [0; crate::econ::GOODS]).then_some(t);
-                }
-                sync_mend_money(patch);
+                    (t.stock != [0; crate::econ::GOODS]).then_some(t)
+                };
+                sold = traded(s, deals, patch);
+                s = &sold;
                 patch.planet_queue = Some(queue);
             }
-            if riding(v, s)
-                || (planet.is_none()
-                    && s.docked
-                        .and_then(|b| v.ship(b))
-                        .is_some_and(|b| !v.in_space(b)))
-            {
+            if riding(v, s) {
                 return Act::Keep;
             }
-            if busy {
-                if place.is_some() {
-                    buy_then(v, s, planet, rng, patch, Landing::SortOnly);
+            if repair(v, s, patch) == Some(false) {
+                if let Some(p) = planet {
+                    illegal_deals(v, s, p, rng, patch);
                 }
                 return Act::Keep;
             }
             // Покупка снаряжения, затем покупка товара на оставшиеся деньги (п. 12), незаконные сделки и
             // конец дел (прогресс, тренировка) — после них.
-            let done = buy_then(v, s, planet, rng, patch, Landing::BeforeGoods);
+            let stored = (fuel_paid > 0)
+                .then(|| (super::items::current_wealth(s) + fuel_paid as f64) as i32);
+            let done = buy_then(v, s, planet, stored, patch);
             if service {
                 mend_purchase(v, s, cfg.repair, patch);
             }
-            if let Some((p, queue, _)) = goods {
+            if let Some((p, queue)) = goods {
                 let mut cur = s.clone();
                 if let Some(t) = &patch.trade {
                     cur.ai.cargo = t.cargo;
@@ -1288,8 +1262,8 @@ pub fn on_ground(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Ac
             if done {
                 land_finish(v, s, planet, rng, patch);
             }
-            takeoff
+            lift(v, s)
         }
-        _ => takeoff,
+        _ => lift(v, s),
     }
 }

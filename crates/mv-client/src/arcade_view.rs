@@ -57,6 +57,8 @@ fn party_ship(b: &Battle, start: &ArcadeStart, me: PlayerId) -> Option<u32> {
 /// отправке.
 struct Net {
     scanner: bool,
+    /// Гнёзда орудий своего корпуса — для кнопок и значков.
+    hull: Option<arcade::HullGuns>,
     /// Предпросмотр награды дыры по порядку [`ArcadeStart::foes`].
     loot: Vec<Option<String>>,
     /// Серверу сказано, что поверх боя открыт вопрос ([`ArcadeView::take_asked`]).
@@ -443,7 +445,13 @@ pub struct ArcadeView {
     bg_img: Option<mv_media::Rgba>,
     bg: Option<(TexId, Inst)>,
     ship_art: arcade::ShipArt,
-    trail: crate::game::tails::Trails,
+    ship_anims: arcade::ShipAnims,
+    /// След двигателя своего корабля и сторона горизонта, на которой он начат.
+    trail: crate::game::tails::TickTrail,
+    trail_front: bool,
+    rng: mv_arcade::rng::SysRng,
+    /// Эффект здоровья делает корабли полупрозрачными — следа в бою нет. Ставит игра.
+    pub pale_ships: bool,
     start: Instant,
     clock: TickClock,
     next_local_ms: u64,
@@ -509,7 +517,8 @@ pub fn demo(map: &Map) -> anyhow::Result<AbView> {
         polar: f64::from(z.polar),
         course: 0.0,
     };
-    let ship = |graph: &str, pos: Pos, hp: f64, max: f64| Ship {
+    let ship = |id: u32, graph: &str, pos: Pos, hp: f64, max: f64| Ship {
+        id,
         graph: graph.to_string(),
         pos,
         hp,
@@ -525,30 +534,30 @@ pub fn demo(map: &Map) -> anyhow::Result<AbView> {
         .take(3)
         .zip([500.0, 250.0, 400.0])
         .enumerate()
-        .map(|(i, (z, hp))| Some(ship(&format!("Ship.X.{i}"), at(z), hp, 500.0)))
+        .map(|(i, (z, hp))| Some(ship(i as u32 + 1, &format!("Ship.X.{i}"), at(z), hp, 500.0)))
         .collect();
-    let gun = |kind: u32, second: bool, energy: f64, index: usize| {
+    let gun = |kind: u32, second: bool, energy: f64| {
         Some(Weapon {
             kind,
             second,
             energy,
             cap: 100.0,
             price: 20.0,
-            index,
         })
     };
     Ok(AbView {
         tick: 1,
         weapons: [
-            gun(53, false, 100.0, 0),
-            gun(57, false, 60.0, 1),
-            gun(61, false, 10.0, 2),
-            gun(64, true, 100.0, 3),
-            gun(66, true, 30.0, 4),
+            gun(53, false, 100.0),
+            gun(57, false, 60.0),
+            gun(61, false, 10.0),
+            gun(64, true, 100.0),
+            gun(66, true, 30.0),
         ],
         current: [Some(0), Some(3)],
         auto: false,
-        player: ship("Ship.People.Ranger", at(start), 1000.0, 1000.0),
+        hull: None,
+        player: ship(0, "Ship.People.Ranger", at(start), 1000.0, 1000.0),
         enemies,
         allies: vec![],
         outcome: None,
@@ -562,6 +571,7 @@ pub fn demo(map: &Map) -> anyhow::Result<AbView> {
 /// Корабль боя → корабль экрана.
 fn ship_of(s: &mv_arcade::state::ShipView) -> Ship {
     Ship {
+        id: s.id,
         graph: s.image.clone(),
         pos: s.pos,
         hp: f64::from(s.hp),
@@ -580,39 +590,13 @@ pub fn ab_view(st: &ViewState) -> AbView {
 /// Как [`ab_view`]; `me` — свой корабль боя нескольких игроков: он — «игрок» экрана (погиб — пустое место
 /// без картинки), прочие корабли, не враги, — союзники.
 pub fn ab_view_with(st: &ViewState, me: Option<u32>) -> AbView {
-    let mut weapons: [Option<Weapon>; 5] = Default::default();
-    let (mut current, mut auto) = ([None, None], false);
-    if let Some(p) = &st.player {
-        for (i, s) in p.slots.iter().take(5).enumerate() {
-            weapons[i] = Some(Weapon {
-                kind: u32::from(s.item),
-                second: s.group2,
-                energy: f64::from(s.energy),
-                cap: f64::from(s.store),
-                price: f64::from(s.cost),
-                index: i,
-            });
-        }
-        current = p.current;
-        auto = p.autopilot;
-    }
-    let bonuses = st.player.as_ref().map_or(vec![], |p| {
-        p.items
-            .iter()
-            .map(|b| arcade::Bonus {
-                kind: b.kind,
-                place: b.place,
-                ring: b.ring,
-                help: b.help,
-            })
-            .collect()
-    });
     let player = st
         .ships
         .iter()
         .find(|s| me.map_or(s.player, |id| s.id == id))
         .map(ship_of)
         .unwrap_or_else(|| Ship {
+            id: 0,
             graph: "Ship.People.Ranger".into(),
             pos: st.obs,
             hp: 0.0,
@@ -625,11 +609,12 @@ pub fn ab_view_with(st: &ViewState, me: Option<u32>) -> AbView {
         .outcome
         .filter(|o| st.tick >= o.panel_tick)
         .map(|o| if o.win { Outcome::Win } else { Outcome::Lose });
-    AbView {
+    let mut v = AbView {
         tick: st.tick,
-        weapons,
-        current,
-        auto,
+        weapons: Default::default(),
+        hull: None,
+        current: [None; 2],
+        auto: false,
         player,
         enemies: st.enemies.iter().map(|e| e.as_ref().map(ship_of)).collect(),
         allies: me.map_or_else(Vec::new, |id| {
@@ -642,9 +627,15 @@ pub fn ab_view_with(st: &ViewState, me: Option<u32>) -> AbView {
         outcome,
         rewards: vec![],
         exit_text: None,
-        bonuses,
+        bonuses: vec![],
         loot: vec![],
+    };
+    if let Some(p) = &st.player {
+        v.arm(&p.slots, p.current);
+        v.auto = p.autopilot;
+        v.bonuses = arcade::bonus_column(&p.items);
     }
+    v
 }
 
 /// Ключ звука боя по `Main.dat`: выстрел — `Data.ABSound.WeaponFirst.<вид>`, попадание —
@@ -773,6 +764,15 @@ impl ArcadeView {
     pub fn set_scanner(&mut self, arts: &[mv_proto::ItemInfo]) {
         if let Some(net) = &mut self.net {
             net.scanner = scanner_active(arts);
+        }
+    }
+
+    /// Свой корпус — для панели оружия: значки, пустые и сломанные гнёзда. Смотрящему чужой бой он ни к чему.
+    pub fn set_hull(&mut self, me: &mv_proto::MeView) {
+        if let Some(net) = &mut self.net
+            && net.start.participants.contains(&net.me)
+        {
+            net.hull = Some(arcade::HullGuns::new(me));
         }
     }
 
@@ -922,6 +922,7 @@ impl ArcadeView {
         let net = match kind {
             Kind::Net(s, me) => Some(Net {
                 scanner: false,
+                hull: None,
                 loot: Vec::new(),
                 asked: false,
                 start: s.clone(),
@@ -960,7 +961,15 @@ impl ArcadeView {
                 crate::assets::GfxDb::ship_in(&res.cfg, &view.player.graph),
             )]
             .into(),
+            ship_anims: Default::default(),
             trail: Default::default(),
+            trail_front: true,
+            rng: mv_arcade::rng::SysRng(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.subsec_nanos()),
+            ),
+            pale_ships: false,
             res,
             audio,
             sounds: Vec::new(),
@@ -1072,6 +1081,7 @@ impl ArcadeView {
         }
         if let Source::Live { state, battle, .. } = &self.src {
             self.view = ab_view_with(state, self.net.as_ref().and_then(|n| n.ship));
+            self.view.hull = self.net.as_ref().and_then(|n| n.hull.clone());
             if let Some(n) = self.net.as_ref().filter(|n| !n.loot.is_empty()) {
                 let icon = |e: &mv_arcade::state::ShipView| {
                     let foe = battle.foe_ids.iter().position(|&id| id == e.id)?;
@@ -1550,7 +1560,7 @@ impl ArcadeView {
     }
 
     /// Картинка на шаре: ключ с `_f` / `_s` по стороне горизонта, иначе без суффикса; кадр — по часам; размер — свой. Непрозрачность полная по обе стороны: бледнее за горизонтом сам файл `_s`.
-    /// Вдвое прозрачнее там только корабли, и распавшийся Келлер — как корабль.
+    /// Вдвое прозрачнее там только корабли, и распавшийся Келлер — как корабль: со спадом у горизонта и местом без дроби.
     fn sprite_draw(&mut self, s: &Sprite, once: bool, centre: (f32, f32), out: &mut Vec<Draw>) {
         let Some(p) = self
             .cam
@@ -1566,10 +1576,11 @@ impl ArcadeView {
             .unwrap_or(&s.image);
         // Бонус на шаре — ключ без пары `_f` / `_s`, 70 мс на кадр по кругу.
         let item = base.starts_with("Bm.ABItem.");
-        let alpha = if s.front || !base.starts_with("Bm.Ruins.") {
-            1.0
+        let (alpha, at) = if base.starts_with("Bm.Ruins.") {
+            let (_, a) = arcade::horizon_alpha(&self.cam, p.z);
+            ((a / 255.0) as f32, (p.x.trunc(), p.y.trunc()))
         } else {
-            0.5
+            (1.0, (p.x.round_ties_even(), p.y.round_ties_even()))
         };
         let key = if base.starts_with("Bm.ABWall.") || item {
             base.to_string()
@@ -1615,8 +1626,8 @@ impl ArcadeView {
             pipe: Pipe::Sprite,
             inst: Inst {
                 center: [
-                    centre.0 + p.x.round_ties_even() as f32 + s.shift.0 as f32,
-                    centre.1 + p.y.round_ties_even() as f32 + s.shift.1 as f32,
+                    centre.0 + at.0 as f32 + s.shift.0 as f32,
+                    centre.1 + at.1 as f32 + s.shift.1 as f32,
                 ],
                 half: [w / 2.0, h / 2.0],
                 rot: 0.0,
@@ -1627,15 +1638,15 @@ impl ArcadeView {
         });
     }
 
-    /// В аркаде след есть только у управляемого корабля при тяге. Положение сопел — в проекции той же камеры, что у корабля.
-    fn draw_tail(&mut self, centre: (f32, f32), k: f32, out: &mut Vec<Draw>) {
+    /// След двигателя — только у своего корабля, пока тяга не 0, при любой его непрозрачности и по обе стороны горизонта: частица за такт из каждого сопла, живые каждый такт отходят назад на 2 или 2,3 точки.
+    fn draw_tail(&mut self, centre: (f32, f32), out: &mut Vec<Draw>) {
         let Source::Live { battle, .. } = &self.src else {
             return;
         };
         let Some(Some(art)) = self.ship_art.get(&self.view.player.graph) else {
             return;
         };
-        if crate::screens::settings::live().ship_tail == 0 {
+        if crate::screens::settings::live().ship_tail == 0 || self.pale_ships {
             self.trail = Default::default();
             return;
         }
@@ -1654,27 +1665,35 @@ impl ArcadeView {
             return;
         };
         let (sn, cs) = o.rot.sin_cos();
-        let points = art.tails.iter().map(|p| {
-            let x = (p.0 - art.sme.0) * o.size / art.size.0.max(1.);
-            let y = (p.1 - art.sme.1) * o.size / art.size.1.max(1.);
-            (o.at[0] + cs * x - sn * y, o.at[1] + sn * x + cs * y)
-        });
-        let particles = self.trail.sample(
-            sid,
-            None,
-            (s.pos.lon as f32, s.pos.polar as f32),
-            thrust && k * o.alpha == 1.,
-            true,
-            points,
+        let points = (art.tails.iter())
+            .map(|p| {
+                let x = (p.0 - art.sme.0) * o.size / art.size.0.max(1.);
+                let y = (p.1 - art.sme.1) * o.size / art.size.1.max(1.);
+                (o.at[0] + cs * x - sn * y, o.at[1] + sn * x + cs * y)
+            })
+            .collect();
+        // Горизонт пройден — прежние частицы пропали.
+        if self.trail_front != o.front {
+            self.trail = Default::default();
+            self.trail_front = o.front;
+        }
+        let at = (
+            battle.clock,
+            battle.tick,
+            self.start.elapsed().as_millis() as u64,
         );
-        if particles.is_empty() {
+        let rng = &mut self.rng;
+        self.trail.show(at, thrust, points, || {
+            crate::game::tails::back(o.rot, 2.0 + 0.3 * rng.below(2) as f32)
+        });
+        if self.trail.particles.is_empty() {
             return;
         }
         let Some(pic) = self.res.pic(&art.tail_keys[0]) else {
             return;
         };
         let Some(sh) = &pic.sheet else { return };
-        for (_, frame, (x, y)) in particles {
+        for &(_, frame, (x, y)) in &self.trail.particles {
             out.push(Draw {
                 tex: pic.tex,
                 pipe: Pipe::Sprite,
@@ -1801,13 +1820,15 @@ impl ArcadeView {
         } else {
             1.0
         };
+        let now = self.now_ms();
         for (_, t) in things {
             match t {
                 Thing::Sprite(s, once) => self.sprite_draw(&s, once, centre, &mut out),
-                Thing::Tail => self.draw_tail(centre, k, &mut out),
+                Thing::Tail => self.draw_tail(centre, &mut out),
                 Thing::Ships(front) => out.extend(arcade::ship_draws(
                     &mut self.res,
                     &mut self.ship_art,
+                    (&mut self.ship_anims, now),
                     &self.view,
                     &self.cam,
                     centre,
@@ -1823,6 +1844,7 @@ impl ArcadeView {
         arcade::fill(
             &mut self.form,
             &mut self.res,
+            &mut self.ship_art,
             &self.view,
             self.net.as_ref().is_none_or(|n| n.scanner),
         );

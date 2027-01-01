@@ -259,6 +259,8 @@ pub struct DataAct {
     pub steps: String,
     /// Фильтр по `events` и `steps`, разобранный при подключении.
     pub filter: ActFilter,
+    /// Номер блока: ключ его переменных.
+    pub number: usize,
 }
 
 /// Событие рассылки: номер, объекты, параметр.
@@ -333,8 +335,12 @@ pub struct ActFrame {
 
 /// Откуда код цепочки.
 enum Src {
-    /// Код состояния или привязки скрипта номер `script`.
-    Script { script: usize, text: String },
+    /// Код состояния или привязки скрипта номер `script`; `key` — чьи переменные.
+    Script {
+        script: usize,
+        text: String,
+        key: usize,
+    },
     /// Код из данных блока `path` (предмета или вида сведений); у предмета с привязкой — в переменных её скрипта.
     Data { path: String, script: Option<usize> },
 }
@@ -371,10 +377,12 @@ impl World {
         self.act_blocks = Arc::new(
             blocks
                 .into_iter()
-                .map(|(k, (code, events, steps))| {
+                .enumerate()
+                .map(|(number, (k, (code, events, steps)))| {
                     (
                         k,
                         DataAct {
+                            number,
                             filter: ActFilter::parts(&events, &steps),
                             code,
                             events,
@@ -385,6 +393,7 @@ impl World {
                 .collect(),
         );
         self.act_cache.clear();
+        self.ai.scripts.data_vars.clear();
     }
 
     /// Блок кода из данных предмета, если код в данных есть.
@@ -400,7 +409,11 @@ impl World {
         }
         let d = self.act_blocks.get(path)?.clone();
         let code = match compile(&d.code) {
-            Ok(c) => c,
+            // Переменные — одни на блок.
+            Ok(mut c) => {
+                c.insert(0, Stmt::Scope(super::DATA_VARS | d.number));
+                c
+            }
             Err(e) => {
                 self.script_log.push(format!("код действия {path}: {e}"));
                 return None;
@@ -484,6 +497,24 @@ impl World {
                     .map(|l| (k, l.action_text.clone()))
             })
             .filter(|(_, t)| !t.trim().is_empty())
+    }
+
+    /// Чьи переменные у кода состояния корабля `ship` в скрипте `script` — состояния.
+    fn state_vars_key(&self, script: usize, ship: ShipId) -> usize {
+        let rec = self.ai.scripts.scripts.get(script);
+        let bound = rec.and_then(|r| r.ships.iter().find(|s| s.ship == ship));
+        super::STATE_VARS | bound.map_or(0, |s| s.state.max(0) as usize)
+    }
+
+    /// То же у кода привязки предмета `item`: у каждой свои, даже при одинаковом тексте `text`; новый текст — новый код.
+    fn link_vars_key(&self, script: usize, item: u32, text: &str) -> usize {
+        let rec = self.ai.scripts.scripts.get(script);
+        let link = rec.and_then(|r| r.items.iter().position(|l| l.id == item));
+        // FNV-1a.
+        let hash = text.bytes().fold(0x811C_9DC5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        super::LINK_VARS | link.unwrap_or(0) << super::LINK_SHIFT | hash as usize
     }
 
     /// Есть ли у корабля `s` хоть один код цепочки К (фильтры не смотрятся): дешёвая проверка до рассылки в бою, где
@@ -613,8 +644,10 @@ impl World {
         for (k, bound) in links.into_iter().rev() {
             if let Some(text) = self.state_act_code(k, bound) {
                 self.act_set_item(0, 0);
+                let key = self.state_vars_key(k, bound);
+                let script = k;
                 // После кода привязки не-игрока корпус не проверяется.
-                if !self.act_run(ship, ev, Src::Script { script: k, text }, player) {
+                if !self.act_run(ship, ev, Src::Script { script, text, key }, player) {
                     return;
                 }
             }
@@ -696,7 +729,8 @@ impl World {
             return true;
         }
         self.act_set_item(id, 0);
-        self.act_run(ship, ev, Src::Script { script, text }, true)
+        let key = self.link_vars_key(script, id, &text);
+        self.act_run(ship, ev, Src::Script { script, text, key }, true)
     }
 
     /// Мир с кодами действий и включёнными скриптами: иначе рассылки молчат.
@@ -713,7 +747,8 @@ impl World {
         let Some((script, text)) = self.link_act_code(item) else {
             return f.param;
         };
-        self.act_one(ship, f, item, 0, Src::Script { script, text })
+        let key = self.link_vars_key(script, item, &text);
+        self.act_one(ship, f, item, 0, Src::Script { script, text, key })
     }
 
     /// Рассылка Д: код из данных предмета `item` вида `kind` с именем блока `name`.
@@ -845,8 +880,10 @@ impl World {
         if let Some(code) = code.filter(|c| c.filter.takes(ev, param)) {
             self.act_runs += 1;
             match src {
-                Src::Script { script, .. }
-                | Src::Data {
+                Src::Script { script, key, .. } => {
+                    self.run_link_code_keyed(script, &code.code, ship, Some(key));
+                }
+                Src::Data {
                     script: Some(script),
                     ..
                 } => self.run_link_code(script, &code.code, ship),
@@ -878,6 +915,17 @@ impl World {
     /// Код привязки скрипта номер `script` с `CurShip` = `ship`: на его время скрипт — текущий. После кода прежний
     /// текущий скрипт получает назад свои `CurShip` и `EndState`; прежнего нет (рассылка К) — ничего.
     pub(crate) fn run_link_code(&mut self, script: usize, code: &[Stmt], ship: ShipId) {
+        self.run_link_code_keyed(script, code, ship, None);
+    }
+
+    /// То же с ключом переменных кода `key`: без него они у каждого запуска свои.
+    fn run_link_code_keyed(
+        &mut self,
+        script: usize,
+        code: &[Stmt],
+        ship: ShipId,
+        key: Option<usize>,
+    ) {
         const KEPT: [&str; 2] = ["CurShip", "EndState"];
         let saved: Option<(usize, [Option<Value>; 2])> = self
             .current_script
@@ -887,7 +935,7 @@ impl World {
                 let of = |n: &str| vars.iter().find(|v| v.name == n).map(|v| v.value.clone());
                 (k, KEPT.map(of))
             });
-        self.run_block(script, code, ship, None);
+        self.run_block_keyed(script, code, ship, None, key);
         let Some((k, values)) = saved else {
             return;
         };
@@ -1015,16 +1063,17 @@ impl Host<'_> {
         let top = self.w.act_stack.last().cloned();
         Some(Ok(match name {
             "ScriptItemActionType" => {
+                // Итог — без знака.
                 let Some(f) = top else {
-                    return Some(Ok(Value::Int(0)));
+                    return Some(Ok(Value::Dword(0)));
                 };
-                match a {
-                    [] => Value::Int(i32::from(f.ev)),
-                    [n] => Value::Int(i32::from(n.as_i64() == i64::from(f.ev))),
-                    [n, p, ..] => Value::Int(i32::from(
-                        n.as_i64() == i64::from(f.ev) && p.as_i64() == i64::from(f.param),
-                    )),
-                }
+                Value::Dword(match a {
+                    [] => u32::from(f.ev),
+                    [n] => u32::from(n.as_i64() == i64::from(f.ev)),
+                    [n, p, ..] => {
+                        u32::from(n.as_i64() == i64::from(f.ev) && p.as_i64() == i64::from(f.param))
+                    }
+                })
             }
             "ScriptItemActObject1" => top.map_or(Value::Dword(0), |f| f.o1),
             "ScriptItemActObject2" => top.map_or(Value::Dword(0), |f| f.o2),

@@ -126,14 +126,18 @@ impl World {
         self.players.get(&player).map(|p| p.ship)
     }
 
-    /// Экран общего правила открыт или закрыт: 24 / 25 игроку.
     pub(crate) fn form_event(&mut self, sid: ShipId, open: bool) {
         let ev = if open {
             ON_ENTERING_FORM
         } else {
             ON_LEAVING_FORM
         };
+        let ui = self.ui_owner;
+        if self.players.len() > 1 {
+            self.ui_owner = self.player_of_ship(sid).or(ui);
+        }
         self.ship_note(sid, ev, none(), none(), 0);
+        self.ui_owner = ui;
     }
 
     /// Игрок стоит на планете, у станции или на мостике — экранам места есть где открыться.
@@ -398,11 +402,24 @@ impl World {
             {
                 return Err(Reject::ScanImpossible);
             }
+            self.hangar_left_for_scan(sid);
         } else {
             self.check_space_scan(sid, target, right)?;
         }
         self.with_garrison(sid, target, |w| w.start_scan(sid, target));
         Ok(())
+    }
+
+    /// Скан из ангара — смена экрана: 25 ангара — раньше 16, сообщение клиента о
+    /// закрытии второго не даст. Возврат из сканера клиент сообщает открытием ангара (24).
+    fn hangar_left_for_scan(&mut self, sid: ShipId) {
+        let open = (self.players.values())
+            .find(|p| p.ship == sid && p.screens.place == Some(FORM_HANGAR))
+            .map(|p| p.id);
+        if let Some(player) = open {
+            let _ = self.form_command(player, sid, FORM_HANGAR, false);
+            self.place_screen_gone(player, FORM_HANGAR);
+        }
     }
 
     /// В космосе решение о скане может изменить событие 18 игрока.
@@ -441,8 +458,8 @@ impl World {
         if let Some(p) = player {
             self.scan_shut(p, sid);
         }
-        // Экран системы закрывается под сканером: сначала его 25. Ангар под
-        // сканером остаётся открытым.
+        // Экран системы закрывается под сканером: сначала его 25; ангар закрыт
+        // раньше ([`Self::hangar_left_for_scan`]).
         if (self.ships.get(&sid)).is_some_and(|s| s.planet.is_none() && s.docked.is_none()) {
             self.form_now = form_name(FORM_SYSTEM);
             self.form_event(sid, false);

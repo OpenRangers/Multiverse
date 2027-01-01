@@ -1903,6 +1903,7 @@ impl World {
                     days_without_player: s.counters.first().copied().unwrap_or(0),
                     days_without_birth: s.counters.get(1).copied().unwrap_or(0),
                     presence: s.counters.get(5).copied().unwrap_or(0),
+                    map_kept: None,
                 },
             );
         }
@@ -2069,6 +2070,7 @@ impl World {
             saved_camera,
             garrison,
             price_bounds_day: j.day,
+            price_bounds_loaded: true,
             storage,
             stored_items,
             private_treasury: false,
@@ -2096,9 +2098,11 @@ impl World {
             talk_views: BTreeMap::new(),
             talk_step: None,
             talk_stale: Default::default(),
+            talk_dirty: Default::default(),
             exchanges: Vec::new(),
             exchange_news: Default::default(),
             exchanged: Vec::new(),
+            peace_told: Vec::new(),
             exchange_refused: BTreeMap::new(),
             busy: Vec::new(),
             own_vars: BTreeMap::new(),
@@ -2184,6 +2188,7 @@ impl World {
             arcade_calls: Vec::new(),
             robot_calls: Vec::new(),
             robot_held: Vec::new(),
+            after_terron: Default::default(),
             removed_scripts: Vec::new(),
             order_mark: 0,
             tq: Default::default(),
@@ -2323,8 +2328,12 @@ impl World {
                 avg_strength: g.avg_strength,
                 max_strength: g.max_strength,
                 strongest_hull_level: None,
+                richest: 0,
+                strongest: 0,
+                next_planet_id: 0,
                 avg_capital: g.avg_capital,
                 fixed_capital: None,
+                pinned_capital: 0,
                 nearby_ships: Vec::new(),
                 auto_search: Default::default(),
                 script_paths: Default::default(),
@@ -2342,6 +2351,7 @@ impl World {
                 next_missile: 0,
                 script_protected: g.script_protected,
                 sector_counts: Default::default(),
+                sector_tiers: Default::default(),
                 galaxy_counts: None,
                 next_hole: 0,
                 last_info: 0,
@@ -2419,6 +2429,7 @@ impl World {
         w.refresh_all_aims();
         w.restore_ship_measures();
         w.restore_terron_star();
+        w.recount_sector_tiers();
         Ok(w)
     }
 }

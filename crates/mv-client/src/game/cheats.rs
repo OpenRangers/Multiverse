@@ -287,10 +287,8 @@ impl Game {
         }
         // Исчезнувших кораблей под мышью и среди последних мест больше нет; путь просится заново.
         let here = |id: u32| star.ships.iter().any(|s| s.id == id);
-        if let Some((_, id)) = self.hover_seen.as_mut()
-            && id.is_some_and(|i| !here(i))
-        {
-            *id = None;
+        if matches!(self.hover.under, Some(super::hover::Under::Ship(i)) if !here(i)) {
+            self.hover.under = None;
         }
         self.known_pos.retain(|&id, _| here(id));
         self.path_day_start();

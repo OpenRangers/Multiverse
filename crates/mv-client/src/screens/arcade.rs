@@ -2,7 +2,9 @@
 //! прочности, панели итога и корабли на шаре. Бой приходит снаружи — снимок состояния [`AbView`] на такт; логику боя
 //! считает крейт `mv-arcade` (части 3–5).
 
+use crate::assets::{GfxDb, ShipGfx};
 use crate::forms::{Form, Kind, NodeId, Rect, build, res::Res};
+use crate::game::anim::ShipAnim;
 use crate::gfx::{Draw, Inst, Pipe, Vert};
 use mv_arcade::sphere::{Pos, azimuth_2d, to_xyz};
 use mv_arcade::view::Camera;
@@ -22,13 +24,13 @@ pub struct Weapon {
     pub cap: f64,
     /// Цена выстрела.
     pub price: f64,
-    /// Номер орудия в списке корабля (подсказка, `<SelectKey>` — он + 1).
-    pub index: usize,
 }
 
 /// Корабль на шаре.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ship {
+    /// Номер корабля в бою — по нему идёт своя анимация.
+    pub id: u32,
     /// Ключ картинки: `Ship.People.Ranger`, `Ship.X.0…2`.
     pub graph: String,
     pub pos: Pos,
@@ -42,6 +44,13 @@ pub struct Ship {
     pub hidden: bool,
 }
 
+impl Ship {
+    /// Станция: графика `Ruins.*`.
+    pub fn station(&self) -> bool {
+        self.graph.starts_with("Ruins.")
+    }
+}
+
 /// Итог боя.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -53,8 +62,10 @@ pub enum Outcome {
 #[derive(Clone, Debug)]
 pub struct AbView {
     pub tick: u32,
-    /// Гнёзда 1…5.
+    /// Орудия по гнёздам корпуса 1…5: пустое или сломанное — `None`.
     pub weapons: [Option<Weapon>; 5],
+    /// Свой корабль партии: сколько у корпуса гнёзд и что в них стоит; бой из меню и чужой корабль — `None`.
+    pub hull: Option<HullGuns>,
     /// Текущее гнездо первой и второй группы (0…4).
     pub current: [Option<usize>; 2],
     /// Автопилот включён.
@@ -97,21 +108,58 @@ pub fn course_frame(deg: f64) -> u32 {
     ((deg / 360.0 * 24.0).round_ties_even() as i64).rem_euclid(24) as u32
 }
 
-/// Основной цикл Anim / AnimS, с задержками и смещением из Data.SE.
-fn ship_frame(art: &crate::assets::ShipGfx, small: bool, ms: u64) -> u32 {
-    let normal = |states: &[crate::assets::AnimState]| {
-        states
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case("Normal"))
-            .map(|s| s.frame_at(ms % s.duration().max(1)))
-    };
-    if small && let Some(frame) = normal(&art.states_s) {
-        return frame;
+pub type ShipArt = std::collections::HashMap<String, Option<ShipGfx>>;
+
+/// Анимации кораблей боя: у каждого корабля своя, со случайного кадра; при переходе через горизонт корабль
+/// ставится на сцену заново, и она начинается снова.
+#[derive(Default)]
+pub struct ShipAnims(std::collections::HashMap<u32, (bool, u64, ShipAnim)>);
+
+impl ShipAnims {
+    /// Кадр картинки из `n` кадров корабля `id`; `front` — сторона горизонта, `now` — мс.
+    fn frame(
+        &mut self,
+        id: u32,
+        art: &ShipGfx,
+        sheet: &crate::assets::Sheet,
+        front: bool,
+        now: u64,
+    ) -> u32 {
+        let states = art.states_of(sheet.n).unwrap_or_default();
+        let fresh = |from: u64| {
+            let seed = id ^ (now as u32).wrapping_mul(0x9E37_79B9) ^ u32::from(front);
+            (front, from, ShipAnim::new(seed, states, now))
+        };
+        let a = self.0.entry(id).or_insert_with(|| fresh(now));
+        if a.0 != front {
+            *a = fresh(now);
+        }
+        if states.is_empty() {
+            // У станции может быть только последовательность самого файла.
+            let start = id.wrapping_mul(2_654_435_761).wrapping_add(a.1 as u32) % sheet.n.max(1);
+            return sheet.frame_at(start, now - a.1, 50);
+        }
+        a.2.frame(states, u64::from(art.state_time), now, true)
     }
-    normal(&art.states).unwrap_or(0)
 }
 
-pub type ShipArt = std::collections::HashMap<String, Option<crate::assets::ShipGfx>>;
+/// Полная картинка корабля или сокращённая — выбирает только настройка «Анимация кораблей»;
+/// у станции — всегда полная.
+fn ship_key(art: Option<&ShipGfx>, s: &Ship, full: bool) -> String {
+    let small = art.and_then(|a| a.image_s.as_ref());
+    match small.filter(|_| !full && !s.station()) {
+        Some(path) => format!("file:{path}"),
+        None => s.graph.clone(),
+    }
+}
+
+/// Графика корабля по имени — из данных один раз.
+fn ship_art<'a>(cache: &'a mut ShipArt, res: &Res, graph: &str) -> Option<&'a ShipGfx> {
+    if !cache.contains_key(graph) {
+        cache.insert(graph.to_string(), GfxDb::ship_in(&res.cfg, graph));
+    }
+    cache[graph].as_ref()
+}
 
 /// Собрать форму боя под размер окна: прячутся загрузка, карта перелёта, `PRight`, `LInfo`, окна сведений, итог и
 /// «экран корабля».
@@ -204,9 +252,9 @@ pub fn cur_mark(current: [Option<usize>; 2], n: usize) -> &'static str {
 }
 
 /// Заполнить форму по состоянию боя: панель оружия, автопилот, значки врагов, панели итога, подсказка.
-pub fn fill(f: &mut Form, res: &mut Res, v: &AbView, show_rings: bool) {
+pub fn fill(f: &mut Form, res: &mut Res, art: &mut ShipArt, v: &AbView, show_rings: bool) {
     weapons(f, v);
-    rings(f, res, v, show_rings);
+    rings(f, res, art, v, show_rings);
     bonuses(f, v);
     outcome(f, res, v);
     let help = help(f, res, v);
@@ -214,22 +262,20 @@ pub fn fill(f: &mut Form, res: &mut Res, v: &AbView, show_rings: bool) {
     f.relayout();
 }
 
-/// Состав панели на карте старого гипера. У зрителя нет данных о чужом снаряжении.
-#[derive(Default, Debug, PartialEq, Eq)]
-pub struct TransitWeapons {
+/// Гнёзда орудий своего корпуса: сколько их и что стоит — для кнопок без годного орудия и значков.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct HullGuns {
     capacity: u8,
-    guns: [Option<TransitGun>; 5],
+    guns: [Option<HullGun>; 5],
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct TransitGun {
-    kind: u8,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HullGun {
     icon: Option<String>,
-    secondary: bool,
     broken: bool,
 }
 
-impl TransitWeapons {
+impl HullGuns {
     pub fn new(me: &mv_proto::MeView) -> Self {
         let mut panel = Self {
             capacity: me.slots.weapons,
@@ -237,13 +283,13 @@ impl TransitWeapons {
         };
         for item in &me.gear {
             if item.installed
-                && let Some(w) = &item.weapon
+                && item.weapon.is_some()
                 && let Some(slot) = item.place.and_then(|p| panel.guns.get_mut(p as usize))
             {
-                *slot = Some(TransitGun {
-                    kind: item.kind,
-                    icon: item.icon.clone(),
-                    secondary: w.secondary,
+                let number = super::shop::weapon_no(item.kind);
+                *slot = Some(HullGun {
+                    icon: (item.icon.clone())
+                        .or_else(|| number.map(|n| format!("Bm.Items.2W{n:02}"))),
                     broken: item.broken,
                 });
             }
@@ -252,58 +298,93 @@ impl TransitWeapons {
     }
 }
 
-/// Вне боя нет шкалы расхода. При входе выбрано первое годное орудие каждой группы.
-pub fn transit_weapons(f: &mut Form, panel: &TransitWeapons) {
-    let current = [false, true].map(|second| {
-        panel.guns.iter().position(|g| {
-            g.as_ref()
-                .is_some_and(|w| !w.broken && w.secondary == second)
+/// Состояние панели на карте перелёта: те же правила, что в бою, — заряд, группы, выбор и
+/// бонусы, какими остались после него; `hull` — свой корпус (у зрителя его нет).
+pub fn map_view(panel: Option<&mv_proto::TransitPanel>, hull: Option<HullGuns>) -> AbView {
+    use mv_arcade::state::{PItemView, SlotView};
+    use mv_arcade::weapon::{FIRST_ITEM, Slot};
+    let mut v = AbView {
+        tick: panel.map_or(0, |p| p.tick),
+        weapons: Default::default(),
+        hull,
+        current: [None; 2],
+        auto: false,
+        player: Ship {
+            id: 0,
+            graph: String::new(),
+            pos: Pos::default(),
+            hp: 1.0,
+            max: 1.0,
+            diameter: 0.0,
+            fade: 0.0,
+            hidden: false,
+        },
+        enemies: vec![],
+        allies: vec![],
+        outcome: None,
+        rewards: vec![],
+        exit_text: None,
+        bonuses: vec![],
+        loot: vec![],
+    };
+    let Some(panel) = panel else {
+        return v;
+    };
+    let slots: Vec<SlotView> = (panel.guns.iter())
+        .map(|g| {
+            SlotView::new(&Slot {
+                energy: g.energy,
+                place: g.place,
+                ..Slot::new(FIRST_ITEM + g.kind.min(17), g.second)
+            })
         })
-    });
-    for (slot, gun) in panel.guns.iter().enumerate() {
-        let k = slot + 1;
-        let Some(btn) = f.find(&format!("F{k}")) else {
-            continue;
-        };
-        let n = &f.nodes[btn];
-        let Some(parent) = n.parent else { continue };
-        let r = Rect::new(n.pos.0, n.pos.1, n.size.0, n.size.1);
-        let depth = n.depth;
-        let layer = image(f, parent, &format!("MvF{k}Low"), depth);
-        let skin = match gun {
-            Some(w) if w.broken => "R",
-            Some(w) if w.secondary => "GN",
-            Some(_) => "BN",
-            None if slot < usize::from(panel.capacity) => "E",
-            None => "H",
-        };
-        put(
-            f,
-            layer,
-            r,
-            Some(format!("Bm.FormAB2.2W{k}{skin}")),
-            "Bottom",
-        );
-        if let Some(id) = f.find(&format!("W{k}I")) {
-            let key = gun.as_ref().and_then(|w| {
-                w.icon.clone().or_else(|| {
-                    super::shop::weapon_no(w.kind).map(|n| format!("Bm.Items.2W{n:02}"))
-                })
-            });
-            let n = &mut f.nodes[id];
-            n.active = key.is_some();
-            if let Some(key) = key {
-                n.p.insert("Image".into(), format!("GI,{key}s"));
-                n.p.insert("Stop".into(), "True".into());
+        .collect();
+    v.arm(&slots, panel.cur.map(|c| c.map(usize::from)));
+    v.bonuses = bonus_column(&PItemView::column(&panel.bonus));
+    v
+}
+
+/// Столбик бонусов `PItem`.
+pub fn bonus_column(items: &[mv_arcade::state::PItemView]) -> Vec<Bonus> {
+    let icon = |b: &mv_arcade::state::PItemView| Bonus {
+        kind: b.kind,
+        place: b.place,
+        ring: b.ring,
+        help: b.help,
+    };
+    items.iter().map(icon).collect()
+}
+
+impl AbView {
+    /// Орудия корабля `slots` — по кнопкам своих гнёзд, `cur` — места текущих в этом списке.
+    pub fn arm(&mut self, slots: &[mv_arcade::state::SlotView], cur: [Option<usize>; 2]) {
+        for s in slots {
+            if let Some(w) = self.weapons.get_mut(usize::from(s.place)) {
+                *w = Some(Weapon {
+                    kind: u32::from(s.item),
+                    second: s.group2,
+                    energy: f64::from(s.energy),
+                    cap: f64::from(s.store),
+                    price: f64::from(s.cost),
+                });
             }
         }
-        if let Some(id) = f.find(&format!("W{k}C")) {
-            let n = &mut f.nodes[id];
-            n.active = true;
-            n.p.insert(
-                "Image".into(),
-                format!("GI,Bm.FormAB2.{}", cur_mark(current, slot)),
-            );
+        self.current = cur.map(|c| c.and_then(|c| slots.get(c)).map(|s| usize::from(s.place)));
+    }
+}
+
+/// Панель оружия и столбик бонусов карты перелёта; итог — подсказка под курсором.
+pub fn fill_map(f: &mut Form, res: &Res, v: &AbView) -> String {
+    weapons(f, v);
+    bonuses(f, v);
+    help(f, res, v)
+}
+
+/// Заряд, выбор и группы сменились, а такт стоит: кнопки собрать заново.
+pub fn refresh(f: &mut Form) {
+    for k in 1..=5 {
+        if let Some(id) = f.find(&format!("F{k}")) {
+            f.nodes[id].p.remove("MvWeaponView");
         }
     }
 }
@@ -332,8 +413,15 @@ fn weapons(f: &mut Form, v: &AbView) {
         };
         let selected = cur_mark(v.current, n);
         let skin = w.map(|gun| (gun.kind, gun.second));
+        let own = v.hull.as_ref().and_then(|h| h.guns[n].as_ref());
+        // Нет годного орудия: гнезда нет — `H`, пустое — `E`, орудие не годно — `R`.
+        let off = match (&v.hull, own) {
+            (Some(_), Some(_)) => "R",
+            (Some(h), None) if n < usize::from(h.capacity) => "E",
+            _ => "H",
+        };
         let stamp = format!(
-            "{}:{selected}:{skin:?}:{pos:?}:{size:?}:{depth}:{}:{}",
+            "{}:{selected}:{skin:?}:{off}:{own:?}:{pos:?}:{size:?}:{depth}:{}:{}",
             v.tick / 4,
             b.hover,
             b.down
@@ -349,7 +437,13 @@ fn weapons(f: &mut Form, v: &AbView) {
         let full = Rect::new(pos.0, pos.1, size.0, size.1);
         match w {
             None => {
-                put(f, low, full, Some(format!("Bm.FormAB2.2W{k}H")), "Bottom");
+                put(
+                    f,
+                    low,
+                    full,
+                    Some(format!("Bm.FormAB2.2W{k}{off}")),
+                    "Bottom",
+                );
                 put(f, top, full, None, "Top");
             }
             Some(w) => {
@@ -376,20 +470,15 @@ fn weapons(f: &mut Form, v: &AbView) {
             }
         }
         if let Some(id) = f.find(&format!("W{k}I")) {
-            match w {
-                Some(w) => {
-                    let n = &mut f.nodes[id];
-                    n.active = true;
-                    let Some(number) = u8::try_from(w.kind).ok().and_then(super::shop::weapon_no)
-                    else {
-                        n.active = false;
-                        continue;
-                    };
-                    let key = format!("GI,Bm.Items.2W{number:02}s");
-                    n.p.insert("Image".into(), key);
-                    n.p.insert("Stop".into(), "True".into());
-                }
-                None => f.nodes[id].active = false,
+            let number =
+                (w.and_then(|w| u8::try_from(w.kind).ok())).and_then(super::shop::weapon_no);
+            let plain = number.map(|n| format!("Bm.Items.2W{n:02}"));
+            let key = own.and_then(|g| g.icon.clone()).or(plain);
+            let n = &mut f.nodes[id];
+            n.active = key.is_some();
+            if let Some(key) = key {
+                n.p.insert("Image".into(), format!("GI,{key}s"));
+                n.p.insert("Stop".into(), "True".into());
             }
         }
         if let Some(id) = f.find(&format!("W{k}C")) {
@@ -430,8 +519,8 @@ const LOOT_SLOT: &str = "Bm.Items.2ABArtSlot";
 const LOOT_BOX: i32 = 128;
 
 /// Значки врагов слева сверху: кольцо 64×64 от (5, 5) вправо по номеру в начальном списке, внутри — картинка
-/// корабля, вписанная в 48×48; под кольцом — награда дыры ([`AbView::loot`]). В каждом бою перелёта список свой.
-fn rings(f: &mut Form, res: &mut Res, v: &AbView, show: bool) {
+/// корабля, вписанная в 48×48 (у станции — неподвижная `ImageI`); под кольцом — награда дыры ([`AbView::loot`]). В каждом бою перелёта список свой.
+fn rings(f: &mut Form, res: &mut Res, art: &mut ShipArt, v: &AbView, show: bool) {
     let parent = f.find("MainPanel").unwrap_or(1.min(f.nodes.len() - 1));
     let frames = res
         .pic("Bm.ABItem.2_Ring")
@@ -473,13 +562,16 @@ fn rings(f: &mut Form, res: &mut Res, v: &AbView, show: bool) {
                     ring_frame(e.hp, e.max, frames)
                 };
                 f.nodes[ring].p.insert("MvFrame".into(), k.to_string());
-                put(
-                    f,
-                    ship,
-                    Rect::new(x + 8, 13, 48, 48),
-                    Some(e.graph.clone()),
-                    "Center",
-                );
+                let full = crate::screens::settings::live().anim_ship;
+                let still = e.station().then(|| {
+                    let (main, cache) = (&res.cfg.main, &res.cfg.cache);
+                    mv_data::cfg::resolve_graphic_param(main, cache, &e.graph, "ImageI")?.vfs_path()
+                });
+                let key = match still.flatten() {
+                    Some(path) => format!("file:{path}"),
+                    None => ship_key(ship_art(art, res, &e.graph), e, full),
+                };
+                put(f, ship, Rect::new(x + 8, 13, 48, 48), Some(key), "Center");
                 f.nodes[ship].p.insert("MvFitAny".into(), "48".into());
             }
             None => {
@@ -675,7 +767,7 @@ fn help(f: &Form, res: &Res, v: &AbView) -> String {
     .unwrap_or_default();
     build::lang(&res.cfg, key)
         .unwrap_or_default()
-        .replace("<SelectKey>", &(w.index + 1).to_string())
+        .replace("<SelectKey>", &n.to_string())
         .replace("<WeaponName>", &wname)
 }
 
@@ -683,6 +775,8 @@ fn help(f: &Form, res: &Res, v: &AbView) -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OnScreen {
     pub at: [f32; 2],
+    /// То же место без дроби — для станции.
+    pub cut: [f32; 2],
     pub front: bool,
     pub size: f32,
     pub alpha: f32,
@@ -693,6 +787,22 @@ pub struct OnScreen {
 pub fn screen_byte(deg: f64) -> u8 {
     let b = ((deg * 256.0 / 360.0).round() as i64).rem_euclid(256) as u8;
     if b >= 254 || b <= 2 { 0 } else { b }
+}
+
+/// Сторона горизонта и непрозрачность 0…255 корабля в точке глубины `z`: 255 перед горизонтом и 128 за ним, в
+/// полосе ближнего и дальнего горизонта — линейный спад к 0.
+pub fn horizon_alpha(cam: &Camera, z: f64) -> (bool, f64) {
+    let z0 = cam.horizon_z(0.0);
+    let (za, zb) = (cam.horizon_z(-15.0), cam.horizon_z(15.0));
+    let (lo, hi) = (za.min(zb), za.max(zb));
+    let front = z < z0;
+    let mut a = if front { 255.0 } else { 128.0 };
+    if z > lo && z < z0 {
+        a *= (z0 - z) / (z0 - lo);
+    } else if z >= z0 && z < hi {
+        a *= (z - z0) / (hi - z0);
+    }
+    (front, a)
 }
 
 /// Проекция корабля: размер — диаметр перед горизонтом, вдвое меньше за ним; непрозрачность 255 / 128 с
@@ -707,16 +817,7 @@ pub fn on_screen(
     let p = cam.project(to_xyz(s.pos.lon, s.pos.polar, r))?;
     let ahead = s.pos.moved(10.0, r);
     let q = cam.project(to_xyz(ahead.lon, ahead.polar, r))?;
-    let z0 = cam.horizon_z(0.0);
-    let (za, zb) = (cam.horizon_z(-15.0), cam.horizon_z(15.0));
-    let (lo, hi) = (za.min(zb), za.max(zb));
-    let front = p.z < z0;
-    let mut a = if front { 255.0 } else { 128.0 };
-    if p.z > lo && p.z < z0 {
-        a *= (z0 - p.z) / (z0 - lo);
-    } else if p.z >= z0 && p.z < hi {
-        a *= (p.z - z0) / (hi - z0);
-    }
+    let (front, mut a) = horizon_alpha(cam, p.z);
     a *= (s.fade / 255.0).clamp(0.0, 1.0);
     if s.hidden {
         a *= if player { 0.5 } else { 0.2 };
@@ -728,6 +829,7 @@ pub fn on_screen(
             centre.0 + p.x.round_ties_even() as f32,
             centre.1 + p.y.round_ties_even() as f32,
         ],
+        cut: [centre.0 + p.x.trunc() as f32, centre.1 + p.y.trunc() as f32],
         front,
         size: if front { s.diameter } else { s.diameter / 2.0 } as f32,
         alpha: (a / 255.0) as f32,
@@ -736,11 +838,13 @@ pub fn on_screen(
 }
 
 /// Спрайты кораблей одной стороны горизонта `front`; `k` — общий множитель
-/// непрозрачности.
+/// непрозрачности, `now` — мс показа для анимаций. Станция — родным размером файла по обе
+/// стороны, без поворота.
 #[allow(clippy::too_many_arguments)]
 pub fn ship_draws(
     res: &mut Res,
     cache: &mut ShipArt,
+    (anims, now): (&mut ShipAnims, u64),
     v: &AbView,
     cam: &Camera,
     centre: (f32, f32),
@@ -760,44 +864,45 @@ pub fn ship_draws(
             list.push((s, o));
         }
     }
+    let full = crate::screens::settings::live().anim_ship;
     let mut out = Vec::new();
     for (s, o) in list {
-        if !cache.contains_key(&s.graph) {
-            cache.insert(
-                s.graph.clone(),
-                crate::assets::GfxDb::ship_in(&res.cfg, &s.graph),
-            );
-        }
-        let art = cache[&s.graph].as_ref();
-        let small = art.and_then(|a| a.image_s.as_ref()).filter(|_| !o.front);
-        let key = small.map(|path| format!("file:{path}"));
-        let Some(p) = res.pic(key.as_deref().unwrap_or(&s.graph)) else {
+        let art = ship_art(cache, res, &s.graph);
+        let Some(p) = res.pic(&ship_key(art, s, full)) else {
             continue;
         };
-        let mut pivot = (0.5, 0.5);
-        let mut frame = 0;
-        if let Some(a) = art {
-            pivot = (a.sme.0 / a.size.0.max(1.), a.sme.1 / a.size.1.max(1.));
-            frame = ship_frame(a, small.is_some(), u64::from(v.tick) * TICK_MS);
-        }
         let uv = match &p.sheet {
-            Some(sh) => sh.uv(frame % sh.n.max(1)),
+            Some(sh) => {
+                let art = art.cloned().unwrap_or_default();
+                sh.uv(anims.frame(s.id, &art, sh, front, now))
+            }
             None => [0.0, 0.0, 1.0, 1.0],
         };
-        let (px, py) = ((pivot.0 * o.size).round(), (pivot.1 * o.size).round());
-        let (dx, dy) = (o.size / 2.0 - px, o.size / 2.0 - py);
-        let (cs, sn) = (o.rot.cos(), o.rot.sin());
+        let inst = |center, half, rot| Inst {
+            center,
+            half,
+            rot,
+            color: [1.0, 1.0, 1.0, o.alpha * k],
+            extra: [0.0; 4],
+            uv,
+        };
+        let inst = if s.station() {
+            let (w, h) = p.sheet.as_ref().map_or(p.size, |sh| sh.canvas);
+            inst(o.cut, [w as f32 / 2.0, h as f32 / 2.0], 0.0)
+        } else {
+            let pivot = art.map_or((0.5, 0.5), |a| {
+                (a.sme.0 / a.size.0.max(1.), a.sme.1 / a.size.1.max(1.))
+            });
+            let (px, py) = ((pivot.0 * o.size).round(), (pivot.1 * o.size).round());
+            let (dx, dy) = (o.size / 2.0 - px, o.size / 2.0 - py);
+            let (cs, sn) = (o.rot.cos(), o.rot.sin());
+            let center = [o.at[0] + dx * cs - dy * sn, o.at[1] + dx * sn + dy * cs];
+            inst(center, [o.size / 2.0; 2], o.rot)
+        };
         out.push(Draw {
             tex: p.tex,
             pipe: Pipe::Sprite,
-            inst: Inst {
-                center: [o.at[0] + dx * cs - dy * sn, o.at[1] + dx * sn + dy * cs],
-                half: [o.size / 2.0; 2],
-                rot: o.rot,
-                color: [1.0, 1.0, 1.0, o.alpha * k],
-                extra: [0.0; 4],
-                uv,
-            },
+            inst,
         });
     }
     out

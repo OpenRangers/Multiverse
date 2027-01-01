@@ -266,13 +266,8 @@ impl World {
                 if let Some(k) = st.ai.flying.iter().position(|f| f.id == it.id) {
                     let f = st.ai.flying.remove(k);
                     (it.x, it.y) = (f.x, f.y);
-                    // В последнем шаге могло остаться лишь появление в точке старта.
-                    if let Some(seen) = st.items.iter_mut().find(|i| i.id == it.id) {
-                        (seen.x, seen.y) = (f.x, f.y);
-                        if let Some(ai) = st.ai.items.iter_mut().find(|i| i.id == it.id) {
-                            (ai.x, ai.y) = (f.x, f.y);
-                        }
-                    } else {
+                    // Уже вставший в звезду остаётся, где есть: появившийся на последнем шаге — в точке сброса.
+                    if !st.items.iter().any(|i| i.id == it.id) {
                         st.ai.items.push(f);
                         st.items.push(it);
                     }
@@ -403,6 +398,7 @@ impl World {
         self.fought.clear();
         // «Конец хода» и взлёт чистят сообщения до всего расчёта.
         self.turn_end_messages();
+        let after_terron = std::mem::take(&mut self.after_terron);
         let still = self.cheat_stasis();
         // Взлёт игрока — глобальный запуск со входом 1, перед сутками его звезды, по номерам
         // игроков.
@@ -413,6 +409,8 @@ impl World {
             .filter(|s| {
                 s.order.kind == OrderKind::TakeOff && (s.planet.is_some() || s.docked.is_some())
             })
+            // После боя с Терроном — ни ходовых кодов, ни запуска.
+            .filter(|s| !after_terron.contains(&s.id))
             .map(|s| (s.id, s.star))
             .collect();
         for (sid, star) in leaving {
@@ -536,6 +534,8 @@ impl World {
                 self.flagships_energy(sid);
             }
             if unprepared {
+                // Новость звезды — первой в её сутках, до решений и боя.
+                self.star_news(sid);
                 // Вылет астероидов — в начале суток звезды, до решений.
                 self.prepare_rocks(sid, None);
                 // Положение кораблей — до решений, с конца списка.
@@ -710,6 +710,8 @@ impl World {
             stage("decisions");
             let short = bare.contains(&sid);
             if !short {
+                // Новость — раньше вылета астероидов.
+                self.star_news(sid);
                 self.prepare_rocks(sid, None);
                 // Положение кораблей — до решений, с конца списка: прилетевшие накануне решают уже
                 // по новому.
@@ -852,6 +854,7 @@ impl World {
         // Границы цен галактики пересчитываются, когда номер дня становится кратен 365.
         if self.day.is_multiple_of(365) {
             self.price_bounds_day = self.day;
+            self.price_bounds_loaded = false;
         }
         // Счётчики окликов игроков — конец суток галактики.
         self.hail_day_end();
@@ -910,6 +913,7 @@ impl World {
         // звезды (в t348p у сейвов 377 и 378 day_prepared = 0, рост планеты за сутки один).
         if let Some(sid) = solo.filter(|sid| self.player_in_open_space(*sid)) {
             if self.players.values().any(|p| p.auto) {
+                self.star_news(sid);
                 self.prepare_rocks(sid, films.get_mut(&sid));
                 self.star_standings(sid);
                 self.filming = Some((sid, true));
@@ -1042,6 +1046,7 @@ impl World {
             self.presence_step(sid, true);
         }
         brain.end_of_star(self, sid);
+        self.star_news(sid);
         self.economy_star_with(sid, brain.planet_log());
         self.prepare_rocks(sid, film);
         self.decide_unseen(brain, sid);
@@ -1106,7 +1111,7 @@ impl World {
         if st.asteroids.is_empty() {
             return;
         }
-        let diameter = self.map_diameter(st);
+        let diameter = self.kept_diameter(st);
         let st = self.stars.get_mut(&sid).unwrap();
         let mut rng = crate::ai::rng::ShipRng(st.rng);
         for a in &mut st.asteroids {
@@ -1486,19 +1491,17 @@ impl World {
     }
 
     /// Перенос ушедших в гипер в списки звёзд назначения; вместе с ним — перенос Келлера в звезду цели миссии.
-    /// Пристыкованные к ушедшему переходят вместе с ним и остаются пристыкованными.
+    /// Пристыкованные к ушедшему переходят вместе с ним, по цепочке, и остаются пристыкованными ([`World::move_to_star`]).
     /// Сбитый в сутки прыжка никуда не летит: он уже стоит на месте воскрешения.
     pub(crate) fn transfer_hyper(&mut self, jumped: &mut Vec<(ShipId, StarId)>) {
         for (id, to) in jumped.drain(..) {
             if self.lies_dead(id) {
                 continue;
             }
-            let docked: Vec<ShipId> = self
-                .ships
-                .values()
-                .filter(|s| s.docked == Some(id))
-                .map(|s| s.id)
-                .collect();
+            let Some(from) = self.ships.get(&id).map(|s| s.star) else {
+                continue;
+            };
+            let docked = self.riders(from, id);
             // Отлёт вместе со станцией снимает сетку магазина: открытие станции после прибытия — снова «первое».
             for p in self
                 .players
@@ -1507,15 +1510,51 @@ impl World {
             {
                 (p.visited, p.shop_seen, p.shop_left) = (None, None, None);
             }
-            for sid in std::iter::once(id).chain(docked) {
-                if let Some(s) = self.ships.get_mut(&sid) {
-                    s.star = to;
-                    s.list_pos = self.next_list_pos;
-                    self.next_list_pos += 1;
+            self.move_to_star(id, to);
+        }
+        crate::ai::keller::transfer(self);
+    }
+
+    /// Пристыкованные к `host` корабли списка звезды `star` в порядке переноса вместе с ним: от последнего в списке к первому, сразу за каждым — так же
+    /// пристыкованные к нему самому.
+    pub(crate) fn riders(&self, star: StarId, host: ShipId) -> Vec<ShipId> {
+        let mut here: Vec<(u32, ShipId, ShipId)> = (self.ships.in_star(star))
+            .filter_map(|s| Some((s.list_pos, s.id, s.docked?)))
+            .collect();
+        here.sort_unstable();
+        let mut out = Vec::new();
+        let mut stack = vec![host];
+        while let Some(h) = stack.pop() {
+            if h != host {
+                out.push(h);
+            }
+            for &(_, id, _) in here.iter().filter(|x| x.2 == h) {
+                if id != host && !out.contains(&id) {
+                    stack.push(id);
                 }
             }
         }
-        crate::ai::keller::transfer(self);
+        out
+    }
+
+    /// Корабль `id` встаёт в конец списка звезды `to`, за ним — пристыкованные к нему ([`World::riders`]). Звезда другая —
+    /// прежняя становится источником у каждого.
+    pub(crate) fn move_to_star(&mut self, id: ShipId, to: StarId) {
+        let Some(from) = self.ships.get(&id).map(|s| s.star) else {
+            return;
+        };
+        let riders = self.riders(from, id);
+        for sid in std::iter::once(id).chain(riders) {
+            let pos = self.next_list_pos;
+            if let Some(s) = self.ships.get_mut(&sid) {
+                if s.star != to {
+                    s.from_star = s.star;
+                }
+                s.star = to;
+                s.list_pos = pos;
+                self.next_list_pos += 1;
+            }
+        }
     }
 
     /// Снятие дыр посреди суток звезды сюжетного игрока: на шаге `шагов div 4`;
@@ -1708,9 +1747,13 @@ impl World {
         }
     }
 
-    /// Взлёт при выдаче приказа: положение корабля, курс и точка выбираются по зернам и номеру дня. `others` — курсы кораблей, уже взлетающих оттуда же. Возвращает курс.
+    /// Взлёт при выдаче приказа: положение корабля, курс и точка выбираются по зернам и номеру дня. `others` — курсы кораблей, уже взлетающих оттуда же. Возвращает курс; `None` — взлёт не
+    /// выдан, поля не писаны: корабль не на планете и не у станции или скорость не больше 0.
     fn set_takeoff(&mut self, id: ShipId, others: &[f64]) -> Option<f64> {
         let s = self.ships.get(&id)?;
+        if self.day_speed(s) <= 0.0 {
+            return None;
+        }
         let (pos, h, d) = self.takeoff_choice(s, others)?;
         let s = self.ships.get_mut(&id)?;
         // «Последняя планета посадки» := планета, с которой корабль взлетает. У доминаторов её
@@ -1883,6 +1926,7 @@ impl World {
             self.base_leaves(sid);
         }
         stage("paths");
+        self.dock_points(&ids);
         let mut plans = self.star_plans(sid, &ids, steps);
         // Разбитый скриптом до этих суток и не поднятый ремонтом пути не проходит.
         plans.retain(|id, _| !self.ships.get(id).is_some_and(crate::combat::broken));
@@ -1976,6 +2020,16 @@ impl World {
             .filter(|(_, p)| matches!(p.end, End::Depart { .. } | End::HoleEnter { .. }))
             .map(|(id, _)| *id)
             .collect();
+        // Севший, пристыкованный и ушедший теряет список «что подобрать» целиком.
+        let unlisted: Vec<ShipId> = (plans.iter())
+            .filter(|(_, p)| {
+                matches!(
+                    p.end,
+                    End::Land(_) | End::Dock(_) | End::Depart { .. } | End::HoleEnter { .. }
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect();
         for (id, plan) in plans {
             self.apply_plan(id, plan, steps, &mut events, &mut tracks, &mut jumped);
         }
@@ -2056,6 +2110,23 @@ impl World {
             let items = self.stars.get(&sid).map_or(&[][..], |st| &st.items);
             if let Some(s) = self.ships.get_mut(id) {
                 s.ai.pickups.retain(|p| items.iter().any(|i| i.id == *p));
+            }
+        }
+        for id in unlisted {
+            if let Some(s) = self.ships.get_mut(&id) {
+                s.ai.pickups.clear();
+            }
+        }
+        // Ушедший прыжком или в дыру уводит и пристыкованных к нему: за каждым — та же чистка звезды.
+        for &(id, _) in &jumped {
+            let whole = departed.contains(&id) && !combat.dead.iter().any(|d| d.0 == id);
+            let riders = if whole {
+                self.whole_riders(sid, id)
+            } else {
+                Vec::new()
+            };
+            if !riders.is_empty() {
+                self.leave_star(sid, &riders);
             }
         }
         // Конец суток звезды: погибшие уходят из мира, ссылки на них снимаются.
@@ -2327,11 +2398,9 @@ impl World {
     }
 
     /// Уход базы телепортом в другую звезду — до первого шага суток.
-    /// Для неё и для каждого пристыкованного к ней, дальше по цепочке стыковок: у кораблей звезды снимаются следование за
-    /// ним, посадка на него и цели орудий на него, у его дронов — «следовать за хозяином», у него самого — цели орудий и
-    /// список подбора. Его собственный приказ не меняется. Следование и посадка корабля под замком скрипта остаются.
+    /// Для неё и для каждого пристыкованного к ней, дальше по цепочке стыковок, — [`World::leave_star`].
     pub(crate) fn base_leaves(&mut self, sid: StarId) {
-        let mut gone: Vec<ShipId> = (self.ships.in_star(sid))
+        let hosts: Vec<ShipId> = (self.ships.in_star(sid))
             .filter(|s| {
                 s.order.kind == OrderKind::Teleport
                     && s.order.obj != sid
@@ -2339,18 +2408,26 @@ impl World {
             })
             .map(|s| s.id)
             .collect();
-        if gone.is_empty() {
+        if hosts.is_empty() {
             return;
         }
-        let mut k = 0;
-        while k < gone.len() {
-            let docked: Vec<ShipId> = (self.ships.in_star(sid))
-                .filter(|s| s.docked == Some(gone[k]) && !gone.contains(&s.id))
-                .map(|s| s.id)
-                .collect();
-            gone.extend(docked);
-            k += 1;
-        }
+        let riders: Vec<ShipId> = (hosts.iter())
+            .flat_map(|&h| self.whole_riders(sid, h))
+            .collect();
+        self.leave_star(sid, &[hosts, riders].concat());
+    }
+
+    /// Не разбитые корабли, которые уходят из звезды вместе с `host` ([`World::riders`]).
+    pub(crate) fn whole_riders(&self, sid: StarId, host: ShipId) -> Vec<ShipId> {
+        let mut out = self.riders(sid, host);
+        out.retain(|id| !self.ships.get(id).is_some_and(crate::combat::broken));
+        out
+    }
+
+    /// Корабли `gone` уходят из звезды `sid`: у кораблей звезды снимаются следование за ними,
+    /// посадка на них и цели орудий на них, у их дронов — «следовать за хозяином», у них самих — цели орудий и список
+    /// подбора. Собственный приказ ушедшего не меняется. Следование и посадка корабля под замком скрипта остаются.
+    pub(crate) fn leave_star(&mut self, sid: StarId, gone: &[ShipId]) {
         let ids: Vec<ShipId> = self.ships.in_star(sid).map(|s| s.id).collect();
         for id in ids {
             let Some(s) = self.ships.get_mut(&id) else {
@@ -2433,23 +2510,29 @@ impl World {
         // Звезда игрока: уход группой и растаскивание путей.
         self.group_departures(&ctx, &mut plans);
         self.untangle(&ctx, &mut plans);
-        self.pickup_holds_departures(sid, &mut plans);
+        self.pickup_holds_departures(sid, steps, &mut plans);
         self.fuel_holds_departures(&ctx, &mut plans);
         self.followers_left(&followers, &ctx, &mut plans);
         plans
     }
 
-    /// Подбор отменяет построенный уход в гипер: предмет списка
-    /// подбора в радиусе крюка от любого узла пути, кроме последнего, — корабль проходит путь и остаётся в космосе с
-    /// приказом «прыжок», точка приказа — последний узел; назавтра уход решается заново. Вход в дыру не отменяется.
-    pub(crate) fn pickup_holds_departures(&self, star: StarId, plans: &mut BTreeMap<ShipId, Plan>) {
+    /// Подбор отменяет построенный уход в гипер, посадку и
+    /// стыковку: предмет списка подбора в радиусе крюка от любого узла пути,
+    /// кроме последнего, — корабль проходит путь до конца и остаётся в космосе с прежним приказом. У прыжка точка приказа —
+    /// последний узел; назавтра уход решается заново. Вход в дыру не отменяется.
+    pub(crate) fn pickup_holds_departures(
+        &self,
+        star: StarId,
+        steps: usize,
+        plans: &mut BTreeMap<ShipId, Plan>,
+    ) {
         let Some(st) = self.stars.get(&star) else {
             return;
         };
         for (id, p) in plans.iter_mut() {
-            let End::Depart { .. } = p.end else {
+            if !matches!(p.end, End::Depart { .. } | End::Land(_) | End::Dock(_)) {
                 continue;
-            };
+            }
             let Some(s) = (self.ships.get(id))
                 .filter(|s| !s.ai.pickups.is_empty() && crate::targets::in_space(s))
             else {
@@ -2469,28 +2552,28 @@ impl World {
                 });
             if near {
                 let at = last.pt();
+                p.order = s.order;
+                if matches!(p.end, End::Depart { .. }) {
+                    (p.order.x, p.order.y) = at;
+                }
+                p.stop = p.nodes.len().min(steps);
                 p.end = End::Move;
-                p.order = Order {
-                    x: at.0,
-                    y: at.1,
-                    ..s.order
-                };
             }
         }
     }
 
-    /// Простой на втягивании укорачивает путь; посадка и прилёт отменяются.
+    /// Простой на втягивании укорачивает путь; посадка, стыковка и прилёт отменяются.
     pub(crate) fn hook_idle(
         &self,
         hooks: &crate::hook::HookDay,
         plans: &mut BTreeMap<ShipId, Plan>,
         steps: usize,
     ) {
-        // Сам подбор отменяет посадку, даже когда простоя не было.
+        // Сам подбор отменяет посадку и стыковку, даже когда простоя не было.
         for (id, _) in &hooks.picked {
             // Код мода мог убрать корабль посреди боя.
             if let (Some(p), Some(s)) = (plans.get_mut(id), self.ships.get(id))
-                && matches!(p.end, End::Land(_))
+                && matches!(p.end, End::Land(_) | End::Dock(_))
             {
                 p.stop = steps.min(p.nodes.len());
                 p.end = End::Move;
@@ -2526,8 +2609,8 @@ impl World {
                 continue;
             };
             let limit = steps.saturating_sub(*idle);
-            // Втягивание отменяет посадку и при коротком пути: корабль идёт до хвоста, приказ остаётся. Длинный путь — ниже (стоп на `шаги − простой`).
-            if *idle > 0 && matches!(p.end, End::Land(_)) && p.nodes.len() <= limit {
+            // Втягивание отменяет посадку и стыковку и при коротком пути: корабль идёт до хвоста, приказ остаётся. Длинный путь — ниже (стоп на `шаги − простой`).
+            if *idle > 0 && matches!(p.end, End::Land(_) | End::Dock(_)) && p.nodes.len() <= limit {
                 p.stop = p.nodes.len();
                 p.end = End::Move;
                 p.order = s.order;

@@ -58,7 +58,7 @@ impl World {
         }
         if base.ai.station_fly_to.0 != 0
             || base.order.kind == OrderKind::Teleport
-            || super::special::under_script(self, base)
+            || self.under_script(base)
         {
             return Some(self.lines("FormRuins.CB.GenericRefuseHaveOtherPlans"));
         }

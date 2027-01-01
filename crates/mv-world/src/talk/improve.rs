@@ -128,10 +128,10 @@ impl World {
             }
             44 => {
                 i64::from(it.speed) - b("bonSpeed") == i64::from(fresh.speed)
-                    && i64::from(it.jump) - b("bonJump") == i64::from(fresh.jump)
+                    && i64::from(it.jump_range()) - b("bonJump") == i64::from(fresh.jump_range())
             }
             45 => i64::from(it.radar) - b("bonRadar") == i64::from(fresh.radar),
-            46 => i64::from(it.scanner) - b("bonScan") == i64::from(fresh.scanner),
+            46 => i64::from(it.scan_level()) - b("bonScan") == i64::from(fresh.scan_level()),
             47 => i64::from(it.droid) - b("bonDroid") == i64::from(fresh.droid),
             48 => {
                 i64::from(it.hook_power) - b("bonHook") == i64::from(fresh.hook_power)

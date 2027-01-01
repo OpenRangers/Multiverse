@@ -11,7 +11,7 @@ pub fn decide(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
     let queue = trader_queue(v, s);
     patch.planet_queue = Some(queue.clone());
     // Страх; цикл угроз может сменить врага — дальше решение видит нового.
-    let (fear, changed) = super::fear::trader_day(v, s, patch.released);
+    let (fear, changed) = super::fear::trader_day(v, s, patch);
     patch.in_fear = Some(fear);
     let renewed;
     let s = match changed {
@@ -80,7 +80,11 @@ pub fn decide(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
         } else {
             nearest_in_queue(v, s, &queue)
         };
-        if let Some(e) = e {
+        if s.speed <= 0.0 {
+            // Стоящему бегство не ложится и прежний приказ снимает, дальше — «приказа нет».
+            cur = Order::none();
+            act = Act::Clear;
+        } else if let Some(e) = e {
             patch.absolute = true;
             // Сброс груза смотрит приказ после бегства: транспорт 546 `regress_menu_A` 311 бросил следование, ушёл в
             // прыжок на 64 и в тот же день сбросил товар (137503, 137504).
@@ -163,12 +167,10 @@ pub(crate) fn dump_goal(v: &View, s: &Ship) -> f64 {
     (mini as f64).max(v.w.rules.balance.trader.dump_floor)
 }
 
-/// Число попыток выбора коалиционной планеты: от 4 при отношении коалиционных звёзд к пиратским 0,3 до 1 при 1 и больше.
-fn tries_for_ratio(v: &View) -> usize {
-    if v.pirate_stars == 0 {
-        return 1;
-    }
-    let r = v.coalition_stars as f64 / v.pirate_stars as f64;
+/// Число попыток выбора коалиционной планеты: от 4 при отношении коалиционных звёзд к
+/// `max(1, пиратских − 1)` 0,3 до 1 при 1 и больше — то же отношение, что в просьбе о помощи и у клана.
+pub(crate) fn tries_for_ratio(v: &View) -> usize {
+    let r = v.coalition_stars as f64 / ((v.pirate_stars as f64) - 1.0).max(1.0);
     crate::speed::lerp_clamped(
         r,
         v.w.rules.balance.conduct.ratio,

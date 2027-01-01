@@ -250,14 +250,14 @@ impl World {
     }
 
     /// Корабли массового изменения отношений: рейнджеры, пираты, транспорты, лайнеры и дипломаты
-    /// всех звёзд, кроме самого `sid` и кораблей под управлением скрипта.
-    pub(super) fn mass_ships(&self, sid: ShipId) -> Vec<ShipId> {
+    /// всех звёзд, кроме самого `sid` и кораблей, привязанных к скрипту и под его управлением.
+    pub(crate) fn mass_ships(&self, sid: ShipId) -> Vec<ShipId> {
         self.ships
             .values()
             .filter(|s| {
                 s.id != sid
                     && matches!(s.look.label, LABEL_RANGER | LABEL_PIRATE | LABEL_TRANSPORT)
-                    && !super::special::under_script(self, s)
+                    && !self.script_led(s)
             })
             .map(|s| s.id)
             .collect()

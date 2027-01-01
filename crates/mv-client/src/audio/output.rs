@@ -41,7 +41,45 @@ impl Iterator for Tap {
         if s.is_none() {
             self.done.store(true, Ordering::Relaxed);
         }
-        s
+        s.map(now_heard)
+    }
+}
+
+/// Отсчёт, каким его слышно: окно игры неактивно — ноль, а сам источник идёт дальше.
+pub(super) fn heard(away: u32, s: f32) -> f32 {
+    if away == 0 { s } else { 0.0 }
+}
+
+fn now_heard(s: f32) -> f32 {
+    heard(super::AWAY.load(Ordering::Relaxed), s)
+}
+
+/// Разовый звук с тем же глушением.
+struct Muted<S>(S);
+
+impl<S: Source<Item = f32>> Iterator for Muted<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        self.0.next().map(now_heard)
+    }
+}
+
+impl<S: Source<Item = f32>> Source for Muted<S> {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.0.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.0.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.0.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.0.total_duration()
     }
 }
 
@@ -104,7 +142,7 @@ impl Output {
 
     /// Разовый звук прямо в микшер; `false` — устройства нет.
     pub fn play(&self, src: impl Source<Item = f32> + Send + 'static) -> bool {
-        (lock(&self.0).device.as_ref()).is_some_and(|(h, _)| h.play_raw(src).is_ok())
+        (lock(&self.0).device.as_ref()).is_some_and(|(h, _)| h.play_raw(Muted(src)).is_ok())
     }
 
     /// Частота нынешнего устройства; нет его — 0.

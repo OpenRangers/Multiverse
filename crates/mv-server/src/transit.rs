@@ -20,6 +20,13 @@ pub(super) struct Trip {
     once: bool,
     fight: bool,
     ship_open: bool,
+    /// Прочность корпуса хозяина при открытии экрана корабля и сутки мира в тот миг.
+    hull: i32,
+    hull_day: u32,
+    /// Код на экране корабля разбил корпус: перелёт кончается гибелью.
+    wrecked: bool,
+    /// Предел прочности — вес корпуса при открытии аркады, один на весь перелёт.
+    max_hp: i32,
     from: u32,
     to: u32,
     day: u32,
@@ -65,6 +72,10 @@ impl Trip {
             once: false,
             fight: false,
             ship_open: false,
+            hull: 0,
+            hull_day: 0,
+            wrecked: false,
+            max_hp: 0,
             // При открытии курс уже направлен на первый узел.
             ship: {
                 let (a, b) = (&map.nodes[at], &map.nodes[path_first]);
@@ -86,6 +97,17 @@ impl Trip {
         if let Some(c) = crate::arcade::carry_open(w, self.call.owner) {
             self.carry.insert(self.owner, c);
         }
+        self.max_hp = w.arcade_ship(self.call.owner).map_or(0, |g| g.max_hp);
+    }
+
+    /// Экран корабля закрыт, прочность корпуса — снова боевая. Прошли сутки мира — изменилась
+    /// она в них, и такое остаётся, как в бою; разбитым живой корпус не
+    /// остаётся.
+    fn hull_back(&self, w: &mut World) {
+        let broken = w.arcade_hull(self.call.owner).is_some_and(|h| h.1 <= 0);
+        if self.hull_day == w.day || broken {
+            w.arcade_hull_back(self.call.owner, self.hull);
+        }
     }
 
     /// Экран корабля закрыт: орудия владельца собираются заново, до первого боя тоже.
@@ -98,6 +120,9 @@ impl Trip {
     /// Бой узла начинается: участники — с тем, что осталось у их кораблей от прошлых боёв перелёта.
     pub fn arm(&self, start: &mut mv_proto::ArcadeStart) {
         start.tick0 = self.tick;
+        if self.max_hp > 0 {
+            start.player.max_hp = self.max_hp;
+        }
         let ships = std::iter::once(&mut start.player).chain(&mut start.partners);
         for (p, ship) in start.participants.iter().zip(ships) {
             ship.carry = self.carry.get(p).cloned();
@@ -113,6 +138,36 @@ impl Trip {
                 None => self.carry.remove(&p),
             };
         }
+    }
+
+    /// Панель оружия хозяина.
+    fn panel(&self, w: &World) -> Option<mv_proto::TransitPanel> {
+        let c = self.carry.get(&self.owner)?;
+        let (ship, id) = (self.call.owner, self.id);
+        Some(crate::arcade::carry_panel(w, ship, c, id, self.tick))
+    }
+
+    /// Выбор и перенос орудия на карте — и на ходу, и на стоянке.
+    pub fn choose(
+        &mut self,
+        w: &mut World,
+        player: PlayerId,
+        id: u32,
+        action: TransitAction,
+    ) -> bool {
+        if player != self.owner || id != self.id || self.fight || self.ship_open {
+            return false;
+        }
+        let (select, swap) = match action {
+            TransitAction::Select(k) => (Some(k), None),
+            TransitAction::Swap(k) => (None, Some(k)),
+            _ => return false,
+        };
+        let Some(c) = self.carry.get_mut(&self.owner) else {
+            return false;
+        };
+        crate::arcade::carry_choose(w, self.call.owner, c, select, swap);
+        true
     }
 
     /// Боёв за перелёт ещё не было.
@@ -156,6 +211,7 @@ impl Trip {
                 .map_or(0, |s| w.screen_size(s).max(0) as u32),
             bg: self.map.bg.clone(),
             state: self.step(),
+            panel: self.panel(w),
             nodes: self
                 .map
                 .nodes
@@ -174,6 +230,10 @@ impl Trip {
     }
 
     fn go(&mut self, once: bool) {
+        // Выбранный путь стёрт — к выходу, наименее опасным.
+        if self.path.is_empty() {
+            self.path = self.map.safest_path(self.at);
+        }
         if !self.path.is_empty() {
             self.moving = true;
             self.play = true;
@@ -192,6 +252,9 @@ impl Trip {
             TransitAction::Fight => self.fight = !self.map.nodes[self.at].foes.is_empty(),
             TransitAction::Node { node, append, once } => {
                 let node = node as usize;
+                if node >= self.map.nodes.len() {
+                    return false;
+                }
                 if node == self.at {
                     self.fight = !self.map.nodes[self.at].foes.is_empty();
                 } else if self.path.last() == Some(&node) {
@@ -202,16 +265,15 @@ impl Trip {
                     } else {
                         self.at
                     };
+                    // До узла не дойти: без `Ctrl` прежний путь стирается, с `Ctrl` добавлять нечего.
                     let extra = self.map.path_to(start, node);
-                    if extra.is_empty() {
-                        return false;
-                    }
                     if !append {
                         self.path.clear();
                     }
                     self.path.extend(extra);
                 }
             }
+            TransitAction::Select(_) | TransitAction::Swap(_) => return false,
         }
         true
     }
@@ -342,8 +404,22 @@ impl Party {
         }
     }
 
+    fn send_transit_panel(&self) {
+        if let Some(panel) = self.transit.as_ref().and_then(|t| t.panel(&self.world)) {
+            self.broadcast_transit(ServerMsg::TransitPanel(Box::new(panel)));
+        }
+    }
+
     pub(super) fn transit_command(&mut self, p: PlayerId, id: u32, action: TransitAction) {
         if self.arcade.is_some() || self.join_ask.is_some() {
+            return;
+        }
+        if matches!(action, TransitAction::Select(_) | TransitAction::Swap(_)) {
+            if let Some(t) = &mut self.transit
+                && t.choose(&mut self.world, p, id, action)
+            {
+                self.send_transit_panel();
+            }
             return;
         }
         if let Some(t) = &mut self.transit
@@ -359,12 +435,24 @@ impl Party {
         if t.owner != p || t.id != id || t.fight || self.arcade.is_some() || t.ship_open == open {
             return;
         }
+        let ship = t.call.owner;
+        let hull = self.world.arcade_hull(ship).map(|h| h.1);
         t.ship_open = open;
         if open {
-            self.world.transit_ship_screen(t.call.owner);
+            (t.hull, t.hull_day) = (hull.unwrap_or(0), self.world.day);
+            self.world.transit_ship_screen(ship);
         } else {
-            self.world.arcade_ship_screen(t.call.owner, None);
+            self.world.arcade_ship_screen(ship, None);
+            match hull {
+                Some(..=0) if t.hull > 0 => t.wrecked = true,
+                Some(_) => t.hull_back(&mut self.world),
+                None => {}
+            }
             t.rearm(&self.world);
+            self.send_transit_panel();
+        }
+        if let Some(me) = super::views::me_view(&self.world, p) {
+            self.send_me(p, me);
         }
     }
 
@@ -375,11 +463,26 @@ impl Party {
         };
         // Хозяин перелёта вышел или отошёл от игры: остальных карта не держит. Погиб в сутках мира — тоже.
         let dead = (self.world.players.get(&t.owner)).is_some_and(|p| p.dead.is_some());
-        let end = dead || !online.contains(&t.owner) || self.away.contains(&t.owner);
+        let end = dead || t.wrecked || !online.contains(&t.owner) || self.away.contains(&t.owner);
         let progress = if end { Progress::Exit } else { t.tick() };
         match progress {
             Progress::Exit => {
+                if t.ship_open && !dead {
+                    t.hull_back(&mut self.world);
+                }
                 self.world.arcade_ship_screen(t.call.owner, None);
+                if t.wrecked && !dead {
+                    let (owner, call) = (t.owner, t.call.clone());
+                    let lost = mv_world::arcade::ArcadeResult {
+                        hull_hp: 1,
+                        ..Default::default()
+                    };
+                    self.world.arcade_result(&call, &lost);
+                    tracing::info!("карта гипера: корпус игрока {owner} разбит на экране корабля");
+                    if let Some(me) = super::views::me_view(&self.world, owner) {
+                        self.send_me(owner, me);
+                    }
+                }
                 self.world.ai.ab.player_mods.clear();
                 self.next_tick = None;
                 self.send_in_game(&ServerMsg::TransitMap(None));

@@ -186,6 +186,7 @@ impl Battle {
                 born_clock: self.clock,
                 blast_from: 0,
                 blast_until: None,
+                blast_pos: at,
                 blast_anchor: 0,
                 blast_age_ms: 0,
                 image_front: self.seen(at),
@@ -329,8 +330,8 @@ impl Battle {
         }
     }
 
-    /// Взрыв снаряда: картинка взрыва один раз, дальше не двигается и не сталкивается; удаление — по концу
-    /// картинки. Пара разрывается.
+    /// Взрыв снаряда: картинка взрыва один раз и остаётся на месте; сам снаряд до её конца летит дальше,
+    /// невидимый, но больше не наводится, не ищет столкновений и не рождает детей. Пара разрывается.
     pub(crate) fn blast(&mut self, i: usize) {
         let c = self.clock;
         let front = self.seen(self.objs[i].pos);
@@ -341,6 +342,7 @@ impl Battle {
         if s.blast_until.is_some() {
             return;
         }
+        s.blast_pos = o.pos;
         s.blast_from = c;
         s.blast_anchor = c;
         s.blast_age_ms = 0;
@@ -348,9 +350,8 @@ impl Battle {
         let len = blast_frames(s.blast_image, front).map_or(s.blast_ticks, |(n, d)| ticks(n * d));
         s.blast_until = Some(c + len);
         let mate = s.mate.take();
-        // Взорвавшийся снаряд остаётся препятствием до удаления: радиус и «твёрдость» прежние.
-        o.vel = [0.0, 0.0];
-        o.thrust = 0.0;
+        // Взорвавшийся снаряд остаётся препятствием до удаления: радиус и «твёрдость» прежние, место — его
+        // движущаяся точка. Скорость, тяга и предел — тоже прежние.
         if let Some(j) = mate.and_then(|m| self.index_of(m))
             && let Some(t) = self.shot_mut(j)
         {
@@ -514,7 +515,7 @@ impl Battle {
                 self.objs[i].removed = true;
                 return;
             }
-            let front = self.seen(self.objs[i].pos);
+            let front = self.seen(sp.blast_pos);
             if front != sp.image_front
                 && let (Some((_, old)), Some((count, new))) = (
                     blast_frames(sp.blast_image, sp.image_front),
@@ -529,8 +530,17 @@ impl Battle {
                 sp.blast_until = Some(self.clock + ticks(left));
                 sp.image_front = front;
                 if let Kind::Shot(s) = &mut self.objs[i].kind {
-                    **s = sp;
+                    **s = sp.clone();
                 }
+            }
+            // Обычный шаг движения; действуют и «пройдено > N — предел M» видов 2 и 6, и поворот вида 4.
+            self.move_step(i);
+            let o = &mut self.objs[i];
+            match sp.kind {
+                2 if o.traveled >= 500.0 => o.limit = 8.0,
+                6 if o.traveled > 400.0 => o.limit = 5.0,
+                4 => o.pos.course += sp.shift / 5.0,
+                _ => {}
             }
             return;
         }

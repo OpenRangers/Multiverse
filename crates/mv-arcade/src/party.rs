@@ -75,6 +75,9 @@ pub struct GameShip {
     /// Вторая группа огня — биты гнёзд.
     #[serde(default)]
     pub second: u8,
+    /// Гнёзда корпуса 0…4 этих орудий; нет — подряд.
+    #[serde(default)]
+    pub places: Vec<u8>,
 }
 
 /// Входы мира для сборки боя.
@@ -126,6 +129,8 @@ pub struct Foe {
     pub weapons: Vec<u8>,
     /// Вторая группа огня — биты гнёзд.
     pub second: u8,
+    /// Гнёзда корпуса 0…4 орудий; пусто — подряд.
+    pub places: Vec<u8>,
     /// Корабль игрока из прошлого боя того же перелёта; `None` — аркада только открыта.
     pub carry: Option<crate::battle::Carry>,
     /// Множитель урона орудий.

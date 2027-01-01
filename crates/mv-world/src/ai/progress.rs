@@ -107,13 +107,10 @@ impl Ctx<'_, '_> {
         self.v.w.galaxy_money(Size::Big, 2)
     }
 
-    /// Опыт `Iг[a, b]` генератора галактики, начисление как у не-игрока.
-    fn galaxy_exp(&mut self, t: &Ship, a: i32, b: i32) {
+    /// Опыт `Iг[a, b]` генератора галактики — целиком, как весь опыт прогресса.
+    fn galaxy_exp(&mut self, a: i32, b: i32) {
         let g = self.galaxy.get_or_insert(ShipRng(self.v.galaxy_rng()));
-        let e = f64::from(g.int(a, b));
-        let base = (t.ai.exp + self.exp) as f64;
-        self.exp += (e / (1.0 + base * self.v.w.rules.balance.catch_up.experience_decay))
-            .round_ties_even() as i64;
+        self.exp += i64::from(g.int(a, b));
     }
 
     /// Опыт без деления.
@@ -452,11 +449,8 @@ fn ranger(c: &mut Ctx, t: &mut Ship, place: Place, rng: &mut ShipRng, act: &mut 
     ][usize::from(t.ai.preference.min(2))];
     let measures = v.w.ship_measures(t);
     let need = f64::from(measures.average_share) < a || f64::from(measures.strength_share) < b;
-    let doms = v
-        .ships_in(t.star)
-        .iter()
-        .filter_map(|&id| v.ship(id))
-        .any(|x| x.look.label == LABEL_DOMINATOR);
+    // `D` — готовый счёт звезды по видам, а не обход её списка.
+    let doms = (v.w.stars.get(&t.star)).is_some_and(|st| st.ai.ship_counts[0] > 0);
     let (pp, r) = v.w.rating_place(c.player.id);
     let (own_place, _) = v.w.rating_place(t.id);
     let top3 = pp < r / extra.top;
@@ -505,7 +499,7 @@ fn ranger(c: &mut Ctx, t: &mut Ship, place: Place, rng: &mut ShipRng, act: &mut 
         t.ai.system_wins[0] = t.ai.system_wins[0].saturating_add(1);
         let pts = rng.int(rates.dom_points_min, rates.dom_points_max) as u32;
         c.v.w.rules.balance.rank.add_rank_points(t, pts);
-        c.galaxy_exp(t, rates.dom_exp_min, rates.dom_exp_max);
+        c.galaxy_exp(rates.dom_exp_min, rates.dom_exp_max);
         act[WARRIOR] = act[WARRIOR].saturating_add(extra.dom_activity);
         let d = t.ai.wins[2];
         if n < c.v.w.rules.balance.progress.early
@@ -518,7 +512,7 @@ fn ranger(c: &mut Ctx, t: &mut Ship, place: Place, rng: &mut ShipRng, act: &mut 
                 .balance
                 .rank
                 .add_rank_points(t, c.v.w.rules.balance.rank.liberation_points);
-            c.galaxy_exp(t, rates.liberate_exp_min, rates.liberate_exp_max);
+            c.galaxy_exp(rates.liberate_exp_min, rates.liberate_exp_max);
             let race = (rng.0 % 5) as u8;
             if let Some(k) =
                 v.w.choose_reward_of(t, race, &["ForLiberationSystem"], None)

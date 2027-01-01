@@ -77,7 +77,7 @@ pub struct HailView {
 
 impl View<'_> {
     /// Можно ли окликнуть корабль игрока `t`: счётчик дней ≥ 7 и в эти сутки оклика ещё не было (в мире,
-    /// у кораблей, решивших раньше, и в решении этого корабля — `pending`).
+    /// у кораблей, решивших раньше, и в решении этого корабля — `pending`). Выкуп за мир оклика за сутки не занимает.
     pub fn can_hail(&self, t: &Ship, pending: &[Hail]) -> bool {
         let Some(p) = t.player.and_then(|id| self.w.players.get(&id)) else {
             return false;
@@ -86,7 +86,7 @@ impl View<'_> {
             && p.hail_days >= self.w.rules.balance.voyage.hail
             && !p.hailed_today
             && !self.hailed.contains(&t.id)
-            && !pending.iter().any(|h| h.to == t.id)
+            && !pending.iter().any(|h| h.to == t.id && h.resets_counter())
     }
 }
 
@@ -107,6 +107,12 @@ impl Hail {
     /// Вымогательство — деньги или груз.
     pub(crate) fn is_demand(&self) -> bool {
         matches!(self.kind, HailKind::Goods | HailKind::Money)
+    }
+
+    /// Просьба о помощи или вымогательство: обнуляют счётчик дней окликнутого сразу и бывают раз в сутки; выкуп за мир и
+    /// уход напарника — нет.
+    pub(crate) fn resets_counter(&self) -> bool {
+        self.is_demand() || self.kind == HailKind::Help
     }
 
     /// Вид разговора, который начал корабль: 0 вымогательство денег, 1 груза, 2
@@ -166,11 +172,22 @@ impl World {
             {
                 return;
             }
+            // Повтор — от нового пересчёта страха: он же может сменить врага.
+            let Some(again) = self
+                .ships
+                .get(&h.from)
+                .map(|r| fear::recount(&View::new(self), r))
+            else {
+                return;
+            };
+            if let Some(r) = self.ships.get_mut(&h.from) {
+                again.apply(r);
+            }
             let v = View::new(self);
             let Some(r) = v.ship(h.from) else {
                 return;
             };
-            if r.ai.enemy != h.target || !fear::of(&v, r) {
+            if r.ai.enemy != h.target || !again.fear {
                 return;
             }
             let mut rng = ShipRng(r.ai.rng);
@@ -197,7 +214,10 @@ impl World {
     pub(crate) fn add_hails(&mut self, hails: &[Hail]) {
         for h in hails {
             // Окно оклика показывает портрет: лицо — при первом показе.
-            self.pick_face(h.from, h.to);
+            // Отвечено сразу (автопилот, маскировка) — окна нет.
+            if h.answer.is_none() {
+                self.pick_face(h.from, h.to);
+            }
             // Выкуп проверяет счётчик, но не сбрасывает его и «оклик за сутки» не ставит.
             if h.kind == HailKind::Truce {
                 self.truce_offer(h.clone());

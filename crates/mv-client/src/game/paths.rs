@@ -38,8 +38,8 @@ fn in_item(at: (f32, f32), p: (f32, f32)) -> bool {
     (at.0.trunc() - p.0).abs() <= ITEM_SIDE / 2.0 && (at.1.trunc() - p.1).abs() <= ITEM_SIDE / 2.0
 }
 
-/// Астероид под мышью: номер, центр на экране, размер холста и положение в мире.
-pub(super) type AstUnder = (u32, (i32, i32), (i32, i32), (f32, f32));
+/// Астероид: центр на экране, размер холста и положение в мире.
+pub(super) type AstSpot = ((i32, i32), (i32, i32), (f32, f32));
 
 fn asteroid_text(
     me: Option<(f32, f32)>,
@@ -706,63 +706,70 @@ impl Game {
         })
     }
 
-    /// Астероид под мышью: номер, центр на экране, размер холста.
-    pub(super) fn asteroid_under(&self, gfx: &Gfx) -> Option<AstUnder> {
+    /// Астероид под мышью.
+    pub(super) fn asteroid_under(&self) -> Option<u32> {
         if self.screen != Screen::System || self.planet_active() {
             return None;
         }
         let film = self.film.as_ref()?;
-        film.sample_asteroids(self.frame())
-            .into_iter()
-            .find_map(|p| {
-                let art = self.scene.asteroids.iter().find(|a| a.id == p.id)?;
-                let (_, sh) = self.art_tex(&art.key)?;
-                let (w, h) = (
-                    sh.canvas.0 as f32 * self.zoom,
-                    sh.canvas.1 as f32 * self.zoom,
-                );
-                self.rock_hit(p.id).then_some((
-                    p.id,
-                    self.card_center(gfx, p.x, p.y),
-                    (w as i32, h as i32),
-                    (p.x, p.y),
-                ))
-            })
+        let rocks = film.sample_asteroids(self.frame()).into_iter();
+        rocks.map(|p| p.id).find(|&id| self.rock_hit(id))
     }
 
-    /// Предмет в космосе под мышью: его запись для
-    /// карточки, центр и размер на экране, дальше ли радара. Предмет без записи (сервер
-    /// старше 107) — `None`.
-    pub(super) fn item_under(&self, gfx: &Gfx) -> Option<ItemUnder> {
+    /// Астероид `id` на экране: центр, размер холста и точка мира.
+    pub(super) fn asteroid_spot(&self, gfx: &Gfx, id: u32) -> Option<AstSpot> {
+        let rocks = self.film.as_ref()?.sample_asteroids(self.frame());
+        let p = rocks.into_iter().find(|p| p.id == id)?;
+        let art = self.scene.asteroids.iter().find(|a| a.id == id)?;
+        let (_, sh) = self.art_tex(&art.key)?;
+        let side = |v: u32| (v as f32 * self.zoom) as i32;
+        Some((
+            self.card_center(gfx, p.x, p.y),
+            (side(sh.canvas.0), side(sh.canvas.1)),
+            (p.x, p.y),
+        ))
+    }
+
+    /// Предмет в космосе под мышью.
+    pub(super) fn item_under(&self, gfx: &Gfx) -> Option<u32> {
         if self.screen != Screen::System || self.planet_active() {
             return None;
         }
-        let star = self.star.as_ref()?;
         let (wx, wy) = self.to_world(gfx, self.mouse.0, self.mouse.1);
-        let i = self.item_at(wx, wy)?;
-        let side = ITEM_SIDE * self.zoom;
-        let range = self.radar_range();
-        let (_, ships) = self.poses();
-        let me_at = self.my_pose(&ships).map(|p| (p.x, p.y));
-        let info = star.items.iter().find(|x| x.id == i.id)?.info.clone()?;
-        let far = !crate::screens::radar::in_range(me_at, range, i.x, i.y);
-        Some((
-            info,
-            self.card_center(gfx, i.x, i.y),
-            (side as i32, side as i32),
-            far,
-        ))
+        self.item_at(wx, wy).map(|i| i.id)
+    }
+
+    /// Карточка предмета `id`: запись, центр и размер на экране, дальше ли радара.
+    /// Предмет без записи (сервер старше 107) — `None`; на плёнке (`film`) — и появившийся в эти сутки, а записи — на их
+    /// начало.
+    pub(super) fn item_card(&self, gfx: &Gfx, id: u32, film: bool) -> Option<ItemUnder> {
+        let star = self.star.as_ref()?;
+        let (x, y) = self.item_spot(self.scene.items.iter().find(|i| i.id == id)?)?;
+        if film && self.fx.drop_at(id, self.frame()).is_some() {
+            return None;
+        }
+        let morning = self.morning().filter(|_| film);
+        let known = (morning.into_iter().flat_map(|m| &m.items))
+            .chain(star.gone.iter().filter(|_| film))
+            .chain(&star.items);
+        let info = known.filter(|i| i.id == id).find_map(|i| i.info.clone())?;
+        let side = (ITEM_SIDE * self.zoom) as i32;
+        let me_at = self.my_pose(&self.poses().1).map(|p| (p.x, p.y));
+        let range = (self.replay.as_ref()).map_or_else(|| self.radar_range(), |r| r.range);
+        let far = !crate::screens::radar::in_range(me_at, range, x, y);
+        Some((info, self.card_center(gfx, x, y), (side, side), far))
     }
 
     /// Первый по списку звезды предмет, в прямоугольник картинки которого попала точка мира.
     pub(super) fn item_at(&self, wx: f32, wy: f32) -> Option<&super::scene::ItemArt> {
-        self.scene
-            .items
-            .iter()
-            .find(|i| !i.gone && in_item((i.x, i.y), (wx, wy)) && self.item_shown(i))
+        let film = self.film_locks() || self.replay.is_some();
+        self.scene.items.iter().find(|i| {
+            (film || !i.gone) && self.item_spot(i).is_some_and(|at| in_item(at, (wx, wy)))
+        })
     }
 
-    /// Пути на карте: свой — в режиме приказов, чужой и астероид — пока под мышью. Под кораблями.
+    /// Пути на карте: свой — в режиме приказов, чужой и астероид — пока под мышью. Под кораблями; решётка волны
+    /// «Бертора» — между точками своего пути и его концом.
     pub(super) fn draw_paths(
         &mut self,
         gfx: &mut Gfx,
@@ -771,6 +778,7 @@ impl Game {
     ) {
         // До снимка карты убираются и свой путь, и след наведения на собеседника или астероид. Иначе старый путь останется под окном до следующего сдвига камеры.
         if self.hail_open() {
+            self.draw_waves(gfx, out);
             return;
         }
         if let Some((_, a, b)) = self.paths.pending
@@ -820,8 +828,14 @@ impl Game {
                 }
             }
         }
-        for p in own.iter().chain(other.iter()) {
-            self.draw_ship_path(gfx, out, p);
+        // Глубины: точки чужого пути 18, его конец 17; точки своего и астероида 16; решётка `Hex` и
+        // конец своего 15.
+        if let Some(p) = &other {
+            self.draw_path_dots(gfx, out, p);
+            self.draw_ship_end(gfx, out, p);
+        }
+        if let Some(p) = &own {
+            self.draw_path_dots(gfx, out, p);
         }
         if let Some(a) = self.paths.ast.clone()
             && self.paths.ast_want == Some(a.id)
@@ -829,6 +843,10 @@ impl Game {
             for (i, k) in asteroid_marks(&a.points, self.zoom, ASTEROID_GAP) {
                 self.path_dot(gfx, out, a.points[i], k);
             }
+        }
+        self.draw_waves(gfx, out);
+        if let Some(p) = &own {
+            self.draw_ship_end(gfx, out, p);
         }
     }
 
@@ -868,11 +886,16 @@ impl Game {
         });
     }
 
-    fn draw_ship_path(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>, a: &Ahead) {
+    fn draw_path_dots(&self, gfx: &Gfx, out: &mut Vec<Draw>, a: &Ahead) {
         let p = &a.path;
         for (i, k) in ship_marks(&p.nodes, &p.day_ends, self.zoom, SHIP_GAP) {
             self.path_dot(gfx, out, p.nodes[i], k);
         }
+    }
+
+    /// Конец пути корабля: значок и подпись.
+    fn draw_ship_end(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>, a: &Ahead) {
+        let p = &a.path;
         let Some(end) = p.nodes.last() else {
             return;
         };

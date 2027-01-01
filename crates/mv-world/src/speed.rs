@@ -228,7 +228,7 @@ impl World {
     /// и округляется. Нет двигателя — `None`.
     pub fn engine_jump_range(&self, s: &Ship) -> Option<i64> {
         let e = self.engine_of(s)?;
-        let mut jump = f64::from(e.jump);
+        let mut jump = f64::from(e.jump_range());
         if !self.usable_by_tech(s, e) {
             jump = (jump / self.rules.balance.propulsion.jump_penalty).trunc();
         }

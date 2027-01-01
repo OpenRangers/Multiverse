@@ -9,6 +9,8 @@ pub struct Tree {
     pub cur: Order,
     /// Текущий приказ «абсолютный».
     pub absolute: bool,
+    /// Корабль без положительной скорости: ложится только следование.
+    still: bool,
     orig: Order,
     set: Option<Goal>,
 }
@@ -18,6 +20,7 @@ impl Tree {
         Tree {
             cur: s.order,
             absolute: s.ai.absolute,
+            still: s.speed <= 0.0,
             orig: s.order,
             set: None,
         }
@@ -32,8 +35,11 @@ impl Tree {
         self.cur.kind
     }
 
-    /// Выдать приказ: он сбрасывает прежний и записывает признак «абсолютный», переданный ветвью.
+    /// Выдать приказ: он сбрасывает прежний и записывает признак «абсолютный», переданный ветвью. Без положительной скорости приказ, кроме следования, не ложится, а прежний снят.
     pub fn set(&mut self, g: Goal, absolute: bool) {
+        if self.still && !matches!(g, Goal::Follow(..)) {
+            return self.clear();
+        }
         self.cur = g.order();
         self.absolute = absolute;
         self.set = Some(g);

@@ -1666,7 +1666,7 @@ pub fn own_log(path: &std::path::Path) {
 
 /// Журнал есть — его можно приложить.
 fn has_log() -> bool {
-    OWN_LOG.lock().is_ok_and(|f| f.is_some()) || log_path().is_some_and(|p| p.is_file())
+    OWN_LOG.lock().is_ok_and(|f| f.is_some()) || log_path().is_some_and(|p| fresh_log(&p))
 }
 
 /// Журнал без личного: папка пользователя `home` — `%USERPROFILE%`, адреса, кроме своего
@@ -1747,6 +1747,25 @@ fn replace_path(text: &str, path: &str, to: &str) -> String {
     out
 }
 
+/// Начало работы программы: до него журнал на диске — прошлого запуска.
+static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+/// Запомнить начало работы; зовёт `main` первым делом.
+pub fn started() {
+    STARTED.get_or_init(std::time::SystemTime::now);
+}
+
+/// Файл журнала — этого запуска. Клиент, запущенный из консоли, пишет в неё, а на диске остаётся журнал прошлого раза:
+/// к восьми отчётам подряд приложился один и тот же.
+fn fresh_log(path: &std::path::Path) -> bool {
+    written_since(path, STARTED.get().copied())
+}
+
+fn written_since(path: &std::path::Path, start: Option<std::time::SystemTime>) -> bool {
+    let written = std::fs::metadata(path).and_then(|m| m.modified());
+    written.is_ok_and(|t| start.is_none_or(|s| t >= s))
+}
+
 /// Хвост журнала клиента — до `max` байт, с начала строки; нет файла — `None`.
 pub fn log_tail(max: usize) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
@@ -1757,7 +1776,7 @@ pub fn log_tail(max: usize) -> Option<Vec<u8>> {
             f.read_to_end(&mut d).ok()?;
             d
         }
-        None => std::fs::read(log_path()?).ok()?,
+        None => std::fs::read(log_path().filter(|p| fresh_log(p))?).ok()?,
     };
     let cut = d.len().saturating_sub(max);
     // Обрезанная строка — без начала: в ней остался бы обрывок пути с именем пользователя.

@@ -2481,6 +2481,7 @@ impl Party {
             info!("бой аркады: игрок {p} выбросил {} ({})", item.id, item.kind);
             live.throw_out(p, item);
         }
+        let wrecked = live.screen_closed(&mut self.world, p);
         self.world.arcade_ship_screen(ship, None);
         info!(
             "бой аркады: экран корабля закрыт у игрока {p} на такте {}",
@@ -2493,6 +2494,10 @@ impl Party {
             }
         }
         self.arcade_rearm(p, ship);
+        if wrecked && let Some(live) = self.arcade.as_mut() {
+            info!("бой аркады: корпус игрока {p} разбит на экране корабля");
+            live.wreck(p);
+        }
     }
 
     /// Орудия, свободное место и захват участника `p` — бою по кораблю мира, вводом к следующему такту.
@@ -2507,7 +2512,7 @@ impl Party {
             mv_proto::ArcadeArms {
                 hold: Some([hold.free, hold.hook]),
                 second: g.second,
-                ..mv_proto::ArcadeArms::of(&g.weapons)
+                ..mv_proto::ArcadeArms::of(&g.weapons).at(&g.places)
             },
         );
     }
@@ -3578,6 +3583,8 @@ impl Party {
     async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
         let far = || Instant::now() + Duration::from_secs(3600 * 24);
         let mut logged = 0;
+        // Ошибки кода модов — в обычный журнал, каждая один раз: по ним находят причину пропажи.
+        let mut script_errors = std::collections::BTreeSet::new();
         let save_done = Arc::clone(&self.save_fails);
         if tracing::enabled!(target:"mv_scripts",tracing::Level::DEBUG) {
             for name in self.world.script_code.keys() {
@@ -3590,13 +3597,15 @@ impl Party {
             let stop_at = self.stop_at();
             // Пустую комнату хаб закрывает и раньше срока — когда ту же партию загрузили заново (`hub::close_stale`).
             let close = self.hub.as_ref().map(|h| h.close.clone());
-            if tracing::enabled!(target:"mv_scripts",tracing::Level::DEBUG) {
-                let lines = &self.world.script_log;
-                for line in lines.since(logged) {
-                    tracing::debug!(target:"mv_scripts",day=self.world.day,"entry={line}");
+            let lines = &self.world.script_log;
+            for line in lines.since(logged) {
+                tracing::debug!(target:"mv_scripts",day=self.world.day,"entry={line}");
+                let error = line.starts_with("ошибка") || line.starts_with("код ");
+                if error && script_errors.len() < 200 && script_errors.insert(line.to_string()) {
+                    tracing::info!(day = self.world.day, "код мода: {line}");
                 }
-                logged = lines.cursor();
             }
+            logged = lines.cursor();
             let deadline = self.deadline.unwrap_or_else(far);
             let auto_at = self.auto_at.unwrap_or_else(far);
             let next_tick = self.next_tick.unwrap_or_else(far);
@@ -6235,6 +6244,9 @@ impl Party {
                 self.send_player(p, &ServerMsg::Chat(line(text)));
             }
         }
+        for (p, text) in self.world.take_peace_told() {
+            self.send_player(p, &ServerMsg::Chat(line(text)));
+        }
         for e in self.world.take_exchanged() {
             // «3 ед.» и «500 кр.» уже кончаются точкой.
             let what = |s: &String| match s.trim_end_matches('.') {
@@ -7202,10 +7214,10 @@ impl Party {
                 }
             }
             views::add_cards(&mut star, world, me.ship);
-            let (kept, cards) = film_info
-                .get(&p)
-                .map_or((false, &[][..]), |(k, c)| (*k, &c[..]));
-            views::add_film_cards(&mut star, cards);
+            let kept = film_info.get(&p).is_some_and(|(kept, cards)| {
+                views::add_film_cards(&mut star, cards);
+                *kept
+            });
             let stars = views::stars_info(world, Some(me.ship));
             let activity = world.players.get(&p).map_or([0, 0], |x| x.day_act);
             let anchor = world

@@ -767,6 +767,9 @@ pub struct PlanetUi {
     /// ждущего экрана может открыть следующий: верхний — последний, прежние ждут под ним.
     child_open: Option<ChildForm>,
     ship_closed: Option<Form>,
+    /// Штатные экраны, о которых код мода спросил неоткрытых: раскладка из данных и то, что
+    /// код в них записал.
+    closed_forms: std::collections::BTreeMap<String, Form>,
     child_wait: Vec<(u64, ChildForm)>,
     /// Своё окно мода с кодом на сервере (протокол 139, [`own_form`]) и клавиши `OnKey` штатных экранов к отправке.
     own: Option<own_form::OwnWin>,
@@ -927,6 +930,8 @@ pub struct PlanetUi {
     panel_shown: Option<f32>,
     /// Кнопка конца хода зажата (`HudInfo::turn_held`) — как показано.
     turn_shown: Option<bool>,
+    /// Код мода нажал «конец хода» экрана места ([`PlanetUi::take_script_turn`]).
+    script_turn: bool,
     /// То же для нижней панели экранов планеты ([`PlanetUi::set_turn_held`]).
     turn_held: bool,
     /// «Взлёт» нажат и ждёт суток.
@@ -1175,6 +1180,17 @@ pub struct PlanetUi {
     card_key: Option<(u8, u32, u32, u32)>,
     /// Карточка экрана корабля и сканера: последний предмет или строка сведений.
     ship_card_key: Option<(u8, u32, u32, u32)>,
+    /// Звук карточки: последний показанный предмет или товар и товар, который сейчас пишет окно.
+    ship_card_shown: Option<(u32, i32, u32)>,
+    ship_card_goods: Option<(u32, i32, u32)>,
+    /// Команды с перестройкой, на которые мир ещё не ответил: предмет под мышью ищется заново после ответа.
+    ship_pending: u32,
+    /// Экран корабля открыт только что и данных игрока ещё не получал: склад выдвигается по ним.
+    ship_fresh: bool,
+    /// Окно отказа починки «технология» или «лицензия»: закрыто — экран перестраивается.
+    ship_refit: bool,
+    /// Когда открыт сканер: пока его правая панель едет, щелчок мимо окна не закрывает.
+    scan_at: u64,
     /// Что в руке на экране корабля — последний запрос подсветки целей ([`ship::ShipGrid::usability`]).
     usability_sent: Option<(u32, u8, u32)>,
     /// Порядок полосы трюма, который знает сервер.
@@ -1416,6 +1432,8 @@ pub struct HudInfo<'a> {
     pub messages: &'a [mv_proto::MessageInfo],
     pub player: &'a str,
     pub stars: &'a [mv_proto::StarInfo],
+    /// На плёнке дня — звезда игрока, какой она была в начале суток: карточки планет и окно звезды.
+    pub film_star: Option<&'a mv_proto::StarInfo>,
     /// Радар; нет — радар не рисуется.
     pub radar: Option<&'a super::radar::RadarView>,
     /// Шары планет звезды игрока по графике — окно звезды и карточка планеты при наведении (протокол 26).
@@ -1479,6 +1497,8 @@ pub enum SpaceCard {
         size: (i32, i32),
         info: Box<mv_proto::ItemInfo>,
         far: bool,
+        /// Идёт плёнка дня: полоса корпуса целая.
+        film: bool,
     },
 }
 
@@ -1652,6 +1672,14 @@ pub fn shop_view(me: &MeView, planet: Option<&PlanetInfo>) -> Option<ShopView> {
             .iter()
             .find(|g| g.kind == shop::HULL && g.installed)
             .and_then(|g| g.sell),
+        hull_left: (me.gear.iter())
+            .find(|g| g.kind == shop::HULL && g.installed)
+            .and_then(|g| {
+                g.sell.or_else(|| {
+                    let percent = me.pilot.skill_prices.as_ref()?.residual;
+                    Some(shop::residual(g.price, g.repair.unwrap_or(0), percent))
+                })
+            }),
         race: planet.map_or(2, |p| p.race),
         pirate: planet.is_some_and(|p| p.owner == 7),
     })
@@ -1720,6 +1748,7 @@ impl PlanetUi {
             cheat_shut: false,
             child_open: None,
             ship_closed: None,
+            closed_forms: Default::default(),
             child_wait: Vec::new(),
             own: None,
             ui_keys: Vec::new(),
@@ -1835,6 +1864,12 @@ impl PlanetUi {
             card: None,
             card_key: None,
             ship_card_key: None,
+            ship_card_shown: None,
+            ship_card_goods: None,
+            ship_pending: 0,
+            ship_fresh: false,
+            ship_refit: false,
+            scan_at: 0,
             usability_sent: None,
             hold_sent: Vec::new(),
             my_ship: 0,
@@ -1877,6 +1912,7 @@ impl PlanetUi {
             panel_t: 0,
             panel_shown: None,
             turn_shown: None,
+            script_turn: false,
             turn_held: false,
             takeoff_held: false,
             panel_last: 0,
@@ -2411,7 +2447,7 @@ impl PlanetUi {
             None => (0, 0),
         };
         let (window, w, h) =
-            super::shop_form::fill_space_card(f, it, &lang, &|k| res.frame(k), &measure);
+            super::shop_form::fill_space_card(f, it, false, &lang, &|k| res.frame(k), &measure);
         let at = (obj.0 + obj.2 / 2, obj.1);
         let (x, y) = super::infoship::place(size, at, (obj.2, obj.3), (w, h));
         let pa = f
@@ -2486,6 +2522,7 @@ impl PlanetUi {
             size: obj,
             info: it,
             far: true,
+            ..
         } = &card
         {
             let (name, text, pic) = far_item_std(it, &|k| build::lang(&self.res.cfg, k));
@@ -2507,7 +2544,8 @@ impl PlanetUi {
             SpaceCard::Item { star, .. } => (*star, "InfoItem"),
             SpaceCard::Planet { star, .. } => (*star, "InfoPlanet"),
         };
-        let Some(star) = info.stars.iter().find(|s| s.id == star_id) else {
+        let morning = info.film_star.filter(|s| s.id == star_id);
+        let Some(star) = morning.or_else(|| info.stars.iter().find(|s| s.id == star_id)) else {
             return vec![];
         };
         let slot = match window {
@@ -2609,6 +2647,7 @@ impl PlanetUi {
                 at,
                 size: obj,
                 info,
+                film,
                 ..
             } => {
                 let Some(f) = self.item_card_form.as_mut() else {
@@ -2618,8 +2657,14 @@ impl PlanetUi {
                     Some(font) => (crate::forms::label::rows(font, t, w), font.line_height()),
                     None => (0, 0),
                 };
-                let (window, w, h) =
-                    super::shop_form::fill_space_card(f, info, &lang, &|k| res.frame(k), &measure);
+                let (window, w, h) = super::shop_form::fill_space_card(
+                    f,
+                    info,
+                    *film,
+                    &lang,
+                    &|k| res.frame(k),
+                    &measure,
+                );
                 let (x, y) = super::infoship::place(size, *at, *obj, (w, h));
                 let pa = f
                     .find(window)
@@ -3278,6 +3323,11 @@ impl PlanetUi {
         self.talk_wait_move = true;
     }
 
+    /// Последнее кольцо карты под окном доиграло: игра сама повторяет движение мыши.
+    pub fn hail_rings_over(&mut self) {
+        self.talk_wait_move = false;
+    }
+
     /// Мышь над окном оклика: подсветка ответа; `false` — окна нет.
     pub fn hail_mouse_move(&mut self, x: i32, y: i32) -> bool {
         if let Some(w) = self.exchange.as_mut() {
@@ -3762,6 +3812,20 @@ impl PlanetUi {
         if outside {
             return vec![UiCmd::CloseMap];
         }
+        let out = self.galaxy_clicks(clicks);
+        // Отказ «не хватает дальности» обрывает раздачу: кода `ButJump` нет.
+        if out
+            .iter()
+            .any(|c| matches!(c, UiCmd::Jump { close: false, .. }))
+            && let Some(f) = self.galaxy.as_mut()
+        {
+            f.cut_press(coded);
+        }
+        out
+    }
+
+    /// Дела кнопок карты галактики: щелчок мыши и `ButtonClick` кода мода.
+    fn galaxy_clicks(&mut self, clicks: Vec<String>) -> Vec<UiCmd> {
         let mut out = Vec::new();
         for n in clicks {
             match n.as_str() {
@@ -3775,14 +3839,6 @@ impl PlanetUi {
                 "ButDel" => self.gal_route.clear(),
                 _ => {}
             }
-        }
-        // Отказ «не хватает дальности» обрывает раздачу: кода `ButJump` нет.
-        if out
-            .iter()
-            .any(|c| matches!(c, UiCmd::Jump { close: false, .. }))
-            && let Some(f) = self.galaxy.as_mut()
-        {
-            f.cut_press(coded);
         }
         // В режиме маршрута `ButCreate` стоит нажатой [не проверено].
         if let Some(f) = self.galaxy.as_mut()
@@ -4552,7 +4608,10 @@ impl PlanetUi {
                     "0".into()
                 }
             }
-            "ButtonClick" if arg(0) == "StarMap" && self.space_view => {
+            "ButtonClick"
+                if self.space_view
+                    && (arg(0) == "StarMap" || arg(0).is_empty() && top.is_empty()) =>
+            {
                 let cmd = match arg(1).rsplit('.').next().unwrap_or_default() {
                     "PM_EndTurn" => (self.turn_shown != Some(true)).then_some(UiCmd::Ready),
                     "CenterShip" => Some(UiCmd::FilmCenter),
@@ -4560,35 +4619,76 @@ impl PlanetUi {
                     "PM_Quest" => Some(UiCmd::Rating),
                     "PM_Logo" => Some(UiCmd::GameMenu),
                     "PM_Ship" => Some(UiCmd::ShipSpace),
-                    _ => return err("Error.Script ButtonClick - Object not found".into()),
+                    "PS_Talk" => Some(UiCmd::TalkMode),
+                    "PS_Scaner" => Some(UiCmd::ScanMode),
+                    "PS_Film" => Some(UiCmd::Film),
+                    "PS_WA" => Some(UiCmd::WeaponsAll),
+                    "PS_Show" | "PS_Hide" => Some(UiCmd::WeaponsPanel),
+                    w @ ("PS_W0" | "PS_W1" | "PS_W2" | "PS_W3" | "PS_W4") => {
+                        let k = w.as_bytes()[4] - b'0';
+                        Some(UiCmd::WeaponButton { k })
+                    }
+                    // Прочие кнопки экрана дела здесь не имеют, но код дальше идёт.
+                    _ => {
+                        self.closed_form("StarMap", size);
+                        let f = self.closed_forms.get("StarMap");
+                        match f.and_then(|f| Some((f, dotted(f, arg(1))?))) {
+                            None => {
+                                return err("Error.Script ButtonClick - Object not found".into());
+                            }
+                            Some((f, id)) if f.nodes[id].kind != crate::forms::Kind::Button => {
+                                return err("Error.Script ButtonClick - Object not a button".into());
+                            }
+                            Some(_) => None,
+                        }
+                    }
                 };
                 self.out.extend(cmd);
                 String::new()
             }
             "ButtonClick" | "UICheckElement" => {
-                let form_name = if arg(0).is_empty() {
-                    top.clone()
-                } else {
+                let form_name = if !arg(0).is_empty() {
                     arg(0).to_string()
-                };
-                let form = if form_name == "Galaxy" && self.galaxy.is_some() {
-                    self.galaxy.as_mut()
-                } else if form_name == self.screen {
-                    self.form.as_mut()
-                } else if form_name == "Ship" && func == "UICheckElement" {
-                    self.ship_closed.as_mut()
+                } else if top.is_empty() && self.space_view {
+                    "StarMap".to_string()
                 } else {
-                    None
+                    top.clone()
+                };
+                let map = form_name == "Galaxy" && self.galaxy.is_some();
+                let open = form_name == self.screen && self.form.is_some();
+                let closed_ship =
+                    form_name == "Ship" && func == "UICheckElement" && self.ship_closed.is_some();
+                // Экран не обязан быть открыт: годится любой штатный. Экран под верхним и
+                // панель экрана системы отвечают сами, раскладка из данных — у остальных.
+                let closed = !(map || open || closed_ship);
+                let under =
+                    closed && (self.under.as_ref()).is_some_and(|(f, _)| f.screen == form_name);
+                let hud = closed
+                    && !under
+                    && form_name == "StarMap"
+                    && (self.space_view || self.space)
+                    && (self.hud.as_ref()).is_some_and(|f| dotted(f, arg(1)).is_some());
+                if closed && !under && !hud {
+                    self.closed_form(&form_name, size);
+                }
+                let form = if map {
+                    self.galaxy.as_mut()
+                } else if open {
+                    self.form.as_mut()
+                } else if closed_ship {
+                    self.ship_closed.as_mut()
+                } else if under {
+                    self.under.as_mut().map(|(f, _)| f)
+                } else if hud {
+                    self.hud.as_mut()
+                } else {
+                    self.closed_forms.get_mut(&form_name)
                 };
                 let Some(f) = form else {
                     return err(format!("Error.Script {func} - ML not found"));
                 };
                 let path = arg(1);
-                let mut cur = Some(0usize);
-                for seg in path.split('.').filter(|s| !s.is_empty()) {
-                    cur = cur.and_then(|c| f.find_under(c, seg));
-                }
-                let Some(id) = cur.filter(|_| !path.is_empty()) else {
+                let Some(id) = dotted(f, path) else {
                     return if func == "ButtonClick" {
                         err("Error.Script ButtonClick - Object not found".into())
                     } else {
@@ -4603,16 +4703,30 @@ impl PlanetUi {
                         return err("Error.Script ButtonClick - Object not a button".into());
                     }
                     let n = f.nodes[id].name.clone();
-                    // Кнопка закрывает экран корабля — остаток кода не исполняется.
-                    let closes = form_name == "Ship"
-                        && (matches!(n.as_str(), "Exit" | "ExitRH")
-                            || f.nodes[id].p.contains_key("MvInert"));
-                    f.events.push(Event::Click(n));
-                    return if closes {
-                        mv_proto::SCRIPT_UI_STOP.into()
+                    if closed {
+                        self.closed_click(&form_name, &n);
+                        return String::new();
+                    }
+                    let inert = f.nodes[id].p.contains_key("MvInert");
+                    // Нажатие из кода исполняется сразу: события формы разбирает отпускание мыши, и экран корабля
+                    // оставался открытым до следующего щелчка.
+                    if form_name == "Ship" && (inert || matches!(n.as_str(), "Exit" | "ExitRH")) {
+                        let out = if inert {
+                            self.ship_panel_exit()
+                        } else {
+                            self.screen_events(vec![Event::Click(n)])
+                        };
+                        self.out.extend(out);
+                        // Кнопка закрывает экран корабля — остаток кода не исполняется.
+                        return mv_proto::SCRIPT_UI_STOP.into();
+                    }
+                    if map {
+                        let out = self.galaxy_clicks(vec![n]);
+                        self.out.extend(out);
                     } else {
-                        String::new()
-                    };
+                        self.script_click(n);
+                    }
+                    return String::new();
                 }
                 let q = arg(2);
                 let v = args.get(3);
@@ -4732,6 +4846,77 @@ impl PlanetUi {
             }
             _ => String::new(),
         }
+    }
+
+    /// Раскладка неоткрытого штатного экрана `name` для кода мода — один раз. Своё окно мода (описание
+    /// добавлено модом) и `Quest`, у которого экрана нет, — не штатные.
+    fn closed_form(&mut self, name: &str, size: (i32, i32)) {
+        let own = (self.res.cfg.main.find(&format!("ML.{name}"))).is_none_or(|it| it.is_added());
+        if own || name == "Quest" || self.closed_forms.contains_key(name) {
+            return;
+        }
+        if let Some(mut f) = build::build(&self.res.cfg, name) {
+            let res = &self.res;
+            f.layout(size.0, size.1, &|k| res.frame(k));
+            self.closed_forms.insert(name.to_string(), f);
+        }
+    }
+
+    /// `ButtonClick` на неоткрытом экране: кнопки нижней панели экранов этого места делают то же, что на открытом;
+    /// прочих дел у закрытого экрана нет — код мода идёт дальше.
+    fn closed_click(&mut self, form: &str, name: &str) {
+        let wild = self.wild.view.is_some();
+        let here = match form {
+            "RuinsTalk" => self.at_station,
+            "PlanetNO" => !self.at_station && wild,
+            "Planet" | "Gov" => !self.at_station && !wild,
+            "Hangar" | "EquipmentShop" | "GoodsShop" | "Info" => true,
+            _ => false,
+        };
+        if here
+            && !self.over_other()
+            && matches!(name, "PM_EndTurn" | "PM_Gal" | "PM_Quest" | "PM_Logo")
+        {
+            self.script_click(name.to_string());
+        }
+    }
+
+    /// Экрана места наверху нет: космос или поверх него открыто другое — корабль, сканер, окно мода.
+    fn over_other(&self) -> bool {
+        self.form.is_none()
+            || self.space
+            || self.under.is_some()
+            || self.own_shown()
+            || (self.child_wait.last()).is_some_and(|(_, c)| c.name == self.top_screen())
+    }
+
+    /// `ButtonClick` на открытом экране: действие кнопки — сразу, не со следующим щелчком мыши.
+    /// Кнопки своего окна мода исполняет сервер.
+    fn script_click(&mut self, name: String) {
+        // «Вверх» у стрелок — остановка повтора, шага нет.
+        let step = matches!(name.as_str(), "S_Left" | "S_Right" | "UpRH" | "DownRH");
+        if self.own_shown() || step {
+            return;
+        }
+        if name == "PM_EndTurn" {
+            // Отказы действия: заперт в разговоре, мостик, экран поверх другого.
+            if !self.gov_locked() && !self.on_bridge() && !self.over_other() {
+                self.leave_search();
+                self.script_turn = true;
+            }
+            return;
+        }
+        let ev = Event::Click(name);
+        let mut out = Vec::new();
+        if matches!(self.screen.as_str(), "Ship" | "Scaner")
+            && let Some(b) = ship_button(&ev)
+        {
+            out.extend(self.ship_act(Some(b)));
+            // Окно количества — тоже сразу, как после щелчка мыши.
+            self.ship_count();
+        }
+        out.extend(self.screen_events(vec![ev]));
+        self.out.extend(out);
     }
 
     /// Окно-сообщение «информация» с одной кнопкой поверх экрана (сохранение у гостя и т.п.).
@@ -5673,16 +5858,9 @@ impl PlanetUi {
         }
     }
 
-    /// Забрать только что созданное нажатие скрипта из очереди формы.
+    /// Нажал ли код мода «конец хода» экрана места (забрать один раз): сутки ведёт игра.
     pub fn take_script_turn(&mut self) -> bool {
-        let Some(f) = self.form.as_mut() else {
-            return false;
-        };
-        if !matches!(f.events.last(),Some(Event::Click(n)) if n == "PM_EndTurn") {
-            return false;
-        }
-        f.events.pop();
-        true
+        std::mem::take(&mut self.script_turn)
     }
 
     /// «Война» для стоящего на планете игрока: у главной пиратской её не бывает — ни тюрьмы, ни
@@ -6340,6 +6518,7 @@ impl PlanetUi {
         self.form = None;
         self.count = None;
         self.msg = None;
+        self.ship_refit = false;
         // «Нет» вопроса уходит вместе с ним: иначе его отправило бы следующее окно.
         self.msg_no.clear();
         self.station_ship_wait = false;
@@ -6450,6 +6629,7 @@ impl PlanetUi {
             self.ship_trans |= !self.over_arcade;
             (self.ship_trans_was, self.ship_trans_use) = (false, false);
             self.ship_visit += 1;
+            self.ship_pending = 0;
         }
         self.snd = if screen.is_empty() {
             Default::default()
@@ -6473,10 +6653,7 @@ impl PlanetUi {
         let own = !self.over_arcade
             || matches!(
                 c,
-                UiCmd::Drop { .. }
-                    | UiCmd::DropGoods { .. }
-                    | UiCmd::RaiseSkill { .. }
-                    | UiCmd::Chameleon { .. }
+                UiCmd::Drop { .. } | UiCmd::DropGoods { .. } | UiCmd::Chameleon { .. }
             );
         // «Полному ремонту» платить не за что — перестройки нет.
         let idle = matches!(*c, UiCmd::RepairAll { nodes, .. } if !self.full_repair_pays(nodes));
@@ -6485,6 +6662,7 @@ impl PlanetUi {
         }
         self.ship_trans_was |= std::mem::take(&mut self.ship_trans);
         self.ship_trans_use = false;
+        self.ship_pending += 1;
         Some(self.ship_visit)
     }
 
@@ -6494,8 +6672,10 @@ impl PlanetUi {
         if visit != self.ship_visit {
             return;
         }
+        self.ship_pending = self.ship_pending.saturating_sub(1);
         if ok {
             self.ship_rebuilt();
+            self.ship.card_again = true;
         } else {
             self.ship_trans |= std::mem::take(&mut self.ship_trans_was);
         }
@@ -6611,8 +6791,8 @@ impl PlanetUi {
         self.open("Scaner", size);
     }
 
-    /// Экран сканера из ангара: поверх него, как экран корабля на планете — под ним застывший ангар,
-    /// выход — назад в ангар. Ангар уже закрыт — `false`.
+    /// Экран сканера из ангара: ангар закрыт, под сканером его застывший кадр; выход открывает ангар
+    /// заново, как при входе. Ангар уже закрыт — `false`.
     pub fn open_scan_over(&mut self, v: mv_proto::ScanView) -> bool {
         if self.screen != "Hangar" {
             return false;
@@ -6626,7 +6806,7 @@ impl PlanetUi {
         self.is_scan()
     }
 
-    /// Выход с экрана сканера: на вид системы, а открытый поверх ангара — в ангар. `true` — вид системы.
+    /// Выход с экрана сканера: на вид системы, а открытый из ангара — в ангар. `true` — вид системы.
     fn close_scan(&mut self) -> bool {
         if self.space {
             self.close();
@@ -6747,8 +6927,6 @@ impl PlanetUi {
             self.screen == "Ship" && screen != "Ship" && std::mem::take(&mut self.ship_by_script);
         self.resume_gov |= quiet && screen == "Gov";
         let from_ship = self.screen == "Ship" && !self.space && screen != "Ship";
-        // Сканер поверх ангара — такой же вложенный экран: ангар под ним не закрывался.
-        let from_scan = self.screen == "Scaner" && !self.space;
         // Портрет правительства и станции: открытие экрана — сразу «речь»; возврат с экрана
         // корабля к тому же разговору — отметка, она ждёт конца текущего круга (под кораблём он стоял — `under`).
         let away = (self.under.as_ref()).map_or(0, |(_, at)| self.now.saturating_sub(*at));
@@ -6777,11 +6955,12 @@ impl PlanetUi {
                 self.station_portrait = Default::default();
             }
         }
-        // Вход в ангар: ворота с начала; при «анимации ангара» — звук `Sound.HangarOpen`.
+        // Вход в ангар, и возврат из сканера: ворота с начала; при «анимации ангара» — звук
+        // `Sound.HangarOpen`.
         if screen == "Hangar" && from_ship {
             self.hangar_me_fade = Some(0);
             self.hangar_fade_t = self.now.max(1);
-        } else if screen == "Hangar" && self.screen != "Hangar" && !from_scan {
+        } else if screen == "Hangar" && self.screen != "Hangar" {
             self.hangar_me_fade = super::settings::live().anim_hangar.then_some(0);
             self.hangar_anim = Some(hangar::HangarAnim::new(self.now));
             let mut rng = self.ui_rng;
@@ -6818,9 +6997,14 @@ impl PlanetUi {
             // Новый вход на экран корабля — рука пуста: предмет, оставшийся в руке при уходе, вернулся на место.
             self.ship.enter(self.station_ship);
             self.usability_sent = None;
-            // В космосе склада нет — задвинут (его ячейки ловят мышь и выключенными).
-            self.ship
-                .open_storage(self.storage_any && !self.space && self.wild.view.is_none());
+            // В космосе и на мостике склада нет — задвинут (его ячейки ловят мышь и выключенными).
+            let shelf = self.storage_any && !self.space && self.wild.view.is_none();
+            self.ship.open_storage(shelf && !self.on_bridge());
+            self.ship_fresh = true;
+        }
+        if screen == "Scaner" && self.screen != "Scaner" {
+            self.scan_at = self.now;
+            self.ship.card_again = true;
         }
         // Под кораблём и своим окном мода остаётся прежний экран.
         if matches!(screen, "Info" | "EquipmentShop")
@@ -6956,10 +7140,12 @@ impl PlanetUi {
             .station_ship
             .as_ref()
             .filter(|_| self.at_station || drone || !self.space);
-        let next_ship_view = match station {
+        let mut next_ship_view = match station {
             Some(s) => ship::station_view(me, s),
             None => ship::view(me),
         };
+        // На мостике флагмана услуг места нет: правая кнопка — как в космосе.
+        next_ship_view.service &= !self.on_bridge();
         // Ответ на сам запрос подсветки не должен вызвать следующий запрос по кругу.
         self.ship_view.usable.clone_from(&next_ship_view.usable);
         if self.ship_view != next_ship_view || self.station_ship != station.map(|s| s.ship) {
@@ -7028,14 +7214,16 @@ impl PlanetUi {
             .is_some_and(|d| d.debt_no_access && me.docked == Some(d.planet));
         self.set_messages(&me.messages);
         // Экран корабля открыт раньше, чем пришли данные игрока (вход сразу на экран корабля), — склад выдвигается по
-        // ним. Обратно не задвигается: на открытом экране склад двигают только ручки.
-        if me.storage_any
+        // ним. Дальше склад двигают только ручки и `Alt` + правая.
+        if self.screen == "Ship"
+            && std::mem::take(&mut self.ship_fresh)
+            && me.storage_any
             && !self.storage_any
-            && self.screen == "Ship"
             && !self.space
+            && !self.on_bridge()
             && me.wild.is_none()
         {
-            self.ship.open_storage(true);
+            self.ship.storage_out();
         }
         self.storage_any = me.storage_any;
         self.cur_star = me.star;
@@ -7359,8 +7547,12 @@ impl PlanetUi {
                 "Ship" => {
                     back_city(f, &city_key(&self.view));
                     f.set_active("MvCityBG", self.under.is_none() && !self.space);
-                    // В космосе и на необитаемой планете нет сервисного центра и склада.
-                    f.set_active("SC_Panel", !self.space && self.wild.view.is_none());
+                    // В космосе, на необитаемой планете и на мостике нет сервисного центра и склада.
+                    let bridge = self.at_station && self.station.kind == "Bridge";
+                    f.set_active(
+                        "SC_Panel",
+                        !self.space && self.wild.view.is_none() && !bridge,
+                    );
                     self.ship.scan = false;
                     self.ship
                         .build(f, &self.ship_view, &|k| build::lang(&res.cfg, k));
@@ -8081,14 +8273,23 @@ impl PlanetUi {
         }
         // Выезд полос сервиса экрана корабля.
         self.ship.set_now(now_ms);
+        self.ship_fresh = false;
         if self.screen == "Ship"
             && let Some(f) = self.form.as_mut()
         {
             self.ship.slot_tick(f, &mut self.res, now_ms);
         }
         self.step_tick(now_ms);
-        // Мышь ушла с предмета 100 мс назад: движение мыши на месте прячет карточку и панель «использовать».
-        if self.ship.take_leave_due()
+        // Мышь ушла с предмета 100 мс назад: движение мыши на месте прячет карточку и панель «использовать». Экран
+        // перестроен — предмет под неподвижной мышью ищется заново.
+        let again = self.screen == "Ship"
+            && self.ship.card_again
+            && self.ship_pending == 0
+            && !self.ship.sliding()
+            && !self.over_screen()
+            && self.rewards_win.is_none()
+            && self.cham.is_none();
+        if (self.ship.take_leave_due() || again)
             && let Some((x, y)) = self.form.as_ref().map(|f| f.mouse)
         {
             self.mouse_move(x, y);
@@ -8497,7 +8698,37 @@ impl PlanetUi {
                             .card_item()
                             .map(|id| (mv_proto::form::CARD_ITEM, id, ship, 0)),
                     });
-                    if key != self.ship_card_key {
+                    // Экран открыт или перестроен (перестройку с командой подтверждает ответ мира): память о показанном
+                    // стёрта, тот же предмет — снова новый. Пока правая панель едет, предмет под мышью не ищется.
+                    let busy = self.screen == "Ship" && self.ship.sliding();
+                    if !busy
+                        && (self.screen != "Ship" || self.ship_pending == 0)
+                        && std::mem::take(&mut self.ship.card_again)
+                    {
+                        self.ship_card_key = self
+                            .ship_card_key
+                            .filter(|k| k.0 != mv_proto::form::CARD_ITEM);
+                        self.ship_card_shown = None;
+                    }
+                    if self.screen == "Ship" && !busy {
+                        // Звук карточки: у сканера его нет; у товара трюма — только если окно показывало другое.
+                        let goods = self.ship.card_goods();
+                        let now =
+                            (self.ship.card_item().map(|id| (id, 0, 0))).or(goods.map(|g| g.0));
+                        if now != self.ship_card_shown {
+                            self.ship_card_shown = now;
+                            let same = goods.is_some_and(|(g, stored)| {
+                                !stored && self.ship_card_goods == Some(g)
+                            });
+                            if now.is_some() && !same {
+                                f.events.push(Event::Sound("Sound.ShipItemInfo".into()));
+                            }
+                            if now.is_some() {
+                                self.ship_card_goods = goods.map(|g| g.0);
+                            }
+                        }
+                    }
+                    if key != self.ship_card_key && !busy {
                         self.ship_card_key = key;
                         if let Some((kind, id, ship, place)) = key {
                             self.script_out.push(UiCmd::Card {
@@ -8514,6 +8745,7 @@ impl PlanetUi {
                             f,
                             src,
                             pilot,
+                            scan.is_some(),
                             &|k| build::lang(&res.cfg, k),
                             &|k| res.frame(k),
                             &measure,
@@ -8763,16 +8995,7 @@ impl PlanetUi {
         // Экран корабля: щелчок по кнопке нижней панели или разделов — выход, как `Esc` (взятое в руку
         // сперва возвращается), а действия кнопки нет.
         if self.panel_under_ship() {
-            let space = self.space;
-            // Взятое возвращается, и экран закрывается сразу.
-            if self.ship.hand().is_some() {
-                self.escape();
-            }
-            self.escape();
-            // В космосе экран закрыт — игре, как крестик.
-            let mut out = std::mem::take(&mut self.esc_out);
-            out.extend(space.then_some(UiCmd::CloseShip));
-            return out;
+            return self.ship_panel_exit();
         }
         // Щелчок вне окна экрана корабля: отпускание не на
         // непрозрачных точках его панелей и не в рамках его частей — экран закрывается сразу; предмет из руки сперва
@@ -8796,6 +9019,25 @@ impl PlanetUi {
             let mut out = std::mem::take(&mut self.esc_out);
             out.extend(space.then_some(UiCmd::CloseShip));
             return out;
+        }
+        // Сканер закрывает любое отпускание мимо окна, настройка не спрашивается; пока панель едет — нет.
+        if self.screen == "Scaner"
+            && !grabbed
+            && self.now.saturating_sub(self.scan_at) >= SCAN_SLIDE_MS
+            && self
+                .form
+                .as_ref()
+                .is_some_and(|f| f.hover.is_none() && !self.ship.over_strip(f) && scan_outside(f))
+        {
+            if let Some(f) = self.form.as_mut() {
+                f.mouse_up();
+                f.events.retain(|e| matches!(e, Event::Sound(_)));
+            }
+            return if self.close_scan() {
+                vec![UiCmd::CloseScan]
+            } else {
+                std::mem::take(&mut self.out)
+            };
         }
         if grabbed && self.screen == "Ship" {
             if let Some(f) = self.form.as_mut() {
@@ -9525,6 +9767,19 @@ impl PlanetUi {
         super::radar::partner_at(self.hud.as_ref()?, x, y)
     }
 
+    /// Мышь на прямоугольнике, над которым карта её движение пропускает, а карточка остаётся: радар, панель напарников, полоса сообщений. Кнопка «к своему кораблю» — не он.
+    pub fn hover_passes(&self, x: i32, y: i32) -> bool {
+        let on = |f: &crate::forms::Form, n: &str| {
+            f.find(n)
+                .is_some_and(|id| f.nodes[id].active && f.nodes[id].rect.has(x, y))
+        };
+        if self.radar_point(x, y).is_some() {
+            return !self.radar_center_hit(x, y);
+        }
+        let f = self.film.as_ref().map(|f| &f.0).or(self.hud.as_ref());
+        f.is_some_and(|f| on(f, "MvPartners") || on(f, "PM_PanelMsg"))
+    }
+
     /// Мировая точка под мышью, если мышь на радаре (щелчок — центр камеры).
     pub fn radar_point(&self, x: i32, y: i32) -> Option<(f32, f32)> {
         super::radar::world_at(self.radar_geom?, x, y)
@@ -9961,6 +10216,7 @@ impl PlanetUi {
         // В гипере и перед аркадным боем вместо перестройки — перерисовка.
         if (again || short) && !self.ship.redraw_only() {
             self.ship_rebuilt();
+            self.ship.card_again = true;
             self.ship.ring_again(false);
             if !again {
                 self.ship_again();
@@ -10736,7 +10992,7 @@ impl PlanetUi {
         }
         // `F` на экране корабля — форсаж: выключить — всегда, включить — как кнопкой `ForsageBut`.
         if matches!(k, "f" | "а") && self.screen == "Ship" {
-            let on = self.station_ship.is_none() && self.ship_view.burn_key(false);
+            let on = self.station_ship.is_none() && self.ship_view.burn_key();
             return Some(if on { vec![UiCmd::Afterburner] } else { vec![] });
         }
         // `S` на экране корабля закрывает его, как крестик: предмет из руки — на место, нажатие одно. С `Ctrl`, `Shift` и `Alt` клавиша не действует.
@@ -11191,8 +11447,10 @@ impl PlanetUi {
         let res = &self.res;
         let returning = self.ship.hand().is_some().then_some(f.mouse);
         let cmds = self.ship.right(f, m, &|k| build::lang(&res.cfg, k));
-        // `Shift` + правая — в шлюз вся стопка без окна количества, и только в космосе или на необитаемой планете; на обитаемой планете и у станции — ничего.
-        let gate_ok = self.space || self.ship_back == "PlanetNO";
+        // `Shift` + правая — в шлюз вся стопка без окна количества, и только в космосе, на необитаемой планете и на
+        // мостике флагмана; на обитаемой планете и у станции — ничего.
+        let bridge = self.at_station && self.station.kind == "Bridge";
+        let gate_ok = self.space || self.ship_back == "PlanetNO" || bridge;
         let cmds: Vec<ShipCmd> = cmds
             .into_iter()
             .filter(|c| {
@@ -11226,6 +11484,9 @@ impl PlanetUi {
         }
         self.ship_count();
         // Окна в данных нет: отказ — перестройка сразу; продажа ушла без вопроса, и рука пуста.
+        if self.msg.is_none() && self.count.is_none() {
+            self.ship.shelf_out();
+        }
         if self.msg.is_none() && self.count.is_none() && self.ship.short {
             if cmds.is_empty() {
                 self.short_kept();
@@ -11431,6 +11692,14 @@ impl PlanetUi {
                 m.prison_refusal = code == Some(RejectCode::PrisonLock);
                 (m, vec![])
             });
+        if self.screen == "Ship"
+            && matches!(code, Some(RejectCode::TooAdvanced | RejectCode::NoLicense))
+        {
+            self.ship_refit = self.msg.is_some();
+            if !self.ship_refit {
+                self.repair_refused();
+            }
+        }
     }
 
     /// Орудия «за узлы»: вопрос перед починкой (`FormShip.RepairMsgEnoughNode`, причина
@@ -11514,6 +11783,10 @@ impl PlanetUi {
         }
         // Окно отказа собеседника при продаже — других окон у торговли с кораблём нет.
         self.market_again();
+        self.ship.shelf_out();
+        if std::mem::take(&mut self.ship_refit) {
+            self.repair_refused();
+        }
         if then.is_empty() || !matches!(a, Answer::Yes) {
             self.short_kept();
         }
@@ -11777,6 +12050,20 @@ impl PlanetUi {
         }
         self.help = None;
         out.push(UiCmd::Bridge);
+        out
+    }
+
+    /// Нижняя панель и разделы под экраном корабля: экран закрывается, действия кнопки нет.
+    fn ship_panel_exit(&mut self) -> Vec<UiCmd> {
+        let space = self.space;
+        // Взятое возвращается, и экран закрывается сразу.
+        if self.ship.hand().is_some() {
+            self.escape();
+        }
+        self.escape();
+        // В космосе экран закрыт — игре, как крестик.
+        let mut out = std::mem::take(&mut self.esc_out);
+        out.extend(space.then_some(UiCmd::CloseShip));
         out
     }
 
@@ -12187,6 +12474,21 @@ impl PlanetUi {
         self.ship_again();
     }
 
+    /// Окно отказа починки «технология не позволяет» или «нет лицензии» закрыто: экран строится заново, как после удачи,
+    /// предмет — в руке.
+    fn repair_refused(&mut self) {
+        if self.screen != "Ship" {
+            return;
+        }
+        self.ship_rebuilt();
+        self.ship.squeeze();
+        self.ship.ring_again(false);
+        self.ship_again();
+        if let Some(f) = self.form.as_mut() {
+            self.ship.commit(f, &|k| build::lang(&self.res.cfg, k));
+        }
+    }
+
     /// Есть ли «Полному ремонту» за что платить: без узлов орудия «за узлы» не в счёт.
     pub fn full_repair_pays(&self, nodes: Option<bool>) -> bool {
         !self.ship.full_places(nodes != Some(false)).is_empty()
@@ -12484,6 +12786,8 @@ impl PlanetUi {
                     if market {
                         self.deal = Some(c.kind);
                     }
+                    // Ячейки трюма зависят от того, весь ли товар взят со склада.
+                    self.ship.part = c.store == Some(false) && c.c.value < c.c.max;
                     if let (Some((op, id)), true) = (c.stack, c.c.value > 0) {
                         out.push(UiCmd::StackPart {
                             id,
@@ -12730,7 +13034,7 @@ impl ChildForm {
 
 /// Кнопка экрана корабля, которую разбирает [`ShipGrid::click`].
 fn ship_button(e: &Event) -> Option<String> {
-    const BUTTONS: [&str; 15] = [
+    const BUTTONS: [&str; 18] = [
         "SC_RepareFull_But",
         // Ручки склада: выдвинуть и задвинуть.
         "SC_Down",
@@ -12743,6 +13047,9 @@ fn ship_button(e: &Event) -> Option<String> {
         "FromRH",
         "UpRH",
         "DownRH",
+        "SortTypeRH",
+        "SortSizeRH",
+        "SortMoneyRH",
         "SellAllFromHold",
         "LoadRocketsInSlots",
         "LoadRocketsInHold",
@@ -12779,7 +13086,7 @@ fn quick_text(exists: bool, n: u8, extra: u8) -> Option<&'static str> {
 }
 
 /// Команда перестраивает экран корабля. Простая перерисовка: возврат из руки, выбор комплектации,
-/// порядок склада, вживление и перелив в предмет трюма и вживление в корпус. «Использовать» и «товар на предмет» решает
+/// подъём навыка, порядок склада, вживление и перелив в предмет трюма и вживление в корпус. «Использовать» и «товар на предмет» решает
 /// ответ сервера ([`PlanetUi::item_used`], [`PlanetUi::goods_used`]).
 fn ship_rebuilds(c: &UiCmd, ship: &ShipView) -> bool {
     let gear = |id: u32| {
@@ -12823,7 +13130,6 @@ fn ship_rebuilds(c: &UiCmd, ship: &ShipView) -> bool {
         | UiCmd::RepairAll { .. }
         | UiCmd::Refill { .. }
         | UiCmd::LoadAll { .. }
-        | UiCmd::RaiseSkill { .. }
         | UiCmd::Chameleon { .. }
         | UiCmd::HandPut { .. } => true,
         UiCmd::Implant { item, .. } => {
@@ -13130,6 +13436,7 @@ fn ship_rebuilt(grid: &mut ship::ShipGrid, station: Option<u32>, acted: bool) ->
     let mode = if std::mem::take(&mut grid.storage_take) {
         mv_proto::form::SHIP_HAND
     } else if acted {
+        grid.card_again = true;
         mv_proto::form::SHIP_AGAIN
     } else {
         return None;
@@ -13409,6 +13716,38 @@ fn ship_outside(f: &Form) -> bool {
             .is_some_and(|id| f.shown(id) && f.nodes[id].clip.has(x, y))
     });
     !on_pic && !in_part
+}
+
+/// Элемент формы по пути имён через точку.
+fn dotted(f: &Form, path: &str) -> Option<crate::forms::NodeId> {
+    if path.is_empty() {
+        return None;
+    }
+    (path.split('.').filter(|s| !s.is_empty())).try_fold(0, |c, seg| f.find_under(c, seg))
+}
+
+/// Сколько едет правая панель при открытии экрана корабля и сканера: 16 шагов по 20 мс.
+const SCAN_SLIDE_MS: u64 = 320;
+
+/// Точка мыши вне окна сканера: мимо непрозрачных точек схемы и правой панели, стрелок
+/// трюма, зоны шлюза и центра корабля.
+fn scan_outside(f: &Form) -> bool {
+    let (x, y) = f.mouse;
+    let on = |name: &str, opaque: bool| {
+        f.find(name).is_some_and(|id| {
+            f.shown(id) && f.nodes[id].clip.has(x, y) && (!opaque || f.opaque_at(id, x, y))
+        })
+    };
+    !["PanelLeft", "RightOpen"].iter().any(|n| on(n, true))
+        && ![
+            "S_Left",
+            "S_Right",
+            "GateZone",
+            "CenterNormalImage",
+            "CenterDamageImage",
+        ]
+        .iter()
+        .any(|n| on(n, false))
 }
 
 /// Место карточки ангара: по центру картинки корабля по горизонтали, сразу под ней — и у своего

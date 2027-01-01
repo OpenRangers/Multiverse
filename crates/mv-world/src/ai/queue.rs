@@ -80,13 +80,14 @@ fn star_entries(v: &View, star: StarId, mut ok: impl FnMut(&Planet) -> bool, out
     }
 }
 
-/// Только планеты текущей звезды по условию (очереди клана, военного, доминатора).
-pub fn local_queue(v: &View, star: StarId, ok: impl FnMut(&Planet) -> bool) -> Vec<Entry> {
+/// Только планеты текущей звезды по условию (очереди клана, военного, доминатора); без положительной скорости и в звезде
+/// своей фракции — пусто.
+pub fn local_queue(v: &View, s: &Ship, ok: impl FnMut(&Planet) -> bool) -> Vec<Entry> {
     let mut out = Vec::new();
-    if v.w.stars.get(&star).is_some_and(|s| s.ai.faction) {
+    if s.speed <= 0.0 || v.w.stars.get(&s.star).is_some_and(|st| st.ai.faction) {
         return out;
     }
-    star_entries(v, star, ok, &mut out);
+    star_entries(v, s.star, ok, &mut out);
     out
 }
 
@@ -152,7 +153,8 @@ pub fn trader_queue(v: &View, s: &Ship) -> Vec<Entry> {
 }
 
 /// Очередь рейнджера: звёзды в радиусе прыжка; планета не доминаторская, не последняя
-/// посадка, и корабль в страхе или отношение планеты к нему не враждебное (`ranger::planet_relation`).
+/// посадка, и корабль в страхе или отношение планеты к нему не враждебное (`ranger::planet_relation`). `fear` — итог
+/// первого пересчёта страха за сутки.
 pub fn ranger_queue(v: &View, s: &Ship, fear: bool) -> Vec<Entry> {
     let w = v.w;
     let radius = v.jump_radius(s);
@@ -167,12 +169,13 @@ pub fn ranger_queue(v: &View, s: &Ship, fear: bool) -> Vec<Entry> {
         let Some(star) = w.stars.get(&st) else {
             continue;
         };
-        if star.ai.faction {
-            break;
-        }
-        // Созвездие 20 исключено во всех очередях: звезда пропускается, обход идёт дальше.
+        // Созвездие 20 исключено в очередях с обходом звёзд: звезда пропускается, обход идёт дальше. Смотрится
+        // раньше своей фракции: та обход прекращает.
         if star.ai.constellation == FORBIDDEN_CONSTELLATION {
             continue;
+        }
+        if star.ai.faction {
+            break;
         }
         star_entries(
             v,
@@ -206,11 +209,12 @@ pub fn pirate_queue(v: &View, s: &Ship) -> Vec<Entry> {
         let Some(star) = w.stars.get(&st) else {
             continue;
         };
-        if star.ai.faction {
-            break;
-        }
+        // Порядок проверок — как у рейнджера.
         if star.ai.constellation == FORBIDDEN_CONSTELLATION {
             continue;
+        }
+        if star.ai.faction {
+            break;
         }
         star_entries(
             v,

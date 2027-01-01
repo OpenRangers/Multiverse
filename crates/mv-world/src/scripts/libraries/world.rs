@@ -1,6 +1,7 @@
 use super::super::{REF_ITEM, api_more::REF_HOLE, api_more2::REF_CON, script_player};
 use super::{Host, REF_MASK, REF_PLANET, REF_SHIP, REF_STAR, Value, World, pure};
 use crate::model::Ship;
+use crate::newgame_start::RULES_OFF;
 use Value::{Dword as D, Empty, Int as I, Str as S};
 
 const RULES: [&str; 39] = [
@@ -43,13 +44,6 @@ const RULES: [&str; 39] = [
     "AB_equip_change",
     "linear_speed_formula",
     "missiles_bonus_not_split",
-];
-
-/// Байты своих правил, пока правила выключены: у партии без
-/// списка правил запись одного байта заводит остальные такими же.
-const RULES_OFF: [u8; 44] = [
-    0, 0, 0, 0, 0, 0, 8, 8, 0, 16, 8, 8, 8, 1, 1, 1, 0, 8, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 fn adjust(w: &mut World, n: i32, v: i32) -> Result<Value, String> {
@@ -120,14 +114,18 @@ fn adjust(w: &mut World, n: i32, v: i32) -> Result<Value, String> {
     }))
 }
 
+/// `SetRangersCapital(v, режим)`: `v ≥ 0` пишется при любом режиме и становится закрепляемым числом;
+/// режим 1 без числа закрепляет последнее переданное, а не было — 0.
 fn capital(w: &mut World, v: i32, mode: i32) -> Value {
     let ai = &mut w.ai;
     let old = ai.avg_capital;
     if v >= 0 {
         ai.avg_capital = v;
+        ai.pinned_capital = v;
+        ai.fixed_capital = ai.fixed_capital.map(|_| v);
     }
     match mode {
-        1 => ai.fixed_capital = Some(ai.avg_capital),
+        1 => ai.fixed_capital = Some(ai.pinned_capital),
         -1 => ai.fixed_capital = None,
         _ => {}
     }
@@ -301,14 +299,12 @@ impl Host<'_> {
             return Ok(D(0));
         }
         if !reuse {
-            let mut found = Vec::new();
-            for k in self.w.ships.values() {
-                if k.id == id
-                    || k.star != me.star
-                    || k.planet.is_some()
-                    || k.docked.is_some()
-                    || k.hyper
-                {
+            // Сперва сам корабль, затем прошедшие — в порядке списка звезды; сортируется весь список.
+            let mut found = vec![(0, id)];
+            let mut here: Vec<&Ship> = self.w.ships.in_star(me.star).collect();
+            here.sort_by_key(|k| (k.list_pos, k.id));
+            for k in here {
+                if k.id == id || k.planet.is_some() || k.docked.is_some() || k.hyper {
                     continue;
                 }
                 let pass = match mask {
@@ -356,10 +352,8 @@ impl Host<'_> {
                 )?;
                 found.push((dist.as_i64(), k.id));
             }
-            found.sort_unstable();
-            self.w.ai.nearby_ships = std::iter::once(id)
-                .chain(found.into_iter().map(|(_, id)| id))
-                .collect();
+            sort_near(&mut found);
+            self.w.ai.nearby_ships = found.into_iter().map(|(_, id)| id).collect();
         }
         let list = &self.w.ai.nearby_ships;
         Ok(D(if n == -1 {
@@ -609,6 +603,35 @@ impl Host<'_> {
     }
 }
 
+/// Сортировка DLL: быстрая с левым опорным; равные расстояния порядка не
+/// сохраняют, и корабль на нулевом расстоянии может вытеснить самого с нулевого места.
+fn sort_near(list: &mut [(i64, u32)]) {
+    let mut rest = list;
+    while rest.len() > 1 {
+        let hi = rest.len() - 1;
+        let p = rest[0].0;
+        let (mut i, mut j) = (0, hi + 1);
+        loop {
+            i += 1;
+            while rest[i].0 < p && i != hi {
+                i += 1;
+            }
+            j -= 1;
+            while rest[j].0 > p && j != 0 {
+                j -= 1;
+            }
+            if i >= j {
+                break;
+            }
+            rest.swap(i, j);
+        }
+        rest.swap(0, j);
+        let (left, right) = std::mem::take(&mut rest).split_at_mut(j);
+        sort_near(left);
+        rest = &mut right[1..];
+    }
+}
+
 /// `ShipExchangeToShip`: обмен в обе стороны, ничего не копируется. Режим 0 — трюм, снаряжение и
 /// артефакты, затем как 1; 1 — бонусы, затем как 2; 2 — графика и признак «скриптовый хамелеон».
 fn exchange(w: &mut World, left: u32, right: u32, mode: i32) {
@@ -647,7 +670,8 @@ fn find(w: &mut World, id: u32, k: i32, key: &str, v: i32) -> Result<Value, Stri
         .finds
         .get_mut(k as usize)
         .ok_or("PlanetItemsHiddency: индекс вне списка")?;
-    let set = |old: i32, max: i32| if v == -1 { old } else { v.clamp(0, max.max(0)) };
+    // Любое отрицательное — только прочитать; сетка находок 14×7.
+    let set = |old: i32, max: i32| if v < 0 { old } else { v.min(max.max(0)) };
     Ok(I(match key {
         "IsHidden" => hidden(it).into(),
         "TerrainType" => {
@@ -662,12 +686,12 @@ fn find(w: &mut World, id: u32, k: i32, key: &str, v: i32) -> Result<Value, Stri
         }
         "GridPosX" => {
             let old = it.col.into();
-            it.col = set(old, 12) as u8;
+            it.col = set(old, 13) as u8;
             old
         }
         "GridPosY" => {
             let old = it.row.into();
-            it.row = set(old, 5) as u8;
+            it.row = set(old, 6) as u8;
             old
         }
         _ => return Err(format!("PlanetItemsHiddency: неизвестный ключ {key}")),

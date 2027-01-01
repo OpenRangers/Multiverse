@@ -1,3 +1,4 @@
+use super::pirate::is_clan;
 use super::power::{accepts_ransom, chance, fear_threshold_with, strength};
 use super::relation::relation;
 use super::view::*;
@@ -153,28 +154,58 @@ pub fn ranger_enemy_twice(v: &View, s: &Ship) -> (bool, Option<ShipId>) {
     (fear, again.or(Some(e)).filter(|&x| x != s.ai.enemy))
 }
 
-/// Страх торговца в дереве: [`trader_enemy_twice`], а у отпущенного кодом состояния (`released`) — один пересчёт: первый
-/// уже прошёл в общей части его суток, до суток скрипта.
-pub fn trader_day(v: &View, s: &Ship, released: bool) -> (bool, Option<ShipId>) {
-    if released {
-        trader_enemy(v, s)
-    } else {
-        trader_enemy_twice(v, s)
+/// Страх торговца в дереве. Последний пересчёт суток уже был перед выкупом ([`super::Patch::fear_done`]) — берётся он,
+/// враг и давление набега уже в корабле. Иначе [`trader_enemy_twice`], а у отпущенного кодом состояния — один пересчёт:
+/// первый уже прошёл в общей части его суток, до суток скрипта.
+pub fn trader_day(v: &View, s: &Ship, patch: &super::Patch) -> (bool, Option<ShipId>) {
+    match patch.fear_done {
+        Some(fear) => (fear, None),
+        None if patch.released => trader_enemy(v, s),
+        None => trader_enemy_twice(v, s),
     }
 }
 
 /// То же для рейнджера: [`ranger_enemy_twice`] или один пересчёт у отпущенного.
-pub fn ranger_day(v: &View, s: &Ship, released: bool) -> (bool, Option<ShipId>) {
-    if released {
-        ranger_enemy(v, s)
-    } else {
-        ranger_enemy_twice(v, s)
+pub fn ranger_day(v: &View, s: &Ship, patch: &super::Patch) -> (bool, Option<ShipId>) {
+    match patch.fear_done {
+        Some(fear) => (fear, None),
+        None if patch.released => ranger_enemy(v, s),
+        None => ranger_enemy_twice(v, s),
     }
 }
 
 /// То же для независимого пирата: [`independent_pirate_twice`] или [`independent_pirate_once`].
-pub fn independent_pirate_day(v: &View, s: &Ship, released: bool) -> (bool, Option<ShipId>, f64) {
-    independent_pirate_passes(v, s, if released { 1 } else { 2 })
+pub fn independent_pirate_day(
+    v: &View,
+    s: &Ship,
+    patch: &super::Patch,
+) -> (bool, Option<ShipId>, f64) {
+    match patch.fear_done {
+        Some(fear) => (fear, None, s.ai.pressure),
+        None => independent_pirate_passes(v, s, if patch.released { 1 } else { 2 }),
+    }
+}
+
+/// Оба пересчёта суток рейнджера, торговца и независимого пирата в космосе:
+/// страх второго, враг и давление набега после обоих. У прочих — [`recount`].
+pub(crate) fn recount_twice(v: &View, s: &Ship) -> Recount {
+    let of = |(fear, enemy)| Recount {
+        fear,
+        enemy,
+        pressure: None,
+    };
+    match s.look.label {
+        LABEL_TRANSPORT => of(trader_enemy_twice(v, s)),
+        LABEL_RANGER => of(ranger_enemy_twice(v, s)),
+        LABEL_PIRATE if !is_clan(s) => {
+            let (fear, enemy, pressure) = independent_pirate_twice(v, s);
+            Recount {
+                pressure: (pressure != s.ai.pressure).then_some(pressure),
+                ..of((fear, enemy))
+            }
+        }
+        _ => recount(v, s),
+    }
 }
 
 /// Страх независимого пирата за его сутки: два пересчёта — в общей части и в
@@ -267,7 +298,7 @@ pub fn recount(v: &View, s: &Ship) -> Recount {
         LABEL_TRANSPORT => (out.fear, out.enemy) = trader_enemy(v, s),
         LABEL_RANGER if !v.in_space(s) && !s.hyper => out.fear = ranger_grounded(v, s),
         LABEL_RANGER => (out.fear, out.enemy) = ranger_enemy(v, s),
-        LABEL_PIRATE if s.look.pirate_kind == 0 => {
+        LABEL_PIRATE if !is_clan(s) => {
             let (fear, enemy, pressure) = independent_pirate_once(v, s);
             (out.fear, out.enemy) = (fear, enemy);
             out.pressure = (pressure != s.ai.pressure).then_some(pressure);
@@ -301,34 +332,6 @@ fn ranger_hull_low(v: &View, s: &Ship) -> bool {
 fn hull_below_fifth(v: &View, s: &Ship) -> bool {
     v.hull_points(s)
         .is_some_and(|(w, hp)| hp * v.w.rules.balance.risk.critical < w)
-}
-
-/// Новый враг из пересчёта страха после принятого выкупа: выбирается
-/// только в ветке «сумма угроз» — если страх дала быстрая проверка (корпус ниже порога, нет годного оружия при враге в
-/// звезде, готовность откупиться от гонящегося врага), врага нет. Отбор — участники суммы угроз по правилу вида
-/// (рейнджер: идущие на него и доминаторы ближе 1200, отношение к нему < 10 ближе 600; транспорт и пират не клана:
-/// идущие на него на любом расстоянии, отношение < 10 ближе 500); из них первый, затем каждый ближе. Перемирие отбор
-/// не исключает. У прочих видов (клан, военный) — `None`.
-pub fn threat_enemy(v: &View, s: &Ship) -> Option<ShipId> {
-    let (rule, low) = match s.look.label {
-        LABEL_TRANSPORT => (&trader_threat(v), hull_below_fifth(v, s)),
-        LABEL_RANGER => (&ranger_threat(v), ranger_hull_low(v, s)),
-        LABEL_PIRATE if s.look.pirate_kind == 0 => (&pirate_threat(v), hull_below_fifth(v, s)),
-        _ => return None,
-    };
-    if low || unarmed_with_enemy(v, s) || would_pay(v, s) {
-        return None;
-    }
-    let mut best: Option<(f64, ShipId)> = None;
-    for &id in v.ships_in(s.star) {
-        let Some(x) = v.ship(id) else { continue };
-        if let Some((d, _)) = threat_member(v, s, x, rule, s.ai.enemy)
-            && best.is_none_or(|(bd, _)| d < bd)
-        {
-            best = Some((d, x.id));
-        }
-    }
-    best.map(|(_, id)| id)
 }
 
 /// Допуск от прочности корпуса: линейно от 0 (очки 50) до 3 (очки равны весу).
@@ -449,7 +452,7 @@ pub fn of(v: &View, s: &Ship) -> bool {
     match s.look.label {
         LABEL_TRANSPORT => trader(v, s),
         LABEL_RANGER => ranger(v, s),
-        LABEL_PIRATE if s.look.pirate_kind == 0 => independent_pirate(v, s),
+        LABEL_PIRATE if !is_clan(s) => independent_pirate(v, s),
         LABEL_PIRATE => clan_pirate(v, s),
         LABEL_MILITARY => military(v, s),
         _ => false,

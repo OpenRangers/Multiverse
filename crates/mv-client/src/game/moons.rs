@@ -84,8 +84,9 @@ fn sample(
     let (sr, cr) = float(5).to_radians().sin_cos();
     let r = float(17);
     let (ox, oy) = (s * r, -c * r);
-    let x = center.0.trunc() + ci * cr * ox - sr * oy;
-    let y = center.1.trunc() + ci * sr * ox + cr * oy;
+    // Центр орбиты дробный, усекается только готовая точка.
+    let x = center.0 + ci * cr * ox - sr * oy;
+    let y = center.1 + ci * sr * ox + cr * oy;
     let z = -si * ox;
     let limit = si.abs() * r;
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {

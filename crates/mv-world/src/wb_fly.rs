@@ -57,16 +57,6 @@ fn flagship_quotas_with(
 }
 
 impl World {
-    /// Корабль под скриптом: абсолютный приказ скрипта или запись в списке кораблей скрипта.
-    fn scripted(&self, s: &Ship) -> bool {
-        s.ai.script_absolute != 0
-            || self
-                .ai
-                .script_ships
-                .iter()
-                .any(|b| b.ship == s.id && b.state > 0)
-    }
-
     /// Военная база.
     fn is_wb(&self, s: &Ship) -> bool {
         s.is_station() && self.station_kind(s.id) == "WB"
@@ -210,7 +200,7 @@ impl World {
             wbs.sort_by_key(|s| s.list_pos);
             if let Some(b) = wbs
                 .iter()
-                .find(|s| s.ai.station_fly_to.0 == 0 && !self.scripted(s))
+                .find(|s| s.ai.station_fly_to.0 == 0 && !self.under_script(s))
             {
                 base = Some(b.id);
                 break;

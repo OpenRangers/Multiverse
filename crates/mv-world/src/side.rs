@@ -163,12 +163,13 @@ impl World {
             st.ai.rewards_pending = matches!(to, SIDE_COALITION | SIDE_PIRATES) && !main;
         }
         self.side_achievements(star, to);
-        // Срок тюрьмы := 0: при пиратах — пиратам звезды, при коалиции — рейнджерам NPC; кроме кораблей под скриптом.
+        // Срок тюрьмы := 0: при пиратах — пиратам звезды, при коалиции — рейнджерам NPC; кроме кораблей под
+        // управлением скрипта: привязка с «обычным ИИ» не мешает, замок без привязки — мешает.
         let free: Vec<ShipId> = self
             .ships
             .in_star(star)
             .filter(|s| s.ai.prison > 0)
-            .filter(|s| !self.script_bound(s))
+            .filter(|s| !self.under_script(s))
             .filter(|s| match to {
                 SIDE_PIRATES => s.look.label == LABEL_PIRATE,
                 SIDE_COALITION => s.look.label == LABEL_RANGER && !self.is_player_ship(s),
@@ -287,7 +288,7 @@ impl World {
             .ships
             .in_star(star)
             .filter(|s| s.ai.prison > 0)
-            .filter(|s| !self.script_bound(s))
+            .filter(|s| !self.under_script(s))
             .filter(|s| match side {
                 SIDE_PIRATES => s.look.label == LABEL_PIRATE,
                 SIDE_COALITION => s.look.label == LABEL_RANGER && !self.is_player_ship(s),

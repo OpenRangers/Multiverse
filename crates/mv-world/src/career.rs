@@ -175,8 +175,9 @@ impl World {
     }
 
     /// Разбор активности NPC-рейнджеров звезды `sid` в начале их суток: до решений, заданий и дел на планете, у станции и в космосе — опыт за активность прошлых суток. По
-    /// порядку списка рейнджеров; в гипере суток нет. `in_turn` — решения звезды ведёт наш ИИ: рейнджеру, которого
-    /// ведёт дерево, разбор делает само решение — после тяг общей части суток.
+    /// порядку списка рейнджеров. `in_turn` — решения звезды ведёт наш ИИ: рейнджеру, которого ведёт дерево, разбор
+    /// делает само решение — после тяг общей части суток, а летящему в гипере — его общая
+    /// часть.
     pub(crate) fn careers_star(&mut self, sid: StarId, in_turn: bool) {
         let mut ids: Vec<ShipId> = self
             .ai
@@ -184,9 +185,9 @@ impl World {
             .iter()
             .copied()
             .filter(|id| {
-                self.ships
-                    .get(id)
-                    .is_some_and(|s| s.star == sid && !s.hyper && !self.is_player_ship(s))
+                self.ships.get(id).is_some_and(|s| {
+                    s.star == sid && !(in_turn && s.hyper) && !self.is_player_ship(s)
+                })
             })
             .collect();
         if in_turn {

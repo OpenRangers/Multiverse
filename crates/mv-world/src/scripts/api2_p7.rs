@@ -43,6 +43,9 @@ impl Host<'_> {
                 Ok(int(old))
             }
             "PlanetSize" => {
+                if let Some(id) = planet(a).filter(|_| a.len() > 1) {
+                    self.w.keep_diameter_of(id);
+                }
                 let Some(p) = planet(a).and_then(|id| self.w.planets.get_mut(&id)) else {
                     return Some(Ok(Value::Int(0)));
                 };

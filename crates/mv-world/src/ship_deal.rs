@@ -724,35 +724,45 @@ impl World {
     /// Ответ на «защити `c`» и при согласии — его исполнение; после любого ответа — только «выход».
     fn protect(&mut self, me: ShipId, k: ShipId, c: ShipId) -> ShipTalk {
         let Some(target) = self.ships.get(&c).filter(|x| x.star == self.ships[&k].star) else {
-            let g = self.ship_greeting(me, k);
-            return self.talk_menu(me, k, g);
+            return self.greet_menu(me, k);
         };
         // Жёлтая подстановка только в реплике собеседника.
         let target_name = yellow(&self.full_ship_link(&self.ships[&me], target));
         let kind = crate::hail::sender_kind(&self.ships[&k]);
-        let (agree, key) = {
+        // Третье — исполняется ли перед «выходом» третий блок скриптов: у отказов пп. 1 и 2.
+        let (agree, key, blocks) = {
             let v = View::new(self);
             let (i, s) = (&self.ships[&me], &self.ships[&k]);
             let war = level(relation(&v, s, i)) == 0;
             if !fear::of(&v, s) && war {
-                (false, "Talk.Protect.ComputerNotFearAndWar".to_string())
+                (
+                    false,
+                    "Talk.Protect.ComputerNotFearAndWar".to_string(),
+                    true,
+                )
             } else if self.truce_refusal(target, s).is_some() {
                 let key = if war {
                     "Talk.Protect.ComputerNotFearAndWar".to_string()
                 } else {
                     format!("Talk.Protect.{kind}No")
                 };
-                (false, key)
+                (false, key, true)
             } else if self.ally_by_strength(&v, i, s) {
-                (true, format!("Talk.Protect.{kind}Ok"))
+                (true, format!("Talk.Protect.{kind}Ok"), false)
             } else {
-                (false, format!("Talk.Protect.{kind}No"))
+                (false, format!("Talk.Protect.{kind}No"), false)
             }
         };
         if !agree {
             let t = self
                 .ship_says(&self.ships[&me], &self.ships[&k], &key)
                 .replace("<Target>", &target_name);
+            // Строки вставок стираются, но замена приветствия вытесняет текст отказа.
+            let t = if blocks {
+                self.answer_menu(me, k, t).text
+            } else {
+                t
+            };
             return self.say_exit(me, k, t);
         }
         // 1. Заранее: может ли цель оторваться, боится ли она `К`, награда.
@@ -831,7 +841,9 @@ impl World {
         let text = self
             .ship_says(&self.ships[&me], &self.ships[&k], &key)
             .replace("<Target>", &target_name);
-        if let Some(reply) = self.protect_reply(me, c, hide, afraid, reward) {
+        // Запрет разговора у любого из двух — реплики в эфире нет.
+        let silent = self.ships[&c].ai.no_talk || self.ships[&me].ai.no_talk;
+        if let Some(reply) = (self.protect_reply(me, c, hide, afraid, reward)).filter(|_| !silent) {
             self.upsert_message(
                 me,
                 "",
@@ -1012,7 +1024,7 @@ impl World {
                     LABEL_TRANSPORT => trader_queue(&v, s),
                     LABEL_RANGER => ranger_queue(&v, s, fear::ranger(&v, s)),
                     LABEL_PIRATE if s.look.pirate_kind == 0 => pirate_queue(&v, s),
-                    LABEL_PIRATE => local_queue(&v, s.star, |p| p.owner == s.owner),
+                    LABEL_PIRATE => local_queue(&v, s, |p| p.owner == s.owner),
                     _ => Vec::new(),
                 })
             });
@@ -1167,7 +1179,7 @@ impl World {
     /// «Напарничество»: отказ — текст и меню; иначе торг с суммой `min(деньги, W div 8)`.
     fn partner_open(&mut self, me: ShipId, k: ShipId) -> ShipTalk {
         if let Some(t) = self.partner_refusal(me, k) {
-            return self.talk_menu(me, k, t);
+            return self.answer_menu(me, k, t);
         }
         let w = current_wealth(&self.ships[&k]);
         let start =
@@ -1218,7 +1230,7 @@ impl World {
     /// Согласие: проверки ещё раз; дни `30·м`, напарник, приказ не абсолютный, деньги вперёд.
     fn partner_agree(&mut self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
         if let Some(t) = self.partner_refusal(me, k) {
-            return self.talk_menu(me, k, t);
+            return self.answer_menu(me, k, t);
         }
         let sum = sum.min(self.ships[&me].ai.money);
         let m = self.partner_months(me, k, sum);
@@ -1246,7 +1258,7 @@ impl World {
             .replace("<Ranger>", &yellow(&self.ships[&me].name));
         self.set_talk_sound(me, "Sound.Sell");
         self.ach_master(me);
-        self.talk_menu(me, k, t)
+        self.answer_menu(me, k, t)
     }
 
     /// Напарник `k` уходит от лидера `leader`: снимает следование за ним и напарника. Из списка пиратов-напарников
@@ -1687,7 +1699,7 @@ impl World {
             .ship_says(&self.ships[&me], s, &self.mate_key(k, "FinancesGotGift"))
             .replace("<Money>", &s.ai.money.to_string());
         self.set_talk_sound(me, "Sound.Sell");
-        self.talk_menu(me, k, t)
+        self.answer_menu(me, k, t)
     }
 
     /// «Расстаёмся»: вопрос, три ответа и «выход».
@@ -1923,8 +1935,9 @@ impl World {
             return None;
         }
         // «Может связаться»: свой радар, не меньше 500.
+        // Запрет разговора у любого из двух держит пару и с вышедшим сроком.
         let far = (s.x - ls.x).powi(2) + (s.y - ls.y).powi(2);
-        if far > v.radar_range(s).powi(2) {
+        if far > v.radar_range(s).powi(2) || s.ai.no_talk || ls.ai.no_talk {
             return None;
         }
         let rel = relation(v, s, ls);

@@ -35,9 +35,14 @@ pub(crate) fn weapon_usable(w: &World, s: &Ship, it: &GearItem) -> bool {
 /// Хрупкость корпуса для класса урона `c` (0 энергия, 1 ракеты, 2 осколки), без усреднения:
 /// вид корпуса · уровень · владелец (· владелец 7 у корпуса пиратской постройки).
 pub fn class_fragility(h: &GearItem, c: usize) -> f64 {
-    class_fragility_with(&Default::default(), h, c)
+    class_fragility_with(&Default::default(), h, c, r24)
 }
-fn class_fragility_with(cfg: &crate::balance::Factors, h: &GearItem, c: usize) -> f64 {
+fn class_fragility_with(
+    cfg: &crate::balance::Factors,
+    h: &GearItem,
+    c: usize,
+    r24: Precision,
+) -> f64 {
     let kind = cfg.hull_kind[usize::from(h.hull_kind).min(cfg.hull_kind.len() - 1)];
     let lvl = usize::from(h.tech.clamp(1, 8)) - 1;
     let own = usize::from(h.owner).min(7);
@@ -69,6 +74,10 @@ fn defense_k(v: &View, s: &Ship) -> f64 {
 
 /// То же по миру.
 pub(crate) fn defense_k_of(w: &World, s: &Ship) -> f64 {
+    defense_k_in(w, s, r24)
+}
+
+fn defense_k_in(w: &World, s: &Ship, r24: Precision) -> f64 {
     let Some((it, k)) = s
         .gear
         .equipment
@@ -87,14 +96,14 @@ pub(crate) fn defense_k_of(w: &World, s: &Ship) -> f64 {
     let k = if s.gear.artifacts.is_empty() {
         k
     } else {
-        defense_with_artifacts(w, s, it, k)
+        defense_with_artifacts(w, s, it, k, r24)
     };
     k.clamp(0.01, 1.0)
 }
 
 /// Артефакты и генератор защиты `it`: «защита» (19) помогает, «защита в энергию» (26) и
 /// «защита в орудие» (36) ослабляют. Усилитель — сам генератор.
-fn defense_with_artifacts(w: &World, s: &Ship, it: &GearItem, mut k: f64) -> f64 {
+fn defense_with_artifacts(w: &World, s: &Ship, it: &GearItem, mut k: f64, r24: Precision) -> f64 {
     let n = |kind| w.active_artifacts(s, kind);
     let up = |kind| w.amplifies(it, kind);
     let shield = r24(w.art_value(up(19), ("kArtefactDef", 0.05), ("kArtefactDefEx", 0.05)));
@@ -152,7 +161,7 @@ fn damage(v: &View, a: &Ship, b: &Ship) -> f64 {
 /// Множитель хрупкости серии корпуса (`Fragility` блока `HullType`, %; пусто — 1): входит в «Шанс» и в
 /// оценку дроида при покупке — без него она у корпусов серии с `Fragility` ≠ 100 расходится с `Э` сейва N+1 ровно
 /// в это число раз.
-pub(crate) fn series_k_of(w: &World, hull: &GearItem) -> f64 {
+fn series_k_of(w: &World, hull: &GearItem, r24: Precision) -> f64 {
     hull.series
         .and_then(|(n, _)| usize::try_from(n).ok())
         .and_then(|n| w.rules.shop.hull_series.get(n))
@@ -168,12 +177,17 @@ pub(crate) fn series_k_of(w: &World, hull: &GearItem) -> f64 {
 /// Данные для карточки и запросов скрипта.
 /// Общее правило для боя, карточки и оценок ИИ.
 pub(crate) fn hull_susceptibility(w: &World, h: &GearItem, class: usize) -> f64 {
+    susceptibility_in(w, h, class, r24)
+}
+
+fn susceptibility_in(w: &World, h: &GearItem, class: usize, r24: Precision) -> f64 {
     let k = w.with_module_fragility(
         h,
         Some(class),
-        class_fragility_with(&w.rules.balance.factors, h, class),
+        class_fragility_with(&w.rules.balance.factors, h, class, r24),
+        r24,
     );
-    r24(k * series_k_of(w, h))
+    r24(k * series_k_of(w, h, r24))
 }
 
 /// Текущая прочность корпуса и его запись.
@@ -200,11 +214,15 @@ pub(crate) fn chance_percent_with(cfg: &crate::balance::Strength, c: f64) -> f64
     }
 }
 
-/// Шанс `a → b`: 0 — не может нанести урон, 100 — противник цел и безоружен или уже мёртв.
+/// Шанс `a → b`: 0 — сам разбит (п. 0, решение движка вместо обрыва расчёта) или не может нанести
+/// урон, 100 — противник цел и безоружен или уже мёртв.
 pub fn chance(v: &View, a: &Ship, b: &Ship) -> f64 {
     let (Some(ha), Some(hb)) = (hull_of(a), hull_of(b)) else {
         return 100.0;
     };
+    if ha.hp < 1 {
+        return 0.0;
+    }
     if hb.hp < 1 {
         return 100.0;
     }
@@ -253,7 +271,8 @@ pub(crate) fn fear_threshold_with(cfg: &crate::balance::Factors, owner: i32) -> 
 }
 
 /// Принимает ли `target` выкуп у `extorter`: здоровые корабли — не принимают. У игрока
-/// с пиратской лицензией множитель `L`: торговцу 1,2, рейнджеру 1,15.
+/// с пиратской лицензией множитель `L`: торговцу 1,2, рейнджеру 1,15. Военный «принимает» только
+/// для ответа на просьбу о помощи и для открытия торга «плати»: денег и груза он не отдаёт.
 pub fn accepts_ransom(v: &View, target: &Ship, extorter: &Ship) -> bool {
     let ruleset = &v.w.rules.balance.strength;
     let Some((weight, hp)) = v.hull_points(target) else {
@@ -294,39 +313,43 @@ pub fn accepts_ransom(v: &View, target: &Ship, extorter: &Ship) -> bool {
                 && l > c + f64::from(target.ai.aggression) * ruleset.aggression)
                 || ruleset.ranger_chance * l > c
         }
+        4 => {
+            let k = fear_threshold_with(&v.w.rules.balance.factors, target.owner);
+            weight * ruleset.military_hp * k > hp
+                && chance(v, target, extorter) < k / ruleset.pressure_div
+        }
         _ => false,
     }
 }
 
 /// Атака и защита корабля — множители силы; защиты нет без корпуса.
 pub fn attack_defense(v: &View, s: &Ship) -> (f64, Option<f64>) {
-    attack_defense_of(v.w, s)
+    attack_defense_in(v.w, s, r24)
 }
 
-/// Округление до мантиссы `f32` — сила считается в потоке суток x87 с точностью 24 бита, каждое действие
-/// округляется.
-fn f(x: f64) -> f64 {
-    f64::from(x as f32)
-}
+/// Округление каждого действия счёта. В сутках — до мантиссы `f32` ([`r24`]): поток расчёта считает в x87 с точностью 24
+/// бита. При чтении файла сейва — без него.
+type Precision = fn(f64) -> f64;
+const FULL: Precision = |x| x;
 
-fn attack_defense_of(w: &World, s: &Ship) -> (f64, Option<f64>) {
-    let attack = attack_of(w, s);
-    let defense = hull_of(s).map(|h| defense_of(w, s, h));
+fn attack_defense_in(w: &World, s: &Ship, f: Precision) -> (f64, Option<f64>) {
+    let attack = attack_of(w, s, f);
+    let defense = hull_of(s).map(|h| defense_of(w, s, h, f));
     (attack, defense)
 }
 
 /// Защита: `прочность / max(0,01, Х) · (броня + 5) / К`, у «Клига» ×3. `Х` —
 /// среднее хрупкости трёх классов с модулями и серией (класс и сумма — `f32`, затем `/ 3`), броня — полная, `К` — коэффициент защиты годного генератора.
-fn defense_of(w: &World, s: &Ship, h: &GearItem) -> f64 {
+fn defense_of(w: &World, s: &Ship, h: &GearItem, f: Precision) -> f64 {
     let ruleset = &w.rules.balance.strength;
     let mut sum = 0f32;
     for c in 0..3 {
-        sum += hull_susceptibility(w, h, c) as f32;
+        sum += susceptibility_in(w, h, c, f) as f32;
     }
-    let x = f64::from(sum / 3.0).max(0.01);
+    let x = f(f64::from(sum) / 3.0).max(0.01);
     let mut d = f(f64::from(h.hp.max(0)) / x);
     d = f(d * f(armor_of(w, s) + ruleset.armor_base));
-    d = f(d / defense_k_of(w, s));
+    d = f(d / defense_k_in(w, s, f));
     if s.look.dominator.is_some_and(|d| d.0 == 7) {
         d = f(d * ruleset.klig_defense);
     }
@@ -337,7 +360,7 @@ fn defense_of(w: &World, s: &Ship, h: &GearItem) -> f64 {
 /// число_атак` — урон орудия у этого корабля, действующая меткость `т`, атаки с
 /// модулями орудия; `сумма = 10⁻⁷ + Σ`, доминатор — к сумме; затем `· (n + 7) · max(0, 1 + Б)`, `Б` — собственный
 /// бонус атак корабля.
-fn attack_of(world: &World, s: &Ship) -> f64 {
+fn attack_of(world: &World, s: &Ship, f: Precision) -> f64 {
     let ruleset = &world.rules.balance.strength;
     let acc = f64::from(super::buy::skill_of(world, s, 0));
     let t = f(acc / 6.0);
@@ -384,18 +407,27 @@ pub fn strength(v: &View, s: &Ship) -> f64 {
 }
 
 pub(crate) fn strength_of(w: &World, s: &Ship) -> f64 {
-    let (attack, defense) = attack_defense_of(w, s);
+    strength_in(w, s, r24)
+}
+
+/// Сила при чтении файла сейва — в полной точности ([`Precision`]).
+pub(crate) fn strength_loaded(w: &World, s: &Ship) -> f64 {
+    strength_in(w, s, FULL)
+}
+
+fn strength_in(w: &World, s: &Ship, f: Precision) -> f64 {
+    let (attack, defense) = attack_defense_in(w, s, f);
     let Some(defense) = defense else {
         return attack;
     };
-    f(f(attack * defense) * repair_factor_of(w, s))
+    f(f(attack * defense) * repair_factor_of(w, s, f))
 }
 
 pub(crate) fn repair_factor(v: &View, s: &Ship) -> f64 {
-    repair_factor_of(v.w, s)
+    repair_factor_of(v.w, s, r24)
 }
 
-fn repair_factor_of(w: &World, s: &Ship) -> f64 {
+fn repair_factor_of(w: &World, s: &Ship, f: Precision) -> f64 {
     let droid = s
         .gear
         .equipment

@@ -25,10 +25,39 @@ impl World {
     /// Ярусы этапа 2б: видимые в начале созвездия уже имеют ярус 0.
     /// Соседство задают общие рёбра контуров после скрытия созвездия 20.
     fn first_tiers(&self) -> BTreeMap<u32, usize> {
+        self.spread_tiers(|s| s.visible)
+    }
+
+    /// Ярусы созвездий при загрузке: 0 — созвездие родной планеты игрока (в партии — игрока
+    /// скриптов) и соседи по общему ребру нынешнего контура, поверх расчёта 3 — у созвездий, где боссы стоят сейчас.
+    pub(crate) fn recount_sector_tiers(&mut self) {
+        let home = crate::scripts::default_script_player(self)
+            .and_then(|id| self.ships.get(&id))
+            .and_then(|s| self.planets.get(&s.ai.home))
+            .and_then(|p| self.stars.get(&p.star))
+            .and_then(|st| {
+                let id = st.ai.constellation;
+                (self.ai.constellations.iter()).find(|c| c.id == id)
+            });
+        let tiers = self
+            .spread_tiers(|s| home.is_some_and(|h| h.id == s.id || adjacent(&h.edges, &s.edges)));
+        self.ai.sector_tiers = tiers;
+    }
+
+    /// Ярус удалённости созвездия `id`, 0…3.
+    pub(crate) fn sector_tier(&self, id: u32) -> usize {
+        self.ai.sector_tiers.get(&id).copied().unwrap_or(3)
+    }
+
+    /// Ярусы от созвездий яруса 0 (`near`) по общим рёбрам: два прохода, остальные — 3, у созвездий боссов — 3.
+    fn spread_tiers(
+        &self,
+        near: impl Fn(&crate::aidata::Constellation) -> bool,
+    ) -> BTreeMap<u32, usize> {
         let sectors = &self.ai.constellations;
         let mut tiers: BTreeMap<_, _> = sectors
             .iter()
-            .map(|s| (s.id, if s.visible { 0 } else { 3 }))
+            .map(|s| (s.id, if near(s) { 0 } else { 3 }))
             .collect();
         for step in 0..2 {
             for s in sectors {
@@ -83,6 +112,7 @@ impl World {
             .filter(|s| s.ai.control[0] == SIDE_COALITION)
             .count() as f64;
         let tiers = self.first_tiers();
+        self.ai.sector_tiers.clone_from(&tiers);
         let before = self.ships.len();
         for id in order {
             let Some(p) = self.planets.get(&id).cloned() else {

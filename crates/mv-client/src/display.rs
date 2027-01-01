@@ -107,6 +107,11 @@ impl Display {
         }
     }
 
+    /// Полноэкранный режим настроек (`Window=False`).
+    pub fn full(&self) -> bool {
+        self.selected.is_some_and(|m| m.confines())
+    }
+
     pub fn sync(&mut self, gfx: &mut Gfx, args: &mut Args) {
         let generation = settings::options_gen();
         if self.generation == generation {

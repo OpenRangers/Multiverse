@@ -87,17 +87,22 @@ pub(super) fn pure(name: &str, a: &[Value]) -> Result<Value, String> {
             })
         }
         "SetParFromString" => {
-            let (input, sep, k, new) = (s(0), s(1), i(2).unsigned_abs() as usize, s(3));
+            let (input, sep, k, new) = (s(0), s(1), i(2), s(3));
+            let units: Vec<u16> = input.encode_utf16().collect();
+            let place = usize::try_from(k).ok().filter(|k| *k < units.len());
+            let Some(k) = place.filter(|_| !input.is_empty()) else {
+                return Ok(Value::Str(format!("{input}{new}")));
+            };
             if sep.is_empty() {
-                return Err(bad());
+                let (a, b) = (&units[..k], &units[k + 1..]);
+                let text = String::from_utf16_lossy;
+                return Ok(Value::Str(format!("{}{new}{}", text(a), text(b))));
             }
             let mut parts: Vec<_> = input.split(sep).collect();
-            if parts.len() == 1 && k == 0 {
-                parts.insert(0, new);
-            } else if let Some(p) = parts.get_mut(k) {
-                *p = new;
-            } else {
-                parts.push(new);
+            match parts.len() {
+                1 if k == 0 => parts.insert(0, new),
+                1 => parts.push(new),
+                n => parts[k.min(n - 1)] = new,
             }
             Value::Str(parts.join(sep))
         }

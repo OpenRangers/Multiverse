@@ -15,8 +15,21 @@ const AUTOBOT: &str = "Script.Mod_AutoBot";
 const NUKES: &str = "Script.Mod_ShuNukes";
 const IMPLANTS: &str = "Script.Mod_ExpImplants";
 const ELECTION: &str = "Script.Mod_RevElection";
+const SCIENCE: &str = "Script.Mod_ExpScienceRanks";
+/// Сведения корабля об учёной степени: у кого они есть, тот и записан в исследователи чёрных дыр.
+const SCIENCE_INFO: &str = "Science_rank_infos";
 /// Особые сведения корабля о ядерных торпедах: шахты, перезарядка, выбранная цель. Их код действий — всё управление.
 const NUKES_INFO: &str = "ShuNukes_NuclearMissiles";
+/// Сведения, чей код меняет экраны своего игрока. `ExpSkills` и `ExpScienceRanks` включают им кнопку навыков и значок
+/// степени на время, пока открыт экран корабля: пока его держал хозяин, они мерцали и у гостя.
+const UI_INFOS: [&str; 3] = [NUKES_INFO, "ExpSkillsInfos", SCIENCE_INFO];
+/// Надписи, которые эти сведения записали всем, пока игрок был один или до этой правки: они — хозяина.
+const HOST_UI: [(&str, &str); 4] = [
+    ("Ship", "PerksUpPanel"),
+    ("Ship", "CustomRankImage_2"),
+    ("Ship", "CustomRankImage_2_NR"),
+    ("StarMap", "TickHullModeSwitcher"),
+];
 /// Доп. свойство корпуса «пусковая шахта» того же мода.
 const NUKES_SHAFT: &str = "ShuNukes_NukeShaft";
 
@@ -30,7 +43,7 @@ const SHOP_BUSY: &str = "Терминал удалённых закупок за
                          Попробуйте, когда он закончит.";
 
 /// Скрипты, чей код игрока идёт и для гостя, со своими переменными.
-const MODS: [OwnMod; 9] = [
+const MODS: [OwnMod; 11] = [
     OwnMod {
         file: AUTOBOT,
         vars: &[],
@@ -107,6 +120,47 @@ const MODS: [OwnMod; 9] = [
         vars: &["confusedShip", "recognizedShip"],
         days: false,
     },
+    // Навыки сверх шести — в общей переменной ([`GLOBALS`]); код дня заводит игроку сведения, без которых они не
+    // действуют.
+    OwnMod {
+        file: "Script.Mod_ExpSkills",
+        vars: &[],
+        days: true,
+    },
+    // Учёная степень: чёрные дыры считает код дня, наны и шансы опытов копит разговор, списки предметов — выбор в нём.
+    OwnMod {
+        file: SCIENCE,
+        vars: &[
+            "EXP_science_status",
+            "add_complete",
+            "player_bh_score",
+            "num_experiments",
+            "destruct_chance",
+            "acrin_lvl_chance",
+            "hull_damage",
+            "Klesh_mon",
+            "cur_item",
+            "chosen_akrin",
+            "akrin_num_array",
+            "bh_items",
+            "bh_item_names",
+            "bh_item_indexes",
+            "bh_item_costs",
+            "bh_item_types",
+            "bh_item_sizes",
+            "bh_items_page",
+            "num_bh_items",
+            "bh_total_cost",
+            "bh_total_size",
+        ],
+        days: true,
+    },
+];
+
+/// Переменные, которым начальный код даёт не ноль: ячейка массива и число (`None` — сама переменная).
+const STARTS: [(&str, &str, Option<usize>, i32); 2] = [
+    (SCIENCE, "destruct_chance", None, 70),
+    (SCIENCE, "acrin_lvl_chance", Some(1), 100),
 ];
 
 /// Значение у игрока, о котором мод ещё ничего не записал.
@@ -125,7 +179,7 @@ enum Fresh {
 }
 
 /// Общие переменные скриптов с данными игрока.
-const GLOBALS: [(&str, Fresh); 14] = [
+const GLOBALS: [(&str, Fresh); 16] = [
     (HAIL_FLAG, Fresh::Declared),
     ("IsAutoBotCheatOn", Fresh::Declared),
     ("ModAutoBot_TakeOffFlag", Fresh::Declared),
@@ -148,6 +202,12 @@ const GLOBALS: [(&str, Fresh); 14] = [
     ("GQuestVarExt_PrisonIntelligence", Fresh::Between(41, 59)),
     ("GQuestVarExt_PrisonCockroach", Fresh::Declared),
     ("GQuestVarExt_PrisonQuestBegunMark", Fresh::Declared),
+    ("ExpSkillsArray", Fresh::Blank),
+    // Сколько дыр нужно до степени, у всех одно; степень и счёт дыр — свои.
+    (
+        "PlayerScienceRank",
+        Fresh::Like(&["CurrentRank", "HolesExplored", "HolesToNextRankLeft"]),
+    ),
 ];
 
 /// Ключ общих переменных среди скриптов.
@@ -365,6 +425,22 @@ impl World {
             blank(&mut v);
             v
         };
+        // Записан в исследователи до того, как счёт стал своим: общий счёт — и его.
+        let science = key == SCIENCE || key == SHARED && name == "PlayerScienceRank";
+        let known = |s: &Ship| (s.ai.infos.iter()).any(|i| i.kind == SCIENCE_INFO && !i.deleted);
+        if science && self.ships.get(&me).is_some_and(known) {
+            return other.clone();
+        }
+        if let Some((_, _, cell, n)) = STARTS.iter().find(|s| s.0 == key && s.1 == name) {
+            let Value::Array(a) = zeroed() else {
+                return Value::Int(*n);
+            };
+            let mut cells = a.items().to_vec();
+            if let Some(c) = cell.and_then(|k| cells.get_mut(k)) {
+                c.value = Value::Int(*n);
+            }
+            return Value::array(cells);
+        }
         if key != SHARED {
             let v = (self.script_code.get(key)).map_or(Value::Int(0), |c| declared(&c.file.locals));
             // Массив переменная получает в начальном коде, а он второй раз не идёт.
@@ -401,6 +477,7 @@ impl World {
         let mut people: Vec<ShipId> = self.players.values().map(|p| p.ship).collect();
         people.retain(|id| self.ships.contains_key(id));
         let host = default_script_player(self);
+        self.own_split_ui(host);
         let mut nukes = false;
         for r in &mut self.ai.scripts.scripts {
             nukes |= r.file == NUKES;
@@ -456,6 +533,29 @@ impl World {
                 });
             }
         }
+    }
+
+    /// В партии больше одного игрока: надписи [`HOST_UI`] из общих становятся надписями хозяина.
+    fn own_split_ui(&mut self, host: Option<ShipId>) {
+        let player = (self.players.values().find(|p| Some(p.ship) == host)).map(|p| p.id);
+        let Some(player) = player.filter(|_| self.players.len() > 1) else {
+            return;
+        };
+        for (form, path) in HOST_UI {
+            crate::uiform::hand_over(
+                &mut self.ai.interface_state,
+                || &mut self.ai.player_ui.entry(player).or_default().state,
+                form,
+                path,
+            );
+        }
+    }
+
+    /// Новости кода дня, который идёт за каждого игрока, — тому, за кого он идёт: «вы изучили 7 чёрных дыр».
+    pub(crate) fn own_news(&self) -> Option<ShipId> {
+        let k = self.current_script.filter(|_| self.players.len() > 1)?;
+        let mine = (self.ai.scripts.scripts.get(k)).is_some_and(|r| r.file == SCIENCE);
+        script_player(self).filter(|_| mine)
     }
 
     /// Код дня скрипта номер `i` ещё и от имени каждого гостя ([`own_days`]).
@@ -566,9 +666,9 @@ impl World {
         self.upsert_message(sid, "", 0, day, SHOP_BUSY.into());
     }
 
-    /// Чьи экраны меняет код действий сведений `kind` корабля `ship`: у записи о торпедах — кнопки самого игрока.
+    /// Чьи экраны меняет код действий сведений `kind` корабля `ship`: у [`UI_INFOS`] — самого игрока.
     pub(crate) fn info_ui_owner(&self, ship: ShipId, kind: &str) -> Option<PlayerId> {
-        let own = kind == NUKES_INFO && self.players.len() > 1;
+        let own = UI_INFOS.contains(&kind) && self.players.len() > 1;
         own.then(|| self.players.values().find(|p| p.ship == ship))?
             .map(|p| p.id)
     }

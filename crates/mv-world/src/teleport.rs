@@ -442,7 +442,7 @@ impl World {
             || s.look.label == LABEL_PIRATE
             || matches!(s.ai.standing, 6..=8)
             || s.ai.script_absolute != 0
-            || (!player && self.script_of(s.id).is_some())
+            || self.script_bound(s)
             || s.gear
                 .artifacts
                 .iter()
@@ -513,7 +513,7 @@ impl World {
         let free = self.ships.in_star(star).any(|x| {
             x.look.label == LABEL_PIRATE
                 && crate::targets::in_space(x)
-                && self.script_of(x.id).is_none()
+                && !self.script_bound(x)
                 && matches!(x.order.kind, OrderKind::None | OrderKind::Fly)
         });
         let key = match (taken, free) {
@@ -554,7 +554,8 @@ impl World {
     /// ≤ 40 есть коалиционный корабль с прыжком в коалиционную звезду (путь ≥ 2 суток).
     fn cb_cycle_ok(&self, s: &Ship) -> bool {
         let trip = &self.rules.balance.base_trip;
-        let free_of_script = |x: &Ship| x.ai.script_absolute == 0 && self.script_of(x.id).is_none();
+        // Мешает любая привязка и замок приказов; записи игрока в группах скриптов — не привязка.
+        let free_of_script = |x: &Ship| x.ai.script_absolute == 0 && !self.script_bound(x);
         let here = |x: &&Ship| x.star == s.star && !x.hyper;
         if self.ships.in_star(s.star).any(|x| x.ai.kidnapped) {
             return false;

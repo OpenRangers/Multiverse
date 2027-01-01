@@ -31,7 +31,8 @@ type Said = BTreeMap<(String, String), Value>;
 /// Ответ игрока, пока он исполняется. Ответ считает цену и ставит реплику, следующий ответ по этой цене
 /// платит: `cost` у мода одна, и двое продавцов кристаллов `ShuBounty` получили оба по цене второго. Поэтому переменная, которую ответ записал, не читая прежнего значения, до следующего ответа
 /// этого игрока — его; остальные видят последнее записанное, как раньше. Переменная, которую ответ сперва прочёл
-/// (счётчик `CisCount = CisCount + 1`), — общая.
+/// (счётчик `CisCount = CisCount + 1`), — общая. Общий и счётчик, который код сбрасывает только по условию: `EvoAmmoBox`
+/// обнуляет купленные контейнеры «1 января», и покупка гостя возвращала прежний счёт поверх покупки хозяина.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TalkStep {
     me: ShipId,
@@ -41,6 +42,8 @@ pub(crate) struct TalkStep {
     shared: Said,
     mine: BTreeSet<(String, String)>,
     written: BTreeSet<(String, String)>,
+    /// Общее, которое ответ поменял: показанное другим по нему устарело ([`World::talk_outdated`]).
+    changed: BTreeSet<(String, String)>,
 }
 
 /// Переменные, которые присваивает третий блок `third`, — и сам, и через функции скрипта из `init`; по имени.
@@ -166,9 +169,44 @@ pub(crate) struct Touches {
     /// Записаны раньше, чем прочитаны: прежнее значение коду не нужно.
     pub fresh: BTreeSet<String>,
     pub written: BTreeSet<String>,
+    /// Прочитаны, пока записаны только в одной из веток: прежнее значение ещё нужно.
+    weak: BTreeSet<String>,
+    /// Меняются от самих себя (`x = x + 1`) раньше всякой другой записи.
+    counted: BTreeSet<String>,
+    /// Записаны заново при всяком исполнении.
+    always: BTreeSet<String>,
+    /// Массивы, которые код меняет на месте.
+    mutated: BTreeSet<String>,
     read: BTreeSet<String>,
     writes_money: bool,
     takes_storage: bool,
+}
+
+impl Touches {
+    /// Прежнее значение коду не нужно. `counters` — счётчики скрипта ([`counters`]).
+    fn draft(&self, n: &str, counters: &BTreeSet<String>) -> bool {
+        self.fresh.contains(n) && !(self.weak.contains(n) && counters.contains(n))
+    }
+
+    /// Общее, которое код может поменять.
+    fn shared<'a>(&'a self, counters: &'a BTreeSet<String>) -> impl Iterator<Item = &'a String> {
+        (self.written.union(&self.mutated)).filter(|n| !self.draft(n, counters))
+    }
+}
+
+/// Счётчики скрипта: переменные, которые хоть один блок `blocks` меняет от них самих и ни один не пишет заново без
+/// условия. Вторые — номер страницы, временное число: они свои у каждого.
+pub(crate) fn counters<'a>(
+    blocks: impl Iterator<Item = &'a Vec<Stmt>>,
+    init: &[Stmt],
+) -> BTreeSet<String> {
+    let (mut counted, mut always) = (BTreeSet::new(), BTreeSet::new());
+    for t in blocks.map(|b| touches(b, init)) {
+        counted.extend(t.counted);
+        always.extend(t.always);
+    }
+    counted.retain(|n| !always.contains(n));
+    counted
 }
 
 /// Упоминания переменных в коде `code`, вместе с функциями скрипта, которые он зовёт (`init` — где они объявлены).
@@ -182,8 +220,10 @@ pub(crate) fn touches(code: &[Stmt], init: &[Stmt]) -> Touches {
         out: Touches::default(),
         own: Vec::new(),
         calls: Vec::new(),
+        sure: BTreeSet::new(),
     };
     code.iter().for_each(|s| w.stmt(s));
+    w.out.always = w.sure.intersection(&w.out.fresh).cloned().collect();
     w.out
 }
 
@@ -194,6 +234,26 @@ struct Walk<'a> {
     own: Vec<BTreeSet<String>>,
     /// Функции на пути вызова — рекурсия дальше не идёт.
     calls: Vec<String>,
+    /// Записаны к этому месту в любой ветке.
+    sure: BTreeSet<String>,
+}
+
+/// Код `s` дальше не идёт: последним действием — выход.
+fn leaves(s: &Stmt) -> bool {
+    match s {
+        Stmt::Exit | Stmt::Throw(_) | Stmt::Break | Stmt::Continue => true,
+        Stmt::Block(b) => b.iter().any(leaves),
+        _ => false,
+    }
+}
+
+/// Имя массива, в котором лежит `x`: `a`, `a[1]`, `a[1].b`.
+fn root(x: &Expr) -> Option<&str> {
+    match x {
+        Expr::Name(n) => Some(n),
+        Expr::Index(a, _) | Expr::Member(a, _) => root(a),
+        _ => None,
+    }
 }
 
 impl Walk<'_> {
@@ -213,6 +273,21 @@ impl Walk<'_> {
             self.out.fresh.insert(n.into());
         }
         self.out.written.insert(n.into());
+        self.sure.insert(n.into());
+    }
+
+    /// Массив, лежащий под `x`, меняется на месте.
+    fn mutate(&mut self, x: &Expr) {
+        if let Some(n) = root(x).filter(|n| !self.mine(n)) {
+            self.out.mutated.insert(n.into());
+        }
+    }
+
+    /// Код, который может и не исполниться.
+    fn maybe(&mut self, run: impl FnOnce(&mut Self)) {
+        let sure = self.sure.clone();
+        run(self);
+        self.sure = sure;
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -229,20 +304,34 @@ impl Walk<'_> {
             Stmt::Block(b) => b.iter().for_each(|s| self.stmt(s)),
             Stmt::If(x, a, b) => {
                 self.expr(x);
+                let before = self.sure.clone();
                 self.stmt(a);
+                let yes = std::mem::replace(&mut self.sure, before);
                 b.iter().for_each(|s| self.stmt(s));
+                // Дальше код идёт только из ветки, которая не кончилась выходом.
+                if b.as_ref().is_some_and(|b| leaves(b)) {
+                    self.sure = yes;
+                } else if !leaves(a) {
+                    self.sure.retain(|n| yes.contains(n));
+                }
             }
             Stmt::While(x, a) => {
                 self.expr(x);
-                self.stmt(a);
+                self.maybe(|w| w.stmt(a));
             }
             Stmt::For(a, b, c, body) => {
                 a.iter().chain(b).for_each(|x| self.expr(x));
-                self.stmt(body);
-                c.iter().for_each(|x| self.expr(x));
+                self.maybe(|w| {
+                    w.stmt(body);
+                    c.iter().for_each(|x| w.expr(x));
+                });
             }
             Stmt::Throw(x) => x.iter().for_each(|x| self.expr(x)),
-            Stmt::Catch(a, _, b) | Stmt::Finally(a, b) => {
+            Stmt::Catch(a, _, b) => {
+                self.maybe(|w| w.stmt(a));
+                self.maybe(|w| w.stmt(b));
+            }
+            Stmt::Finally(a, b) => {
                 self.stmt(a);
                 self.stmt(b);
             }
@@ -258,13 +347,25 @@ impl Walk<'_> {
     fn expr(&mut self, x: &Expr) {
         match x {
             Expr::Name(n) if !self.mine(n) => {
+                if self.out.fresh.contains(n) && !self.sure.contains(n) {
+                    self.out.weak.insert(n.clone());
+                }
                 self.out.read.insert(n.clone());
             }
             Expr::Assign(a, b) => {
+                let new = root(a).is_some_and(|n| !self.mine(n) && !self.seen(n));
                 self.expr(b);
                 match &**a {
-                    Expr::Name(n) => self.write(n),
-                    a => self.expr(a),
+                    Expr::Name(n) => {
+                        if new && self.out.read.contains(n) {
+                            self.out.counted.insert(n.clone());
+                        }
+                        self.write(n);
+                    }
+                    a => {
+                        self.mutate(a);
+                        self.expr(a);
+                    }
                 }
             }
             Expr::Unary(_, a) | Expr::Member(a, _) => self.expr(a),
@@ -278,6 +379,9 @@ impl Walk<'_> {
                     return self.expr(f);
                 };
                 let Some(d) = self.funcs.get(n).cloned() else {
+                    if n.starts_with("Array") && n != "ArrayDim" {
+                        args.first().into_iter().for_each(|a| self.mutate(a));
+                    }
                     self.out.writes_money |= n == "ShipMoney" && args.len() == 2;
                     self.out.takes_storage |= n == "GetItemFromStorage";
                     return;
@@ -515,31 +619,53 @@ impl World {
         });
     }
 
+    /// Общие переменные, которые код мода `code` может поменять за ответ игрока, с нынешними значениями. `None` — ответа
+    /// сейчас нет или код не мода.
+    pub(crate) fn step_before(
+        &self,
+        code: &[Stmt],
+        compiled: &crate::scripts::Compiled,
+        locals: &[mv_script::Var],
+    ) -> Option<(Touches, Vec<mv_script::Var>)> {
+        self.talk_step.as_ref().filter(|_| compiled.from_mod)?;
+        let t = touches(code, &compiled.init);
+        let was = (t.shared(&compiled.counters))
+            .filter_map(|n| locals.iter().find(|v| v.name == *n).cloned())
+            .collect();
+        Some((t, was))
+    }
+
     /// Код мода `file` прошёл во время ответа; `third` — это третий блок: его записи помнят сведения игрока.
     pub(crate) fn step_note(
         &mut self,
         file: &str,
-        code: &[Stmt],
-        compiled: &crate::scripts::Compiled,
+        counters: &BTreeSet<String>,
+        (t, was): (Touches, Vec<mv_script::Var>),
         third: bool,
     ) {
-        if !compiled.from_mod {
-            return;
-        }
         let own = crate::scripts::own::own_names(file);
-        let t = touches(code, &compiled.init);
-        let Some(step) = self.talk_step.as_mut() else {
+        let Some(mut step) = self.talk_step.take() else {
             return;
         };
         for n in t.written.iter().filter(|n| !own.contains(&n.as_str())) {
             let key = (file.to_string(), n.clone());
             if third {
                 step.mine.remove(&key);
-            } else if t.fresh.contains(n) {
+            } else if t.draft(n, counters) {
                 step.mine.insert(key.clone());
             }
             step.written.insert(key);
         }
+        for v in was.into_iter().filter(|v| !own.contains(&v.name.as_str())) {
+            let key = (file.to_string(), v.name);
+            if !step.mine.contains(&key)
+                && !third
+                && self.script_var(&key).is_some_and(|now| *now != v.value)
+            {
+                step.changed.insert(key);
+            }
+        }
+        self.talk_step = Some(step);
     }
 
     /// Ответ кончился: записанное для игрока — ему; своё, которого ответ не трогал, уступает место общему.
@@ -566,6 +692,52 @@ impl World {
             }
         }
         self.talk_views.entry(step.me).or_default().said = said;
+        if step.changed.is_empty() {
+            return;
+        }
+        for (id, p) in &self.players {
+            if p.ship != step.me && (p.station.as_ref()).is_some_and(|t| t.planet.is_none()) {
+                let old = self.talk_dirty.entry(*id).or_default();
+                old.extend(step.changed.iter().cloned());
+            }
+        }
+    }
+
+    /// Ответ `act` — сделка по общим данным мода, которые другой игрок поменял, пока этот читал показанное: список
+    /// хранилища `ExpRC` сдвинулся, и выдавался соседний микромодуль.
+    pub(super) fn talk_outdated(&self, player: PlayerId, act: &super::Act) -> bool {
+        use super::Act;
+        let Some(dirty) = self.talk_dirty.get(&player).filter(|d| !d.is_empty()) else {
+            return false;
+        };
+        let script = match act {
+            Act::Inject(i) => i.script,
+            Act::Script { script, .. } => *script,
+            _ => return false,
+        };
+        let Some(r) = self.ai.scripts.scripts.get(script) else {
+            return false;
+        };
+        let Some(c) = self.script_code.get(&r.file) else {
+            return false;
+        };
+        let code = match act {
+            Act::Inject(i) => i.dialog.and_then(|d| c.dialogs.get(d)),
+            Act::Script { answer, .. } => c.answer_choose.get(*answer as usize),
+            _ => None,
+        };
+        let Some(code) = code else {
+            return false;
+        };
+        let t = touches(code, &c.init);
+        let deal = t.writes_money || t.takes_storage || t.shared(&c.counters).next().is_some();
+        let mine = |key: &(String, String)| {
+            (self.talk_step.as_ref()).is_some_and(|s| s.said.contains_key(key))
+        };
+        deal && t.read.iter().any(|n| {
+            let key = (r.file.clone(), n.clone());
+            !t.draft(n, &c.counters) && dirty.contains(&key) && !mine(&key)
+        })
     }
 
     /// Код скрипта `file` не из третьего блока поменял `was` на `now` — перемена общая.

@@ -76,10 +76,10 @@ fn add_level_diff(it: &mut GearItem, a: &GearItem, b: &GearItem) {
         }
         44 => {
             it.speed = (i64::from(it.speed) + d(a.speed.into(), b.speed.into())) as i32;
-            it.jump = add_u8(it.jump, d(a.jump.into(), b.jump.into()));
+            it.jump = (it.jump_range() + b.jump_range() - a.jump_range()) as u8;
         }
         45 => it.radar = add_u16(it.radar, d(a.radar.into(), b.radar.into())),
-        46 => it.scanner = add_u8(it.scanner, d(a.scanner.into(), b.scanner.into())),
+        46 => it.scanner = (it.scan_level() + b.scan_level() - a.scan_level()) as u8,
         47 => it.droid = add_u8(it.droid, d(a.droid.into(), b.droid.into())),
         48 => {
             it.hook_power = add_u16(it.hook_power, d(a.hook_power.into(), b.hook_power.into()));
@@ -214,6 +214,16 @@ fn custom_of<'a>(w: &'a World, it: &GearItem) -> Option<&'a crate::custom_weapon
         .flatten()
 }
 
+/// Бонус `key` модулей предмета — особого, обычного и дополнительных с их числом, значения шаблонов как есть.
+fn modules_bonus(w: &World, it: &GearItem, key: &str) -> i64 {
+    let number = crate::speed::bonus_number(key);
+    let get = |m: &ModRef| i64::from(w.micro.bonus(m, key, number));
+    let one: i64 = it.special.iter().chain(&it.mm).map(get).sum();
+    let extra: i64 = it.extra.iter().map(|(m, n)| get(m) * i64::from(*n)).sum();
+    one + extra
+}
+
+/// Величина `k` предмета; у вида такой нет — `None`.
 pub(super) fn stat_of(w: &World, it: &GearItem, k: i64) -> Option<Value> {
     let int = |x: i64| Some(Value::Int(x.clamp(i32::MIN.into(), i32::MAX.into()) as i32));
     let custom = custom_of(w, it);
@@ -222,8 +232,12 @@ pub(super) fn stat_of(w: &World, it: &GearItem, k: i64) -> Option<Value> {
         (50..=68, 0) => int(it.dmg_max.into()),
         (50..=68, 1) => int(it.dmg_min.into()),
         (50..=68, 2) => int(it.range.into()),
-        // Класс урона — первая из меток «энергия», «осколки», «ракеты».
-        (50..=68, 3) => int((0..3).find(|b| marks & (1 << b) != 0).unwrap_or(0)),
+        // Класс урона — по меткам вида, без модулей: ракетный 2, иначе осколочный 1, иначе 0.
+        (50..=68, 3) => int(match crate::combat::marks_class(marks) {
+            1 => 2,
+            2 => 1,
+            _ => 0,
+        }),
         (50..=68, 4) => {
             let attacks = if it.kind == crate::custom_weapons::KIND {
                 custom.map_or(1, |cw| i64::from(cw.attacks))
@@ -233,15 +247,36 @@ pub(super) fn stat_of(w: &World, it: &GearItem, k: i64) -> Option<Value> {
                     .and_then(|v| v.parse::<u8>().ok())
                     .map_or(1, i64::from)
             };
-            int(attacks + i64::from(w.item_bonus(it, "bonAttacks")))
+            int((attacks + modules_bonus(w, it, "bonAttacks")).max(1))
         }
-        // У цепи (`Chain3`) выстрелов тоже три.
-        (50..=68, 5) => int(match (custom, w.rules.shop.guns.shot(it.kind)) {
-            (Some(cw), _) => cw.shots.into(),
-            (_, Some(Shot::Rocket(n) | Shot::Missile(n) | Shot::Chain(n))) => n.into(),
-            _ => 1,
-        }),
-        (50..=68, 6) => Some(Value::Dword(marks)),
+        // Число вида; у цепных и ракетных — с `bonShots` модулей, не меньше 1.
+        (50..=68, 5) => {
+            let shot = custom.map_or_else(
+                || w.rules.shop.guns.shot(it.kind),
+                |cw| Some(Shot::named(&cw.shot, cw.shots)),
+            );
+            let n = match (custom, shot) {
+                (Some(cw), _) => cw.shots.into(),
+                (_, Some(Shot::Rocket(n) | Shot::Missile(n) | Shot::Chain(n))) => n.into(),
+                _ => 1,
+            };
+            int(match shot {
+                Some(Shot::Rocket(_) | Shot::Missile(_) | Shot::Chain(_)) => {
+                    (n + modules_bonus(w, it, "bonShots")).max(1)
+                }
+                _ => n,
+            })
+        }
+        // Метки вида и всех модулей предмета.
+        (50..=68, 6) => {
+            let mods: Vec<&str> = crate::custom_weapons::gun_modules(it)
+                .filter_map(|m| w.template(m))
+                .map(|t| t.mods.as_str())
+                .collect();
+            let all =
+                crate::combat_events::weapon_marks(&w.rules.shop.guns, it.kind, &mods.join(","));
+            Some(Value::Dword(marks | all))
+        }
         // Броня предмета, а не прочность.
         (HULL, 0) => int(it.armor.into()),
         (HULL, 1..=8) => {
@@ -257,9 +292,10 @@ pub(super) fn stat_of(w: &World, it: &GearItem, k: i64) -> Option<Value> {
         (43 | 72, 0) => int(it.cap.into()),
         (43 | 72, 1) => int(it.fuel.into()),
         (44, 0) => int(it.speed.into()),
-        (44, 1) => int(it.jump.into()),
+        // Прыжок и сканер — байт со знаком.
+        (44, 1) => int(it.jump_range().into()),
         (45, _) => int(it.radar.into()),
-        (46, _) => int(it.scanner.into()),
+        (46, _) => int(it.scan_level().into()),
         (47, _) => int(it.droid.into()),
         (48, 0) => int(it.hook_power.into()),
         (48, 1) => int(it.hook_range.into()),
@@ -274,30 +310,28 @@ pub(super) fn stat_of(w: &World, it: &GearItem, k: i64) -> Option<Value> {
     }
 }
 
-/// Запись величины `k`: у орудия только 0…2, у корпуса при любом `k` — броня (младший байт
-/// со знаком); прочие величины не пересчитываются.
 fn set_stat(it: &mut GearItem, k: i64, v: &Value) {
-    let n = v.as_i64();
-    let i = |x: i64| x.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-    let u8v = n.clamp(0, 255) as u8;
-    let u16v = n.clamp(0, i64::from(u16::MAX)) as u16;
+    let n = mv_script::run::to_int(v);
+    let u8v = n as u8;
+    let u16v = n.clamp(0, i32::from(u16::MAX)) as u16;
+    let single = |x: f64| f64::from(x as f32);
     match (it.kind, k) {
-        (50..=68, 0) => it.dmg_max = i(n),
-        (50..=68, 1) => it.dmg_min = i(n),
+        (50..=68, 0) => it.dmg_max = n,
+        (50..=68, 1) => it.dmg_min = n,
         (50..=68, 2) => it.range = u16v,
         (HULL, _) => it.armor = i32::from(n as i8),
         (43 | 72, 0) => it.cap = u8v,
-        (43 | 72, 1) => it.fuel = n.clamp(0, i64::from(u32::MAX)) as u32,
-        (44, 0) => it.speed = i(n),
+        (43 | 72, 1) => it.fuel = n.max(0) as u32,
+        (44, 0) => it.speed = n,
         (44, 1) => it.jump = u8v,
         (45, _) => it.radar = u16v,
         (46, _) => it.scanner = u8v,
         (47, _) => it.droid = u8v,
         (48, 0) => it.hook_power = u16v,
         (48, 1) => it.hook_range = u16v,
-        (48, 2) => it.hook_min = v.as_f64(),
-        (48, 3) => it.hook_max = v.as_f64(),
-        (49, _) => it.defense = Some((100.0 - v.as_f64()) / 100.0),
+        (48, 2) => it.hook_min = single(v.as_f64()),
+        (48, 3) => it.hook_max = single(v.as_f64()),
+        (49, _) => it.defense = Some(single((100.0 - f64::from(n)) * 0.01)),
         (73, 0..=2) => {
             if let Some(s) = it.satellite.as_mut() {
                 s.speed[k as usize] = u8v;
@@ -443,16 +477,18 @@ impl Host<'_> {
                 let id = self.item_of(a.first());
                 let it = id.and_then(|id| self.item_any_mut(id)).cloned();
                 Ok(match (it, a.get(1)) {
+                    // Не предмет — пусто при любом «что», и при строке.
+                    (None, _) => Value::Empty,
                     (Some(it), Some(Value::Str(s))) if is_eq(it.kind) => {
                         Value::Str(stats_string(self.w, &it, s))
                     }
                     (Some(it), Some(Value::Str(s))) if it.kind > 7 => Value::Str(s.clone()),
                     (_, Some(Value::Str(_))) => Value::Str(String::new()),
-                    (Some(it), k) => {
-                        let k = k.map_or(0, Value::as_i64);
-                        stat_of(self.w, &it, k).unwrap_or(Value::Int(0))
+                    // «Что» не задано, а величин у вида нет — тоже пусто; неизвестная пара — 0.
+                    (Some(it), None) => stat_of(self.w, &it, 0).unwrap_or(Value::Empty),
+                    (Some(it), Some(k)) => {
+                        stat_of(self.w, &it, k.as_i64()).unwrap_or(Value::Int(0))
                     }
-                    (None, _) => Value::Int(0),
                 })
             }
             "SetEquipmentStats" => {
@@ -843,7 +879,8 @@ impl Host<'_> {
         Value::Int(old)
     }
 
-    /// `EquipmentImageName(x[, y])`.
+    /// `EquipmentImageName(x[, y])`: имя предмета и дрона — как записано, у обычных пустое; имя вида даёт только
+    /// число меньше 256.
     fn equipment_image_name(&mut self, a: &[Value]) -> String {
         match a.first() {
             Some(Value::Str(x)) if x == "GetImagePath" => {
@@ -862,11 +899,7 @@ impl Host<'_> {
                 else {
                     return String::new();
                 };
-                let old = if it.name.is_empty() {
-                    super::item_kind_name(it.kind).unwrap_or_default()
-                } else {
-                    it.name.clone()
-                };
+                let old = it.name.clone();
                 if let Some(y) = y {
                     it.name = y;
                     if matches!(it.kind, 8 | 9)
@@ -887,11 +920,7 @@ impl Host<'_> {
                 else {
                     return String::new();
                 };
-                let old = if it.name.is_empty() {
-                    super::item_kind_name(it.kind).unwrap_or_default()
-                } else {
-                    it.name.clone()
-                };
+                let old = it.name.clone();
                 if let Some(y) = y {
                     it.name = y;
                 }

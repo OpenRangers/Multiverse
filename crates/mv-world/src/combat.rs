@@ -171,10 +171,15 @@ pub struct CombatDay {
     pub ships: BTreeMap<ShipId, Ship>,
     /// Попадания по порядку.
     pub shots: Vec<Hit>,
+    /// Урон кораблям по порядку, кроме ударов астероидов: корабль и его прочность сразу после — пересчёт показателей
+    /// ([`World::refresh_combat_measures`]).
+    pub(crate) struck: Vec<(ShipId, i32)>,
     /// Погибшие и шаг гибели.
     pub dead: Vec<(ShipId, usize)>,
     /// Все, кто за сутки погиб, по порядку первой гибели — и те, кого потом оживило попадание с меткой `NonLethal`: выпавшее, награды и отношения той гибели остаются.
     pub(crate) fell: Vec<ShipId>,
+    /// Куски узлов, оставшиеся в трюме доминатора с запретом сброса: корабль и предмет.
+    pub(crate) kept_nodes: Vec<(ShipId, GearItem)>,
     /// Погибшие от попадания: только их гибель сразу пересчитывает сторону звезды.
     pub hit_dead: Vec<ShipId>,
     /// Погибшие от `DealDamageToShip` без предмета-источника: взрыв в плёнку пишет сам мод (`ShowEffect`), функция его не
@@ -761,6 +766,7 @@ impl World {
                 next += 1;
             }
             f.script_items_step(k);
+            f.passes.set(k + 1);
             if !still {
                 f.rocks.advance(k);
             }
@@ -846,7 +852,7 @@ impl World {
     fn rock_env(&self, star: &Star, steps: usize) -> DayEnv {
         DayEnv {
             steps,
-            diameter: self.map_diameter(star),
+            diameter: self.kept_diameter(star),
             sys_radius: star.sys_radius,
             planets: star
                 .planets
@@ -954,6 +960,12 @@ impl World {
             }
             let need = self.rules.balance.rank.need_points(s);
             copy_fight(s, c);
+            for (_, it) in day.kept_nodes.iter().filter(|(k, _)| k == id) {
+                let holds = |x: &Ship| x.gear.equipment.iter().any(|i| i.id == it.id);
+                if holds(c) && !holds(s) {
+                    s.gear.equipment.push(it.clone());
+                }
+            }
             if need > 0 && self.rules.balance.rank.can_promote(s) {
                 ready.push(*id);
             }
@@ -1132,7 +1144,7 @@ pub(crate) struct Fight<'a> {
     /// Точки предметов звезды (в начале суток и выпавших) — для разлёта.
     pub(crate) items: Vec<(f64, f64)>,
     /// Для предела кусков выброшенное входит в список только в п. 4.
-    /// Шаг выброса и первый шаг в жаре, если есть.
+    /// Шаг первого прохода разлёта и первый шаг в жаре, если есть.
     pub(crate) node_flights: Vec<(usize, Option<usize>)>,
     pub(crate) raw: std::cell::Cell<i32>,
     /// Итог последнего расчёта урона со знаком: поглощённое импульсными щитами — отрицательное.
@@ -1149,6 +1161,9 @@ pub(crate) struct Fight<'a> {
     planned: BTreeMap<(ShipId, u32), (u8, u32)>,
     /// Идущий шаг суток.
     pub(crate) step: std::cell::Cell<usize>,
+    /// Сколько проходов разлёта за сутки уже сделано: выброшенное раньше прохода своего шага попадает в
+    /// звезду на нём, позже — на следующем.
+    pub(crate) passes: std::cell::Cell<usize>,
     /// Радиус урона звезды.
     pub(crate) radius: f64,
     /// Звезда и её зерно как `u32` — для разлёта минералов.
@@ -1249,6 +1264,7 @@ impl<'a> Fight<'a> {
             ways: BTreeMap::new(),
             planned: BTreeMap::new(),
             step: std::cell::Cell::new(0),
+            passes: std::cell::Cell::new(0),
             radius,
             star,
             seed,
@@ -1311,6 +1327,7 @@ fn empty_star() -> Star {
         days_without_player: 0,
         days_without_birth: 0,
         presence: 0,
+        map_kept: None,
         missiles: Vec::new(),
     }
 }
@@ -1425,14 +1442,12 @@ impl Fight<'_> {
     /// шаге, которым корабль сел: попадания по севшему снижают его снова. Втягивание и подбор посадку отменяют.
     fn berth_engines(&mut self, k: usize) {
         for (&id, p) in self.plans.iter() {
-            let land = matches!(p.end, End::Land(_));
-            if !(land || matches!(p.end, End::Dock(_))) || self.dead.contains_key(&id) {
+            if !matches!(p.end, End::Land(_) | End::Dock(_)) || self.dead.contains_key(&id) {
                 continue;
             }
             let at = p.stop.min(p.nodes.len()).max(1);
             let (was, now) = (self.walked(id, k), self.walked(id, k + 1));
-            let held =
-                land && (now <= k || self.hooks.out.picked.iter().any(|(ship, _)| *ship == id));
+            let held = now <= k || self.hooks.out.picked.iter().any(|(ship, _)| *ship == id);
             if was >= at || now < at || held {
                 continue;
             }
@@ -2303,6 +2318,10 @@ impl Fight<'_> {
                 }
             }
             let ship = id;
+            if damage > 0 {
+                let hp = crate::targets::hull_hp(s).unwrap_or(0);
+                self.out.struck.push((id, hp));
+            }
             self.out.events.push((
                 k,
                 EventKind::StarHeat {
@@ -2997,6 +3016,7 @@ impl Fight<'_> {
             h.hp = 1;
             b.ai.rng = rng.0;
             self.rise(t);
+            self.out.struck.push((t, 1));
             return (0, false);
         }
         // Режим бессмертия — урон 0.
@@ -3050,6 +3070,7 @@ impl Fight<'_> {
             {
                 h.hp = 0;
             }
+            self.out.struck.push((t, 0));
             self.bury(t, k);
             if !self.out.hit_dead.contains(&t) {
                 self.out.hit_dead.push(t);
@@ -3144,6 +3165,8 @@ impl Fight<'_> {
         }
         // Состояния после износа.
         self.hit_effects(shooter, t, dmg, hit);
+        let left = self.hp(t);
+        self.out.struck.push((t, left));
         if hit.bits & mark::DRAIN != 0 {
             self.drain(shooter, dmg, k);
         }
@@ -3255,6 +3278,7 @@ impl Fight<'_> {
             if let Some(h) = s.gear.equipment.iter_mut().find(|i| i.kind == HULL) {
                 h.hp = 0;
             }
+            self.out.struck.push((id, 0));
             self.bury(id, k);
             self.clear_refs(id);
         }
@@ -3397,6 +3421,7 @@ impl Fight<'_> {
             .and_then(|s| s.gear.equipment.iter_mut().find(|i| i.kind == HULL))
         {
             h.hp = hp;
+            self.out.struck.push((id, hp));
         }
     }
 

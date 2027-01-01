@@ -367,7 +367,8 @@ impl Exporter<'_> {
                 .filter(|id| !a.planet_order.contains(id))
                 .copied(),
         );
-        let mut rules = [0u8; 44];
+        // Правила выключены — список пуст: в файле тогда не нули.
+        let mut rules = mv_world::newgame_start::RULES_OFF;
         for (d, s) in rules.iter_mut().zip(&a.rules) {
             *d = *s;
         }

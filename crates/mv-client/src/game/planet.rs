@@ -1,7 +1,8 @@
 //! Клиент на планете с рынком: вместо вида системы — экраны планеты из данных игры ([`PlanetUi`]), сделки уходят
 //! серверу командами `BuyGoods` / `SellGoods` (протокол 6).
 
-use super::{Action, Game, Screen};
+use super::hover::{Cover, Eye, Look, Seen, ShipCard, Under};
+use super::{Action, Game, Morning, Screen};
 use crate::gfx::{Draw, Gfx};
 use crate::screens::planet_ui::{PlanetUi, UiCmd};
 use crate::screens::trade_form;
@@ -40,6 +41,12 @@ fn ship_form_cmd(arcade: bool, ship: Option<u32>, mode: u8) -> Option<Cmd> {
         return None;
     }
     ship.map(|ship| Cmd::ShipForm { ship, mode })
+}
+
+/// Выехала ли панель действий экрана системы: «по готовности» она уезжает по концу хода. В непрерывных ходах
+/// плёнка идёт всё время, а готовым сервер называет и того, кто летит несколько суток, — панель не уезжает.
+fn action_panel_open(locked: bool, ready: bool, continuous: bool) -> bool {
+    !locked && (continuous || !ready)
 }
 
 impl Game {
@@ -606,7 +613,7 @@ impl Game {
                 UiCmd::RobotClose => self.send(Cmd::RobotClose),
                 UiCmd::QuestClose => self.send(Cmd::QuestClose),
                 UiCmd::UserNote { text, goods } => self.send(Cmd::UserNote { text, goods }),
-                UiCmd::Afterburner => self.afterburner_key(false),
+                UiCmd::Afterburner => self.afterburner_key(),
                 UiCmd::Bridge => self.bridge_key(),
                 UiCmd::BridgeClose => {
                     if self.bridge {
@@ -766,58 +773,45 @@ impl Game {
     pub(super) fn draw_hud(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>) -> bool {
         self.replay_tick();
         let now = self.clock().max(0) as u64;
-        // Корабль под мышью — его путь; иначе астероид — путь и карточка `InfoStd`, иначе звезда
-        // или планета; шары планет звезды.
-        // Что под курсором ищется при движении мыши, а не каждый кадр: корабль, прилетевший под неподвижный
-        // курсор, карточки не даёт. С зажатой правой кнопкой: в режиме приказов ищется всегда, на
-        // плёнке не ищется — прежняя карточка остаётся.
-        if self.drag.is_some() && (self.film_locks() || self.replay.is_some()) {
-            if let Some((at, _)) = &mut self.hover_seen {
-                *at = self.mouse;
-            }
-        } else if self.hover_seen.is_none_or(|(at, _)| at != self.mouse) || self.drag.is_some() {
-            let id = self.ship_under_now(gfx).map(|s| s.0.id);
-            self.hover_seen = Some((self.mouse, id));
-        }
         let hail = self.hail_open();
         let (mx, my) = self.mouse_at();
-        // Под окном-вопросом, сообщением и окнами скрипта карта мыши не видит: они модальные (снимок рядом с игрой, `HOLE`).
+        // На плёнке карточка стоит на месте, у значков напарников её нет; в непрерывных ходах плёнка — тот же режим приказов.
+        let film = self.film_now();
+        // Под окном-вопросом, сообщением и окнами скрипта карта мыши не видит: они модальные (снимок рядом с игрой, `HOLE`);
+        // под окном разговора — пока играют кольца.
         let blocked = (self.planet_ui.as_ref()).is_some_and(|u| u.message_shown())
+            || self.hud_under
+            || self.bug.modal()
             || hail
-                && self
-                    .planet_ui
-                    .as_ref()
-                    .is_none_or(|u| u.hail_blocks_hover(mx, my));
-        let partner = (!blocked && !hail && self.replay.is_none())
+                && (!self.rings.is_empty()
+                    || (self.planet_ui.as_ref()).is_none_or(|u| u.hail_blocks_hover(mx, my)));
+        let partner = (!blocked && !hail && !film)
             .then(|| self.planet_ui.as_ref()?.radar_partner(mx, my))
             .flatten();
-        let missile = if blocked || partner.is_some() {
-            None
+        let look = if blocked {
+            self.hover.block();
+            Look::Hide
         } else {
-            self.missile_card(gfx)
+            self.hover_look(gfx, film)
         };
-        let ship_under = if let Some((id, _)) = partner {
-            Some(id)
-        } else if blocked || missile.is_some() {
-            None
-        } else {
-            self.hover_ship_id(gfx)
-        };
-        let free = !blocked && missile.is_none() && ship_under.is_none();
-        let item = free.then(|| self.item_under(gfx)).flatten();
-        let ast = (free && item.is_none())
-            .then(|| self.asteroid_under(gfx))
-            .flatten();
-        let ground = (free && item.is_none() && ast.is_none())
-            .then(|| self.hover_space(gfx))
-            .flatten();
+        // Карточка напарника сменяет прежнюю: со значка на пустую панель та не возвращается.
+        if partner.is_some() {
+            self.hover.under = None;
+        }
+        let under = self.hover.under;
+        let ship_under = partner.map(|p| p.0).or(match under {
+            Some(Under::Ship(id)) => Some(id),
+            _ => None,
+        });
+        // Дальность — у надетого исправного радара (вид 45), строка карточки `Radius`; в повторе — записанная с плёнкой, масштаб — по записанной звезде.
+        let range = self
+            .replay
+            .as_ref()
+            .map_or_else(|| self.radar_range(), |r| r.range);
         // Звезда, у которой стоит Террон, — его карточка. Пути у него нет.
-        let terron = matches!(
-            ground,
-            Some(crate::screens::planet_ui::SpaceCard::Star { .. })
-        )
-        .then(|| self.star_terron().map(|t| t.id))
-        .flatten();
+        let terron = (under == Some(Under::Star))
+            .then(|| self.star_terron().map(|t| t.id))
+            .flatten();
         {
             use super::paths::PathHover;
             let hover = if let Some(id) = ship_under {
@@ -828,70 +822,34 @@ impl Game {
                 } else {
                     PathHover::Ship(id)
                 }
-            } else if let Some(a) = &ast {
-                PathHover::Asteroid(a.0)
             } else {
-                match &ground {
-                    Some(crate::screens::planet_ui::SpaceCard::Star { .. }) => PathHover::Empty,
-                    None if missile.is_none() && item.is_none() => PathHover::Empty,
+                match under {
+                    Some(Under::Rock(id)) => PathHover::Asteroid(id),
+                    None | Some(Under::Star) => PathHover::Empty,
                     _ => PathHover::Other,
                 }
             };
             self.paths_tick(hover);
         }
-        let show_missile = missile.is_some();
-        let space = if show_missile {
-            missile
-        } else if blocked || ship_under.is_some() || terron.is_some() {
-            None
-        } else if let Some((info, at, size, far)) = item {
-            let star = self.star.as_ref().map(|s| s.id);
-            star.map(|star| crate::screens::planet_ui::SpaceCard::Item {
-                star,
-                at,
-                size,
-                info: Box::new(info),
-                far,
-            })
-        } else if let Some((aid, at, size, pos)) = ast {
-            let star = self.star.as_ref().map(|s| s.id);
-            // Картинка карточки — кадр `.gai` астероида с номером = id.
-            let pic = self
-                .star
-                .as_ref()
-                .and_then(|s| s.asteroids.iter().find(|a| a.id == aid))
-                .and_then(|a| {
-                    let path = self
-                        .db
-                        .as_ref()
-                        .and_then(|d| d.image_path(&a.graph))
-                        .or_else(|| {
-                            a.graph
-                                .strip_prefix("Asteroid.")
-                                .map(|k| format!("DATA/Asteroid/{k}.gai"))
-                        })?;
-                    Some((format!("file:{path}"), a.id))
-                });
-            self.asteroid_card(pos)
-                .zip(star)
-                .map(
-                    |((name, text), star)| crate::screens::planet_ui::SpaceCard::Std {
-                        star,
-                        at,
-                        size,
-                        name,
-                        text,
-                        pic,
-                    },
-                )
-        } else {
-            ground
+        // Открыт разговор: над окном и пока окно въезжает или текст выезжает — подсказок карты нет; наведение на объект карты вне окна — через 100 мс его подсказка, как в космосе.
+        let (card, space) = match under {
+            _ if partner.is_some() => (self.partner_card(gfx, partner), None),
+            Some(u) if film => self.film_card(gfx, range, u, look == Look::Find),
+            Some(u) => self.card_of(gfx, range, u, false),
+            None => {
+                self.hover.shown = None;
+                (None, None)
+            }
         };
+        let morning = self.morning().filter(|_| film).map(|m| m.info.clone());
         let objs = match &space {
             Some(
                 crate::screens::planet_ui::SpaceCard::Star { star, .. }
                 | crate::screens::planet_ui::SpaceCard::Planet { star, .. },
-            ) => Self::star_planets(&self.stars, *star),
+            ) => match &morning {
+                Some(m) if m.id == *star => Self::star_planets(std::slice::from_ref(m), *star),
+                _ => Self::star_planets(&self.stars, *star),
+            },
             _ => vec![],
         };
         // Своя цель на карте.
@@ -913,11 +871,6 @@ impl Game {
         let (money, debt, free) =
             (self.me.as_ref()).map_or((0, 0, 0), |m| (m.money, m.debt, m.free_space));
         // Радар: планеты и корабли звезды игрока по точкам плёнки.
-        // Дальность — у надетого исправного радара (вид 45), строка карточки `Radius`; в повторе — записанная с плёнкой, масштаб — по записанной звезде.
-        let range = self
-            .replay
-            .as_ref()
-            .map_or_else(|| self.radar_range(), |r| r.range);
         let (sw, sh) = gfx.size();
         let view = (self.camera.x, self.camera.y, sw / self.zoom, sh / self.zoom);
         if let Some(star) = &self.star {
@@ -936,7 +889,9 @@ impl Game {
             }
         }
         let radar = self.star.as_ref().map(|star| {
-            let (planets, ships) = self.poses();
+            let (planets, mut ships) = self.poses();
+            // Очередь та же, что на сцене, но здесь поверх — появившийся позже.
+            self.stage.ships.sort(&mut ships, |p| p.id);
             use crate::screens::radar::{Icon, in_range, map_icon, planet_icon};
             let main = self.db.as_ref().map(|d| &d.cfg.main);
             let map = |graph: &str| main.and_then(|m| map_icon(m, graph)).map(|(img, _)| img);
@@ -963,7 +918,7 @@ impl Game {
                     Some(at(image.clone()?, p.x, p.y))
                 })
                 .collect();
-            // Снизу вверх: астероиды, корабли и станции по списку, контейнеры, дыры.
+            // Снизу вверх: астероиды, корабли и станции, контейнеры, дыры.
             let mut objects: Vec<Icon> = Vec::new();
             let frame = self.frame();
             if let Some(f) = self.film.as_ref() {
@@ -982,10 +937,11 @@ impl Game {
                 );
             }
             objects.extend(ship_icons);
+            let mut items: Vec<_> = self.scene.items.iter().collect();
+            self.stage.items.sort(&mut items, |i| i.id);
             objects.extend(
-                self.scene
-                    .items
-                    .iter()
+                items
+                    .into_iter()
                     .filter(|i| self.item_shown(i) && near(i.x, i.y))
                     .map(|i| {
                         // Блок `Data.SE.Item.<first>`, если он есть, иначе `<block>` (как картинка предмета).
@@ -1044,14 +1000,13 @@ impl Game {
                     .map(|p| (p.x, p.y))
                     .collect()
             });
-            let sizes: Vec<(f32, i32)> = star.planets.iter().map(|p| (p.r, p.draw_r())).collect();
             crate::screens::radar::RadarView {
                 partners: if self.replay.is_none() {
                     star.partners.clone()
                 } else {
                     Vec::new()
                 },
-                diameter: crate::screens::radar::diameter(&sizes, 5000.0),
+                diameter: 2.0 * crate::game::system_radius(star),
                 planets: planets.iter().map(|p| (p.x, p.y)).collect(),
                 paths: self.radar_paths(),
                 forward: planets
@@ -1100,11 +1055,15 @@ impl Game {
             messages: self.me.as_ref().map_or(&[][..], |m| &m.messages),
             player: &self.name,
             stars: &self.stars,
+            film_star: morning.as_ref(),
             planet_pics: &planet_pics,
             weapons: &weapons,
             weapons_open: self.weapons_open,
-            // Непрерывные ходы: плёнка идёт всё время — панель действий не уезжает.
-            panel_open: !self.film_locks() && self.replay.is_none() && !self.ready_sent,
+            panel_open: action_panel_open(
+                self.film_locks() || self.replay.is_some(),
+                self.ready_sent,
+                self.flow.on,
+            ),
             under: self.hud_under,
             turn_held: self.turn_held(),
             galaxy: self.screen == Screen::Map && self.galaxy_shown(),
@@ -1114,18 +1073,9 @@ impl Game {
             scan_ok: self.scan_ready(),
             talk_ok: self.radar_ok(),
         };
-        // Открыт разговор: над окном и пока окно въезжает или текст выезжает — подсказок карты нет; наведение на объект карты вне окна — через 100 мс его подсказка, как в космосе.
-        let card = if blocked || show_missile {
-            None
-        } else if terron.is_some() {
-            self.terron_card(gfx, range)
-        } else {
-            self.hover_card(gfx, range, partner)
-        };
         let hint = (self.me.as_ref())
             .and_then(|m| m.custom_target.as_ref())
             .and_then(|t| t.hint.clone());
-        let film_card = self.film_locks() || self.replay.is_some();
         let Some(ui) = self.planet_ui.as_mut() else {
             return false;
         };
@@ -1150,7 +1100,7 @@ impl Game {
             (None, None, None)
         };
         // На плёнке дня и в повторе событий карточек нет, кроме Террона у звезды.
-        if film_card && terron.is_none() {
+        if film && terron.is_none() {
             ui.card_shown(key);
         } else if self.card_hold != Some(self.mouse) {
             self.card_hold = None;
@@ -1216,13 +1166,16 @@ impl Game {
     /// выигрывает у звезды; звезда — круг радиуса системы (протокол 26). Карточка `InfoPlanet` — у планеты расы или
     /// пиратов, не главной пиратской, в звезде без особой фракции; прочие — `InfoStd` (протокол 28).
     pub(super) fn hover_space(&self, gfx: &Gfx) -> Option<crate::screens::planet_ui::SpaceCard> {
-        use crate::screens::planet_ui::SpaceCard;
+        self.ground_card(gfx, self.ground_under(gfx)?, false)
+    }
+
+    /// Планета, звезда или дыра под мышью.
+    fn ground_under(&self, gfx: &Gfx) -> Option<Under> {
         // Под окном отчёта об ошибке карточек нет.
         if self.screen != Screen::System || self.planet_active() || self.bug.modal() {
             return None;
         }
         let star = self.star.as_ref()?;
-        let info = self.stars.iter().find(|s| s.id == star.id)?;
         let (wx, wy) = self.to_world(gfx, self.mouse.0, self.mouse.1);
         let (planets, _) = self.poses();
         for p in &planets {
@@ -1230,39 +1183,67 @@ impl Game {
                 continue;
             };
             let r = pi.size as f32;
-            if (wx - p.x).powi(2) + (wy - p.y).powi(2) >= r * r {
-                continue;
+            if (wx - p.x).powi(2) + (wy - p.y).powi(2) < r * r {
+                return Some(Under::Planet(p.id));
             }
-            let o = info.objects.iter().find(|o| o.id == p.id)?;
-            let card = matches!(
-                o.kind,
-                mv_proto::StarObjectKind::Planet {
-                    owner: Some(_),
-                    main_pirate: false,
-                    ..
-                }
-            ) && !info.faction;
-            // Рамка отстоит от шара на 5 точек.
-            // Для попадания мыши остаётся радиус самой планеты.
-            let side = ((r + 5.0) * 2.0 * self.zoom) as i32;
-            return Some(SpaceCard::Planet {
-                star: star.id,
-                planet: p.id,
-                at: self.card_center(gfx, p.x, p.y),
-                size: (side, side),
-                std: !card,
-            });
         }
         let r = star.radius;
         if r > 0.0 && wx * wx + wy * wy < r * r {
-            return Some(SpaceCard::Star {
-                star: star.id,
-                at: self.card_center(gfx, 0.0, 0.0),
-                film: self.film_locks() || self.replay.is_some(),
-            });
+            return Some(Under::Star);
         }
+        self.hole_under(wx, wy).map(|h| Under::Hole(h.id))
+    }
+
+    /// Карточка планеты, звезды или дыры; на плёнке (`film`) — по сведениям начала суток.
+    fn ground_card(
+        &self,
+        gfx: &Gfx,
+        under: Under,
+        film: bool,
+    ) -> Option<crate::screens::planet_ui::SpaceCard> {
+        use crate::screens::planet_ui::SpaceCard;
+        let star = self.star.as_ref()?;
+        let hole = match under {
+            Under::Planet(id) => {
+                let (planets, _) = self.poses();
+                let p = planets.iter().find(|p| p.id == id)?;
+                let r = star.planets.iter().find(|q| q.id == id)?.size as f32;
+                let morning = self.morning().filter(|_| film).map(|m| &m.info);
+                let info = morning.or_else(|| self.stars.iter().find(|s| s.id == star.id))?;
+                let o = info.objects.iter().find(|o| o.id == id)?;
+                // На плёнке `InfoPlanet` — только без особой фракции и у самой планеты.
+                let own = matches!(
+                    &o.kind,
+                    mv_proto::StarObjectKind::Planet {
+                        owner: Some(_),
+                        main_pirate: false,
+                        faction,
+                        ..
+                    } if !film || faction.is_empty()
+                );
+                // Рамка отстоит от шара на 5 точек.
+                // Для попадания мыши остаётся радиус самой планеты.
+                let side = ((r + 5.0) * 2.0 * self.zoom) as i32;
+                return Some(SpaceCard::Planet {
+                    star: star.id,
+                    planet: id,
+                    at: self.card_center(gfx, p.x, p.y),
+                    size: (side, side),
+                    std: !own || info.faction,
+                });
+            }
+            Under::Star => {
+                return Some(SpaceCard::Star {
+                    star: star.id,
+                    at: self.card_center(gfx, 0.0, 0.0),
+                    film: self.film_locks() || self.replay.is_some(),
+                });
+            }
+            Under::Hole(id) => id,
+            _ => return None,
+        };
         // Запрет прыжка влияет на приказ, но не на подсказку.
-        let h = self.hole_under(wx, wy)?;
+        let h = star.holes.iter().find(|h| h.id == hole)?;
         let graph = super::hole_graph(h);
         let ui = self.planet_ui.as_ref()?;
         let (name, text) = hole_labels(self.db.as_ref().map(|d| &d.cfg.main), graph, &|key| {
@@ -1287,13 +1268,10 @@ impl Game {
         })
     }
 
-    /// Карточка снаряда и проверка цели по одной и той же маске.
-    fn missile_card(&self, gfx: &Gfx) -> Option<crate::screens::planet_ui::SpaceCard> {
-        if self.screen != Screen::System || self.planet_active() || self.bug.modal() {
-            return None;
-        }
-        let (wx, wy) = self.to_world(gfx, self.mouse.0, self.mouse.1);
-        let (m, p) = self.missile_under(wx, wy)?;
+    /// Карточка снаряда `id`.
+    fn missile_card(&self, gfx: &Gfx, id: u32) -> Option<crate::screens::planet_ui::SpaceCard> {
+        let m = (self.film.as_ref()?.missiles.iter()).find(|m| m.id == id)?;
+        let p = self.missile_pose(m)?;
         let ui = self.planet_ui.as_ref()?;
         let star = self.star.as_ref()?;
         let code = m.graph_code();
@@ -1362,38 +1340,182 @@ impl Game {
         })
     }
 
-    /// Корабль или станция под мышью в виде системы: первый под мышью по маске кадра; точка на экране и
-    /// половина размера.
-    fn ship_under(&self, gfx: &Gfx) -> Option<(&mv_proto::ShipInfo, (f32, f32), f32)> {
-        let Some((_, id)) = self.hover_seen.filter(|(at, _)| *at == self.mouse) else {
-            return self.ship_under_now(gfx);
-        };
-        let id = id?;
-        if self.screen != Screen::System || self.planet_active() {
+    fn under_now(&self, gfx: &Gfx) -> Option<Under> {
+        if self.screen != Screen::System || self.planet_active() || self.bug.modal() {
             return None;
         }
-        let star = self.star.as_ref()?;
-        let (_, ships) = self.poses();
-        let s = star.ships.iter().find(|s| s.id == id)?;
-        let p = ships.iter().find(|q| q.id == id)?;
-        let (sx, sy) = self.to_screen(gfx, p.x, p.y);
-        Some((s, (sx, sy), (s.size as f32 * self.zoom / 2.0).max(8.0)))
+        let (wx, wy) = self.to_world(gfx, self.mouse.0, self.mouse.1);
+        if let Some((m, _)) = self.missile_under(wx, wy) {
+            return Some(Under::Missile(m.id));
+        }
+        self.ship_under_now(gfx)
+            .map(Under::Ship)
+            .or_else(|| self.item_under(gfx).map(Under::Item))
+            .or_else(|| self.asteroid_under().map(Under::Rock))
+            .or_else(|| self.ground_under(gfx))
     }
 
-    fn ship_under_now(&self, gfx: &Gfx) -> Option<(&mv_proto::ShipInfo, (f32, f32), f32)> {
+    /// Кадр наведения ([`Hover::look`]): искать ли под мышью и что нашлось.
+    fn hover_look(&mut self, gfx: &Gfx, film: bool) -> Look {
+        let (x, y) = self.mouse_at();
+        let strip = self.on_scroll_strip(gfx);
+        let hail = self.hail_open();
+        let cover = match self.planet_ui.as_mut() {
+            Some(ui) if !hail => {
+                // Сперва радар, напарники и сообщения: сами они тоже картинки и кнопки.
+                if ui.hover_passes(x, y) {
+                    Cover::Pass
+                } else if strip || ui.hud_covers() {
+                    Cover::Shut
+                } else {
+                    Cover::Open
+                }
+            }
+            _ => Cover::Open,
+        };
+        let look = self.hover.look(Eye {
+            frame: self.frame_no,
+            film,
+            from: self.play_from,
+            mouse: self.mouse,
+            drag: self.drag.is_some(),
+            arrow: self.arrows.contains(&true),
+            cover,
+            messages: (self.me.as_ref())
+                .is_some_and(|m| !m.messages.is_empty() || !m.quests.is_empty()),
+        });
+        match look {
+            // Корабля под мышью больше нет (сел, перестал быть) — в приказах нет и карточки.
+            Look::Keep => {
+                if !film
+                    && let Some(Under::Ship(id)) = self.hover.under
+                    && !self.poses().1.iter().any(|p| p.id == id)
+                {
+                    self.hover.under = None;
+                }
+            }
+            Look::Hide => self.hover.under = None,
+            Look::Find => {
+                let under = self.under_now(gfx);
+                self.hover.found(under);
+            }
+        }
+        look
+    }
+
+    /// Карточка объекта: корабля (и Террона «у звезды») или прочая. На плёнке (`film`) у того, чего в начале суток не
+    /// было, её нет.
+    pub(super) fn card_of(
+        &self,
+        gfx: &Gfx,
+        range: f32,
+        under: Under,
+        film: bool,
+    ) -> (
+        Option<ShipCard>,
+        Option<crate::screens::planet_ui::SpaceCard>,
+    ) {
+        use crate::screens::planet_ui::SpaceCard;
+        let star = self.star.as_ref().map_or(0, |s| s.id);
+        let space = match under {
+            Under::Ship(id) => return (self.hover_card(gfx, range, id, film), None),
+            Under::Star if self.star_terron().is_some() => {
+                return (self.terron_card(gfx, range), None);
+            }
+            Under::Missile(id) if film && self.fx.fresh.contains(&id) => None,
+            Under::Missile(id) => self.missile_card(gfx, id),
+            Under::Item(id) => {
+                (self.item_card(gfx, id, film)).map(|(info, at, size, far)| SpaceCard::Item {
+                    star,
+                    at,
+                    size,
+                    info: Box::new(info),
+                    far,
+                    film,
+                })
+            }
+            Under::Rock(id) => (self.asteroid_spot(gfx, id)).and_then(|(at, size, pos)| {
+                // Картинка карточки — кадр `.gai` астероида с номером = id.
+                let pic = (self.star.as_ref())
+                    .and_then(|s| s.asteroids.iter().find(|a| a.id == id))
+                    .and_then(|a| {
+                        let known = self.db.as_ref().and_then(|d| d.image_path(&a.graph));
+                        let path = known.or_else(|| {
+                            let k = a.graph.strip_prefix("Asteroid.")?;
+                            Some(format!("DATA/Asteroid/{k}.gai"))
+                        })?;
+                        Some((format!("file:{path}"), a.id))
+                    });
+                let (name, text) = self.asteroid_card(pos)?;
+                Some(SpaceCard::Std {
+                    star,
+                    at,
+                    size,
+                    name,
+                    text,
+                    pic,
+                })
+            }),
+            Under::Planet(_) | Under::Star | Under::Hole(_) => self.ground_card(gfx, under, film),
+        };
+        (None, space)
+    }
+
+    /// Карточка плёнки: строится при поиске (`found`), дальше стоит на месте. Имя астероида приходит от сервера — до ответа
+    /// карточка ждёт.
+    fn film_card(
+        &mut self,
+        gfx: &Gfx,
+        range: f32,
+        under: Under,
+        found: bool,
+    ) -> (
+        Option<ShipCard>,
+        Option<crate::screens::planet_ui::SpaceCard>,
+    ) {
+        let waits = matches!(under, Under::Rock(_));
+        if found
+            || (self.hover.shown.as_ref()).is_none_or(|s| s.under != under || waits && s.empty())
+        {
+            let (card, space) = self.card_of(gfx, range, under, true);
+            self.hover.show(Seen {
+                under,
+                from: self.play_from,
+                card,
+                space,
+            });
+        }
+        let seen = self.hover.shown.clone();
+        seen.map_or((None, None), |s| (s.card, s.space))
+    }
+
+    fn ship_under_now(&self, gfx: &Gfx) -> Option<mv_proto::ShipId> {
         if self.screen != Screen::System || self.planet_active() {
             return None;
         }
         let (_, ships) = self.poses();
-        let s = self.ship_by_order(self.to_world(gfx, self.mouse.0, self.mouse.1), |s| {
-            ships.iter().any(|p| p.id == s.id)
-        })?;
-        let p = ships.iter().find(|p| p.id == s.id)?;
-        Some((
-            s,
-            self.to_screen(gfx, p.x, p.y),
-            (s.size as f32 * self.zoom / 2.0).max(8.0),
-        ))
+        let at = self.to_world(gfx, self.mouse.0, self.mouse.1);
+        self.ship_by_order(at, |s| ships.iter().any(|p| p.id == s.id))
+            .map(|s| s.id)
+    }
+
+    /// Сведения начала суток показанной плёнки.
+    pub(super) fn morning(&self) -> Option<&Morning> {
+        let f = self.film.as_ref()?;
+        (self.mornings.iter().rev()).find(|m| m.day == f.day && m.info.id == f.star)
+    }
+
+    /// Запомнить звезду `star`, какой она была до суток `day`: её строка карты и предметы.
+    pub(super) fn morning_push(&mut self, star: u32, day: u32) {
+        let Some(info) = self.stars.iter().find(|s| s.id == star).cloned() else {
+            return;
+        };
+        let here = self.star.as_ref().filter(|s| s.id == star);
+        let items = here.map(|s| s.items.clone()).unwrap_or_default();
+        self.mornings.push_back(Morning { day, info, items });
+        while self.mornings.len() > crate::screens::settings::live().film_days.max(1) {
+            self.mornings.pop_front();
+        }
     }
 
     /// Террон «у звезды», у которой стоит игрок: нынешние данные мира, и на плёнке дня — пусть в записи суток он
@@ -1408,15 +1530,7 @@ impl Game {
 
     /// Карточка Террона «у звезды» при наведении на неё: у центра звезды, объект 300×300; портрет — картинка звезды;
     /// дальше радара — `InfoStd` с портретом самого Террона.
-    fn terron_card(
-        &self,
-        gfx: &Gfx,
-        range: f32,
-    ) -> Option<(
-        crate::screens::infoship::Shown,
-        String,
-        Option<mv_proto::StarId>,
-    )> {
+    fn terron_card(&self, gfx: &Gfx, range: f32) -> Option<ShipCard> {
         let t = self.star_terron()?;
         let star = self.star.as_ref()?;
         let mut card = crate::screens::infoship::from_proto(t.card.as_ref()?);
@@ -1456,44 +1570,46 @@ impl Game {
 
     /// Номер корабля под мышью.
     pub(super) fn hover_ship_id(&self, gfx: &Gfx) -> Option<mv_proto::ShipId> {
-        self.ship_under(gfx).map(|s| s.0.id)
+        match self.hover.known(self.mouse) {
+            None | Some(Some(Under::Missile(_))) => self.ship_under_now(gfx),
+            Some(Some(Under::Ship(id))) => Some(id),
+            Some(_) => None,
+        }
     }
 
-    /// Корабль или станция под мышью в виде системы — карточка: данные, графика для портрета, центр и
-    /// размер на экране; данные — из `ShipInfo.card`.
-    fn hover_card(
+    /// Карточка напарника под мышью на полосе его значка — только в режиме приказов, нынешняя.
+    pub(super) fn partner_card(
         &self,
         gfx: &Gfx,
-        range: f32,
         partner: Option<(u32, crate::forms::Rect)>,
-    ) -> Option<(
-        crate::screens::infoship::Shown,
-        String,
-        Option<mv_proto::StarId>,
-    )> {
+    ) -> Option<ShipCard> {
         if self.bug.modal() {
             return None;
         }
+        let id = partner?.0;
+        let s = self.star.as_ref()?.ships.iter().find(|s| s.id == id)?;
+        let card = crate::screens::infoship::from_proto(s.card_at(false)?);
+        Some((
+            crate::screens::infoship::partner_at_center(card, gfx.size()),
+            s.graph.clone(),
+            None,
+        ))
+    }
+
+    /// Карточка корабля или станции `id`: данные, графика для портрета, центр и размер на экране;
+    /// данные — из `ShipInfo.card`, на плёнке дня (`film`) — на начало суток.
+    fn hover_card(&self, gfx: &Gfx, range: f32, id: u32, film: bool) -> Option<ShipCard> {
         let me = self.me.as_ref().map(|m| m.ship);
-        // Во время плёнки дня — сведения на начало суток.
-        let film = self.playing();
-        if let Some((id, _)) = partner {
-            let s = self.star.as_ref()?.ships.iter().find(|s| s.id == id)?;
-            let card = crate::screens::infoship::from_proto(s.card_at(film)?);
-            return Some((
-                crate::screens::infoship::partner_at_center(card, gfx.size()),
-                s.graph.clone(),
-                None,
-            ));
+        let s = self.star.as_ref()?.ships.iter().find(|s| s.id == id)?;
+        if film && s.newcomer {
+            return None;
         }
-        let (s, at, half) = self.ship_under(gfx)?;
+        let half = (s.size as f32 * self.zoom / 2.0).max(8.0);
         // Центр объекта для места карточки: `Round` положения (к чётному)
         // минус целый центр вида — не `Trunc`, как у рисования; свой корабль «в центре» бывает на середине ± 1.
         let ships = self.poses().1;
-        let pos = ships.iter().find(|q| q.id == s.id);
-        let at = pos.map_or((at.0 as i32, at.1 as i32), |p| {
-            self.card_center(gfx, p.x, p.y)
-        });
+        let pos = ships.iter().find(|q| q.id == s.id)?;
+        let at = self.card_center(gfx, pos.x, pos.y);
         let own = Some(s.id) == me;
         // Протокол 22: готовые значения сервера (скан и отношение — для этого игрока); без них — имя и корпус.
         let mut card = match s.card_at(film) {
@@ -1526,14 +1642,8 @@ impl Game {
             self.star
                 .as_ref()
                 .filter(|_| {
-                    pos.is_some_and(|p| {
-                        far_ship(
-                            own,
-                            self.my_pose(&ships).map(|q| (q.x, q.y)),
-                            range,
-                            (p.x, p.y),
-                        )
-                    })
+                    let mine = self.my_pose(&ships).map(|q| (q.x, q.y));
+                    far_ship(own, mine, range, (pos.x, pos.y))
                 })
                 .map(|star| star.id),
         ))
@@ -1626,10 +1736,10 @@ impl Game {
         if let Some(id) = self.hover_ship_id(gfx) {
             return Some(r::SHIP | id);
         }
-        if let Some((it, ..)) = self.item_under(gfx) {
-            return Some(r::ITEM | it.id);
+        if let Some(id) = self.item_under(gfx) {
+            return Some(r::ITEM | id);
         }
-        if let Some((id, ..)) = self.asteroid_under(gfx) {
+        if let Some(id) = self.asteroid_under() {
             return Some(r::ASTEROID | id);
         }
         match self.hover_space(gfx)? {

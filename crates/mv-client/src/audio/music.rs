@@ -31,6 +31,8 @@ fn phase(start: Instant, stop: Option<Instant>, now: Instant) -> f32 {
 
 struct Pending {
     path: String,
+    /// После загрузки сейва: гаснет с первой границы куска, просьба затихнуть уже была.
+    brief: bool,
     source: Receiver<Option<Stream>>,
     ready: Option<(Instant, Stream)>,
 }
@@ -80,6 +82,13 @@ impl Queue {
         self.fade_at.is_some() || self.cut_at.is_some() || self.next.is_some()
     }
 
+    /// Ждёт дорожка загрузки: игра уже считает её текущей и последней запущенной.
+    pub fn brief(&self) -> Option<&str> {
+        (self.next.as_ref())
+            .filter(|p| p.brief)
+            .map(|p| p.path.as_str())
+    }
+
     /// На экране системы бой не заменяет особую музыку скрипта.
     pub fn scripted(&self) -> bool {
         self.scripted && self.busy()
@@ -106,6 +115,9 @@ impl Queue {
     /// запрос заменяет ожидающий, но не переносит срок остановки.
     pub fn change(&mut self, vfs: &Vfs, path: Option<String>, now: Instant, scripted: bool) {
         self.request_stop(now, scripted);
+        if path.is_none() && self.brief().is_some() {
+            return;
+        }
         self.scripted = scripted && path.is_some();
         self.next = path.map(|path| {
             let (tx, source) = mpsc::sync_channel(1);
@@ -116,10 +128,19 @@ impl Queue {
             });
             Pending {
                 path,
+                brief: false,
                 source,
                 ready: None,
             }
         });
+    }
+
+    /// Дорожка загрузки: около 3 с — 1 с нарастания, 1 с на полной громкости, 1 с затухания.
+    pub fn change_brief(&mut self, vfs: &Vfs, path: String, now: Instant) {
+        self.change(vfs, Some(path), now, false);
+        if let Some(p) = self.next.as_mut() {
+            p.brief = true;
+        }
     }
 
     pub fn poll(&mut self, sink: &Sink, current: &mut Option<String>, now: Instant) -> f32 {
@@ -163,6 +184,9 @@ impl Queue {
             eprintln!("звук: музыка {}, t {}", p.path, super::unix_ms());
             *current = Some(std::mem::take(&mut p.path));
             self.playing = Some(now);
+            if p.brief {
+                self.fade_at = Some(now + Duration::from_millis(CHUNK_MS));
+            }
             self.next = None;
         }
         0.

@@ -912,6 +912,7 @@ impl Fight<'_> {
             };
             if h.hp - dmg > 0 {
                 h.hp -= dmg;
+                self.out.struck.push((t, h.hp));
                 self.blast_mark(t, dmg, false, k);
                 self.out.reveals.extend(reveal);
                 continue;
@@ -929,6 +930,7 @@ impl Fight<'_> {
             if b.ai.death_cause == 0 {
                 b.ai.death_cause = crate::aidata::DEATH_EXPLOSION;
             }
+            self.out.struck.push((t, 0));
             self.blast_mark(t, dmg, true, k);
             // Выпадения у убитых взрывом нет: награды и отношения стрелку, снятие ссылок, сообщение о гибели
             // спутника (без стрелка — в `perish`).

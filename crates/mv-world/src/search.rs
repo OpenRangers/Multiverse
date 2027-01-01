@@ -939,11 +939,11 @@ impl World {
             (1, Cand::Item(it, _)) => {
                 item_ok(it, ENGINE)
                     && ge(i64::from(it.speed), "Speed")
-                    && ge(i64::from(it.jump), "Range")
+                    && ge(i64::from(it.jump_range()), "Range")
             }
             (2, Cand::Item(it, _)) => item_ok(it, TANK) && ge(i64::from(it.cap), "Capacity"),
             (3, Cand::Item(it, _)) => item_ok(it, 45) && ge(i64::from(it.radar), "Range"),
-            (4, Cand::Item(it, _)) => item_ok(it, 46) && ge(i64::from(it.scanner), "Power"),
+            (4, Cand::Item(it, _)) => item_ok(it, 46) && ge(i64::from(it.scan_level()), "Power"),
             (5, Cand::Item(it, _)) => item_ok(it, 47) && ge(i64::from(it.droid), "Power"),
             (6, Cand::Item(it, _)) => item_ok(it, 48) && ge(i64::from(it.hook_power), "ObjSize"),
             (7, Cand::Item(it, _)) => {

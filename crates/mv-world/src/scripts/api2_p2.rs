@@ -160,7 +160,10 @@ impl Host<'_> {
                 };
                 let t = text(Some(t));
                 let day = self.w.day as i32;
-                let ships: Vec<ShipId> = self.w.players.values().map(|p| p.ship).collect();
+                let own = self.w.own_news();
+                let ships: Vec<ShipId> = (self.w.players.values().map(|p| p.ship))
+                    .filter(|&s| own.is_none_or(|o| o == s))
+                    .collect();
                 for sid in ships {
                     self.w.upsert_message(sid, "", 0, day, t.clone());
                 }
@@ -479,6 +482,7 @@ impl Host<'_> {
         let kind = tree.nodes[i].kind.as_str();
         if size {
             let value = [rest[0].as_i64() as i32, rest[1].as_i64() as i32];
+            self.w.ui_for_all(|u| &mut u.size, &form, &path);
             let personal = self
                 .w
                 .ui_owner
@@ -492,6 +496,13 @@ impl Host<'_> {
                 true,
             );
             return Ok(Value::Empty);
+        }
+        if !rest.is_empty() {
+            if name == "InterfaceText" {
+                self.w.ui_for_all(|u| &mut u.text, &form, &path);
+            } else {
+                self.w.ui_for_all(|u| &mut u.image, &form, &path);
+            }
         }
         let list = if name == "InterfaceText" {
             if kind != "Label" {
@@ -714,6 +725,9 @@ impl Host<'_> {
             return Err(few("InterfaceState"));
         };
         let key = (text(Some(form)), text(Some(path)));
+        if !rest.is_empty() {
+            self.w.ui_for_all(|u| &mut u.state, &key.0, &key.1);
+        }
         let personal = self
             .w
             .ui_owner
@@ -1114,24 +1128,16 @@ impl Host<'_> {
             }
             Some(kinds) => {
                 let kinds = kinds.as_i64() as u16;
-                let script_ships: BTreeSet<ShipId> = self
-                    .w
-                    .ai
-                    .scripts
-                    .scripts
-                    .iter()
-                    .flat_map(|r| r.ships.iter().map(|x| x.ship))
-                    .chain(self.w.ai.script_ships.iter().map(|x| x.ship))
-                    .collect();
                 let mut ships: Vec<ShipId> = Vec::new();
                 match one_ship {
                     Some(s) => ships.push(s),
                     None => {
                         for &st in &stars {
                             for s in self.w.ships.values() {
+                                // Пропускается только привязанный под управлением скрипта.
                                 if s.star == st
-                                    && (self.w.is_player_ship(s) || !script_ships.contains(&s.id))
                                     && !s.ai.relations.is_empty()
+                                    && !self.w.script_led(s)
                                 {
                                     ships.push(s.id);
                                 }
@@ -1167,7 +1173,9 @@ impl Host<'_> {
         }
     }
 
-    /// `ShipHealthFactor(корабль, n[, сутки])`: итог — сколько суток осталось (до записи).
+    /// `ShipHealthFactor(корабль, n[, сутки])`: итог — сколько суток осталось (до записи), у
+    /// просроченной записи меньше 0. Действует только запись с силой ровно 100 (лучевая — больше 0): начинающейся болезни
+    /// «нет». Запись по остатку: 0 — начать, больше — сменить срок, меньше — ничего; день начала не пишется.
     fn health_factor(&mut self, a: &[Value]) -> Res {
         let [ship, n, rest @ ..] = a else {
             return Err(few("ShipHealthFactor"));
@@ -1192,8 +1200,8 @@ impl Host<'_> {
         } else {
             (&mut s.gear.health[n - 1], &mut s.ai.health.days[n - 1])
         };
-        let active = *progress > 0.0;
-        let left = if active { (rec[1] - today).max(0) } else { 0 };
+        let active = *progress == 100.0 || n == 0 && *progress > 0.0;
+        let left = if active { rec[1] - today } else { 0 };
         if let Some(d) = rest.first().map(|v| v.as_i64() as i32) {
             let d = if d == -1 {
                 health_len(&self.w.rules.balance.medicine, n)
@@ -1202,14 +1210,12 @@ impl Host<'_> {
             };
             if d == 0 {
                 *progress = 0.0;
-                rec[0] = 0;
                 rec[1] = 0;
-            } else if d > 0 {
-                if !active {
+            } else if d > 0 && left >= 0 {
+                if left == 0 {
                     *progress = if n == 0 { 0.5 } else { 100.0 };
-                    rec[0] = today;
                 }
-                rec[1] = today + d;
+                rec[1] = today.saturating_add(d);
             }
         }
         Ok(Value::Int(left))

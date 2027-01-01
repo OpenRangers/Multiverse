@@ -340,12 +340,13 @@ fn to_station_kind(v: &View, s: &Ship, kind: i32) -> Option<Goal> {
     None
 }
 
-/// «Запасная ближайшая цель» рейнджера в страхе: планеты очереди в
-/// этой звезде, станции, на которые можно сесть (кроме последней станции), и звёзды в радиусе прыжка, оценка — сутки
+/// «Запасная ближайшая цель» рейнджера в страхе: жилые планеты
+/// этой звезды, кроме последней посадки, станции, на которые можно сесть (кроме последней станции), и звёзды в радиусе прыжка, оценка — сутки
 /// пути. Отсчёт идёт от текущего приказа посадки или прыжка: новая
 /// цель должна быть строго ближе. Звёзды смотрятся всегда и получают скидку 10 суток, если корпус цел больше чем на
-/// 70 % и в звезде последняя посадка или последняя станция. Тяг нет.
-fn spare_target(v: &View, s: &Ship, queue: &[Entry], tree: &Tree) -> Option<Goal> {
+/// 70 % и в звезде последняя посадка или последняя станция. Тяг нет. Планеты — не по очереди Б: та построена по первому
+/// пересчёту страха, а здесь страх есть и отношение планеты не смотрится.
+fn spare_target(v: &View, s: &Ship, tree: &Tree) -> Option<Goal> {
     let rates = &v.w.rules.balance.ranger;
     let me = (s.x, s.y);
     let mut best = match tree.kind() {
@@ -353,11 +354,11 @@ fn spare_target(v: &View, s: &Ship, queue: &[Entry], tree: &Tree) -> Option<Goal
         _ => rates.distance,
     };
     let mut goal = None;
-    for e in queue.iter().filter(|e| e.star == s.star) {
-        if let Some(p) = v.w.planets.get(&e.planet) {
+    for p in v.planets_of(s.star) {
+        if (coalition(p.owner) || p.owner == OWNER_PIRATES) && p.id != s.ai.last_planet {
             let t = turns(dist(me, v.planet_pos(p)), s.speed);
             if t < best {
-                (best, goal) = (t, Some(Goal::Land(e.planet)));
+                (best, goal) = (t, Some(Goal::Land(p.id)));
             }
         }
     }
@@ -450,15 +451,9 @@ fn repeat_partner(v: &View, s: &Ship, p: &Ship, tree: &Tree) -> Repeat {
     };
     let open = |id: ShipId| v.ship(id).is_some_and(|x| station_open(v, x, s));
     if p.star != s.star || p.hyper {
-        let reach = |z: StarId| {
-            z != s.star && (v.dist_round(s.star, z) <= v.jump_radius(s) || v.tank_full(s))
-        };
-        let can_fly = |z| {
-            super::relation::coalition_star(v, z)
-                || v.tank(s).is_some_and(|(fuel, _)| {
-                    i64::from(fuel / rates.fuel_div) >= v.dist_round(s.star, z)
-                })
-        };
+        // Обе проверки — по точному расстоянию между звёздами.
+        let reach = |z: StarId| z != s.star && (v.jump_reaches(s, z) || v.tank_full(s));
+        let can_fly = |z| super::relation::coalition_star(v, z) || v.half_tank_reaches(s, z);
         if p.order.kind == OrderKind::Jump && can_fly(p.order.obj) {
             return done(reach(p.order.obj).then_some(Goal::Jump(p.order.obj)));
         }
@@ -492,7 +487,9 @@ fn repeat_partner(v: &View, s: &Ship, p: &Ship, tree: &Tree) -> Repeat {
                 nearest_target(v, s, false)
             });
         }
-        OrderKind::Follow if days < rates.repeat_follow && !tree.absolute && obj != s.id => {
+        // И когда напарник следует за самим ведомым: следование за собой — сутки по прямой, в начале
+        // следующих оно снимается.
+        OrderKind::Follow if days < rates.repeat_follow && !tree.absolute => {
             return done(Some(Goal::Follow(obj, 0)));
         }
         _ => {}
@@ -514,7 +511,7 @@ pub enum Scripted {
     Hold,
 }
 
-pub(super) fn script_kind(script: &str, state: i32, s: &Ship) -> Option<Option<PlanetId>> {
+pub(crate) fn script_kind(script: &str, state: i32, s: &Ship) -> Option<Option<PlanetId>> {
     let name = script.rsplit('.').next().unwrap_or(script);
     match (name, state) {
         ("MS_Begin", 7) => Some(Some(s.ai.home)),
@@ -574,6 +571,11 @@ pub(crate) fn desired_free(v: &View, s: &Ship) -> i32 {
 /// наибольшего капитала (одинарная точность) `< B`; оба капитала — поля корня сейва начала суток, богатство —
 /// текущее. `A` и `B` по карьере: торговец 1,5 и 0,4, пират 0,9 и 0,35, воин 0,8 и 0,25.
 pub(super) fn catching_up(v: &View, s: &Ship) -> bool {
+    catching_up_at(v, s, super::items::current_wealth(s))
+}
+
+/// То же при богатстве `wealth`: при продаже груза оно меняется с каждым товаром.
+pub(super) fn catching_up_at(v: &View, s: &Ship, wealth: f64) -> bool {
     let (a, b) = [
         (
             v.w.rules.balance.ranger.trade_avg,
@@ -588,7 +590,6 @@ pub(super) fn catching_up(v: &View, s: &Ship) -> bool {
             v.w.rules.balance.ranger.fighter_best,
         ),
     ][usize::from(s.ai.preference.min(2))];
-    let wealth = super::items::current_wealth(s);
     let top = v.w.ai.max_capital;
     let share = if top > 0 {
         (wealth / f64::from(top)) as f32
@@ -794,7 +795,7 @@ fn first_hop(v: &View, s: &Ship, goal: StarId, best: f64) -> Option<StarId> {
             .find(|i| i.kind == kind && i.installed)
     };
     let cap = f64::from(item(TANK)?.cap);
-    let r = cap.min(f64::from(item(ENGINE)?.jump));
+    let r = cap.min(f64::from(item(ENGINE)?.jump_range()));
     let here = s.star;
     let step = |a: StarId, b: StarId| {
         // Квадраты — без корня: при ёмкости 20 и `D² = 200` шаг проходит ровно по границе.
@@ -1098,28 +1099,35 @@ pub(super) fn quit_landed(v: &View, s: &Ship, rng: &mut ShipRng, tree: &mut Tree
     }
 }
 
-/// Приказ ведомого `s` в начале дерева уже повторяет лидера `p` — условия ранней проверки. В страхе они и кончают сутки.
+/// Объект-цель приказа: корабль (0), планета (1), звезда (2), дыра (3); у «нет» и «полёта» — нет.
+fn order_object(o: &Order) -> Option<(u8, u32)> {
+    match o.kind {
+        OrderKind::Follow => Some((0, o.obj)),
+        OrderKind::Land if o.obj & OBJ_SHIP_BIT != 0 => Some((0, o.obj & !OBJ_SHIP_BIT)),
+        OrderKind::Land => Some((1, o.obj)),
+        OrderKind::Jump => Some((2, o.obj)),
+        OrderKind::Hole => Some((3, o.obj)),
+        _ => None,
+    }
+}
+
+/// Приказ ведомого `s` в начале дерева уже повторяет лидера `p` — условия ранней проверки. В страхе они и кончают сутки. Без страха — только неабсолютный приказ: следование за
+/// лидером или тот же объект, что у приказа лидера, вид которого не смотрится, — погоня за общим врагом тоже. Команда игрока «ко мне» — следование абсолютное, её сутки идут дальше.
 fn repeats_leader(v: &View, s: &Ship, p: &Ship, tree: &Tree, fear: bool) -> bool {
-    let same_target = matches!(tree.kind(), OrderKind::Land | OrderKind::Jump)
-        && p.order.kind == tree.kind()
-        && p.order.obj == tree.cur.obj;
+    let target = order_object(&tree.cur);
+    let same_target = target.is_some() && target == order_object(&p.order);
     if fear {
         return matches!(tree.kind(), OrderKind::Land | OrderKind::Jump)
             && (same_target
                 || super::afterburner::order_days(v, s, &tree.cur)
                     < v.w.rules.balance.ranger.repeat_days);
     }
-    let follows = tree.kind() == OrderKind::Follow && tree.cur.obj == p.id;
-    // Погоня за тем же врагом, что у лидера, — тоже «та же цель»: повтор кончает сутки.
-    let same_prey = tree.kind() == OrderKind::Follow
-        && p.order.kind == OrderKind::Follow
-        && p.order.obj == tree.cur.obj;
-    follows || ((same_target || same_prey) && !tree.absolute)
+    !tree.absolute && (same_target || target == Some((0, p.id)))
 }
 
 /// Ранняя проверка ведомого кончит его сутки: разговоров — вымогательства и
 /// просьбы о помощи — в них нет. Те же условия, что в самом дереве ([`run`]); тяг нет.
-pub(super) fn follower_done(v: &View, s: &Ship, released: bool) -> bool {
+pub(super) fn follower_done(v: &View, s: &Ship, patch: &Patch) -> bool {
     let Some(p) = v.ship(s.ai.partner).filter(|_| s.ai.partner != 0) else {
         return false;
     };
@@ -1127,7 +1135,7 @@ pub(super) fn follower_done(v: &View, s: &Ship, released: bool) -> bool {
     if tree.kind() == OrderKind::Follow && !v.ship(s.order.obj).is_some_and(|t| t.star == s.star) {
         tree.clear();
     }
-    let (fear, _) = super::fear::ranger_day(v, s, released);
+    let (fear, _) = super::fear::ranger_day(v, s, patch);
     if !repeats_leader(v, s, p, &tree, fear) {
         return false;
     }
@@ -1142,7 +1150,7 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
         tree.clear();
     }
     // Страх; цикл угроз может сменить врага — дальше решение видит нового.
-    let (fear, changed) = super::fear::ranger_day(v, s, patch.released);
+    let (fear, changed) = super::fear::ranger_day(v, s, patch);
     patch.in_fear = Some(fear);
     let renewed;
     let s = match changed {
@@ -1155,13 +1163,14 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
         }
         None => s,
     };
+    // Очередь Б — по первому пересчёту страха суток, из общей части, и дальше не перестраивается; ветки ниже — по второму.
+    let queue = ranger_queue(v, s, patch.first_fear.unwrap_or(fear));
     // Напарник (игрок или другой рейнджер) ведёт за собой: ведомый каждый день повторяет его приказ.
     if s.ai.partner != 0 {
         patch.tag = "рейн:напарник";
         let Some(p) = v.ship(s.ai.partner) else {
             return;
         };
-        let queue = ranger_queue(v, s, fear);
         patch.planet_queue = Some(queue.clone());
         let early = repeats_leader(v, s, p, tree, fear);
         let other = p.star != here || p.hyper;
@@ -1184,7 +1193,7 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
                     return;
                 }
             }
-            if let Some(g) = spare_target(v, s, &queue, tree) {
+            if let Some(g) = spare_target(v, s, tree) {
                 tree.set(g, false);
             }
             super::afterburner::call_if_fleeing(v, s, tree, patch);
@@ -1230,14 +1239,13 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
         follower_tail(v, s, p, rng, patch, tree, &queue, repeat);
         return;
     }
-    let queue = ranger_queue(v, s, fear);
     patch.planet_queue = Some(queue.clone());
     quit_landed(v, s, rng, tree);
 
     if fear {
         patch.tag = "рейн:страх";
         // «Запасная цель» — при любом приказе, заменяет его только строго более близкая; не «абсолютно».
-        if let Some(g) = spare_target(v, s, &queue, tree) {
+        if let Some(g) = spare_target(v, s, tree) {
             tree.set(g, false);
         }
         // Несёт узлы — к центру рейнджеров (станция вида 6) как к ближайшему, «абсолютно».
@@ -1298,7 +1306,8 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
                 // груз ещё полёт к цели, за деньги приказ прежний, а следовавший за целью решает сутки заново.
                 // Враг — игрок: оклик, ответ — команда суток, погоня идёт (Ч-56).
                 let mut paid = false;
-                let prey = v.ship(f).cloned();
+                // С врага с ограничением цели 6 при выборе не вымогают, и целей орудий заново нет.
+                let prey = v.ship(f).filter(|t| super::extort::at_pick(t)).cloned();
                 if let Some(t) = prey.as_ref().filter(|t| t.player.is_some()) {
                     super::extort::demand(v, s, t, rng, patch);
                 } else if let Some(t) = prey
@@ -1314,7 +1323,11 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
                     }
                 }
                 // Есть связь, а цель не откупилась — цели орудий заново, уже с новым врагом.
-                if !paid && v.ship(f).is_some_and(|t| super::extort::reachable(v, s, t)) {
+                if !paid
+                    && v.ship(f).is_some_and(|t| {
+                        super::extort::at_pick(t) && super::extort::reachable(v, s, t)
+                    })
+                {
                     super::aim_at(v, s, f, rng, patch);
                 }
             }
@@ -1338,7 +1351,8 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
     }
     let s = again.as_ref().unwrap_or(s);
 
-    // Нужды (б): мало места, ремонт, заправка — ближайшая цель; «догнать по богатству» — лучшая торговая планета.
+    // Нужды (б): мало места, ремонт, заправка — ближайшая цель; «догнать по богатству» — лучшая торговая планета. У
+    // стоящего приказ не ложится, и шаги «пока приказа нет» идут дальше, до тяг свободного полёта.
     patch.tag = "рейн:нужда";
     // Несёт узлы — к центру рейнджеров, может повыситься в звании — к военной базе.
     let nodes = s
@@ -1350,7 +1364,9 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
     for (want, kind) in [(nodes, 6), (v.w.rules.balance.rank.can_promote(s), 8)] {
         if want && let Some(g) = to_station_kind(v, s, kind) {
             tree.set(g, true);
-            return;
+            if !tree.empty() {
+                return;
+            }
         }
     }
     // Товар в трюме и места меньше желаемого: при «нужде догнать по богатству» — лучшая торговая планета (нет
@@ -1363,14 +1379,15 @@ fn run(v: &mut View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch, tree: &mut 
         };
         if let Some(g) = goal {
             tree.set(g, false);
-            return;
+            if !tree.empty() {
+                return;
+            }
         }
     }
     if needs(v, s)
         && let Some(g) = nearest_target(v, s, false)
     {
         tree.set(g, false);
-        return;
     }
     tail(v, s, rng, patch, tree, &queue);
 }
@@ -1393,9 +1410,12 @@ fn tail(
     patch.tag = "рейн:выход";
     if let Some(st) = free_exit(v, s, rng) {
         tree.set(Goal::Jump(st), false);
-        return;
+        if !tree.empty() {
+            return;
+        }
     }
     // (г) Лучшая торговая планета очереди; положительной оценки нет и корпус неполон — случайная планета очереди.
+    // У стоящего очередь пуста.
     patch.tag = "рейн:торговля";
     if let Some(g) = trade_planet(v, s, queue) {
         tree.set(g, false);
@@ -1432,7 +1452,7 @@ pub(crate) fn follower_need(v: &View, s: &Ship) -> bool {
 /// Вызывается только без приказа, так что случай «ведомый уже садится туда же» не встречается.
 fn follower_nearest(v: &View, s: &Ship, p: &Ship) -> Option<(Goal, bool)> {
     let here = s.star;
-    if p.star != here || p.hyper {
+    if p.star != here {
         let to = if p.order.kind == OrderKind::Jump && p.order.obj != here {
             p.order.obj
         } else {
@@ -1449,8 +1469,10 @@ fn follower_nearest(v: &View, s: &Ship, p: &Ship) -> Option<(Goal, bool)> {
                 .map(|_| (Goal::Dock(id), true));
         }
         OrderKind::Land if follower_need(v, s) => return Some((Goal::Land(p.order.obj), true)),
+        // Ещё в гипере на пути сюда: он уже числится здесь, приказ — прыжок в эту же звезду. Коалиционная — ничего не
+        // ставится, и вызов кончен; иная звезда и прилёт через дыру — обычная ближайшая цель.
         OrderKind::Jump if super::relation::coalition_star(v, p.order.obj) => {
-            return Some((Goal::Jump(p.order.obj), false));
+            return (p.order.obj != here).then_some((Goal::Jump(p.order.obj), false));
         }
         _ => {}
     }
@@ -1545,7 +1567,9 @@ fn follower_tail(
         && let Some((g, abs)) = follower_nearest(v, s, p)
     {
         tree.set(g, abs);
-        return;
+        if !tree.empty() {
+            return;
+        }
     }
     let nodes = s
         .gear
@@ -1556,7 +1580,9 @@ fn follower_tail(
     for (want, kind) in [(nodes, 6), (rates_promote(v, s), 8)] {
         if want && let Some(g) = to_station_kind(v, s, kind) {
             tree.set(g, true);
-            return;
+            if !tree.empty() {
+                return;
+            }
         }
     }
     // п. 7. Общий хвост (в)…(е).

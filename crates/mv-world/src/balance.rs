@@ -2194,21 +2194,21 @@ impl Rank {
             &mut self.liberation_pirate,
             0,
             10000,
-            "Пиратские очки за освобождениеа",
+            "Пиратские очки за освобождение",
         )?;
         f.key(
             "LiberationExpMin",
             &mut self.liberation_exp[0],
             0,
             1000000,
-            "Минимальный опыт за освобождениеа",
+            "Минимальный опыт за освобождение",
         )?;
         f.key(
             "LiberationExpMax",
             &mut self.liberation_exp[1],
             0,
             1000000,
-            "Максимальный опыт за освобождениеа",
+            "Максимальный опыт за освобождение",
         )?;
         if self.liberation_exp[0] > self.liberation_exp[1] {
             return Err("Rank.LiberationExpMin больше Rank.LiberationExpMax".into());
@@ -2266,9 +2266,9 @@ impl Rank {
 
 parameters! {
     Progress {
-        early: u32 = 300, 1, 10000, "Early", "Граница начального развития рейнджераа";
-        dominator: f64 = 0.2, 0.0, 1.0, "Dominator", "Шанс победы над доминатором при наличии машина";
-        leader: f64 = 0.5, 0.0, 1.0, "Leader", "Шанс для тройки лидерова";
+        early: u32 = 300, 1, 10000, "Early", "Граница начального развития рейнджера";
+        dominator: f64 = 0.2, 0.0, 1.0, "Dominator", "Шанс победы над доминатором при наличии машин";
+        leader: f64 = 0.5, 0.0, 1.0, "Leader", "Шанс для тройки лидеров";
     }
 }
 
@@ -2724,7 +2724,7 @@ impl DominatorKit {
                 cap,
                 4,
                 100,
-                "Порог доли звёзд по ступениа",
+                "Порог доли звёзд по ступени",
             )?;
             let columns = [
                 ("Hull", 1, 8),
@@ -2744,14 +2744,14 @@ impl DominatorKit {
                     a,
                     lo,
                     hi,
-                    "Нижняя граница по ступени доминатораа",
+                    "Нижняя граница по ступени доминатора",
                 )?;
                 f.key(
                     &format!("{key}Max"),
                     b,
                     lo,
                     hi,
-                    "Верхняя граница по ступени доминатораа",
+                    "Верхняя граница по ступени доминатора",
                 )?;
                 if a > b {
                     return Err(format!("DominatorKit.{key}Min={a} больше {key}Max={b}"));
@@ -2765,14 +2765,14 @@ impl DominatorKit {
                 a,
                 1,
                 20000,
-                "Минимальный корпус по виду доминатораа",
+                "Минимальный корпус по виду доминатора",
             )?;
             f.key(
                 &format!("{key}Max"),
                 b,
                 1,
                 20000,
-                "Максимальный корпус по виду доминатораа",
+                "Максимальный корпус по виду доминатора",
             )?;
             if a > b {
                 return Err(format!("DominatorKit.{key}Min={a} больше {key}Max={b}"));
@@ -2784,7 +2784,7 @@ impl DominatorKit {
                 v,
                 0.05,
                 8.0,
-                "Множитель размера снаряженияа",
+                "Множитель размера снаряжения",
             )?;
         }
         for (i, set) in crate::dom_kit::SETS.iter().enumerate() {
@@ -2795,7 +2795,7 @@ impl DominatorKit {
                     weight,
                     0,
                     10000,
-                    "Вес вида орудия в наборе доминатораа",
+                    "Вес вида орудия в наборе доминатора",
                 )?;
                 sum += *weight;
             }
@@ -2812,132 +2812,132 @@ impl DominatorKit {
 }
 parameters! {
     DominatorGrowth {
-        skill_step:f64=8.0,1.0,50.0,"SkillStep","Шаг сложности для роста навыкова";
-        skill_base:f64=2.0,0.0,6.0,"SkillBase","Базовый верх навыкова";
-        skill_slope:f64=2.0,0.0,10.0,"SkillSlope","Рост на последнем отрезкеа";
-        skill_limit:i32=65,1,100,"SkillLimit","Базовый порог навыкова";
-        skill_factor:f64=1.25,0.0,10.0,"SkillFactor","Прибавка к порогу за уровеньа";
-        level_weight:f64=125.0,0.0,1000.0,"LevelWeight","Вес уровня в силе доминатораа";
-        day_start:f64=300.0,0.0,100000.0,"DayStart","Начало роста силыа";
-        day_end:f64=22200.0,1.0,1000000.0,"DayEnd","Конец роста силыа";
-        day_bonus:f64=3000.0,0.0,30000.0,"DayBonus","Наибольшая прибавка к силе за времяа";
-        war_weight:i32=150,0,1000,"WarWeight","Вес исхода войныа";
-        rear_weight:i32=40,0,1000,"RearWeight","Вес удалённости от фронтаа";
-        reduction:i32=4,1,100,"Reduction","Делитель ослабленной поправкиа";
-        stage_cost:i32=1000,1,100000,"StageCost","Цена ступени силыа";
-        mid_end:f64=11250.0,1.0,1000000.0,"MidEnd","Конец роста середины диапазонаа";
-        size_min:f64=0.9,0.1,1.0,"SizeMin","Множитель нижней границы размераа";
-        condition_min:i32=5,0,100,"ConditionMin","Нижняя граница состояния снаряженияа";
-        hook_cap:i32=7,1,8,"HookCap","Верхний уровень захватаа";
+        skill_step:f64=8.0,1.0,50.0,"SkillStep","Шаг сложности для роста навыков";
+        skill_base:f64=2.0,0.0,6.0,"SkillBase","Базовый верх навыков";
+        skill_slope:f64=2.0,0.0,10.0,"SkillSlope","Рост на последнем отрезке";
+        skill_limit:i32=65,1,100,"SkillLimit","Базовый порог навыков";
+        skill_factor:f64=1.25,0.0,10.0,"SkillFactor","Прибавка к порогу за уровень";
+        level_weight:f64=125.0,0.0,1000.0,"LevelWeight","Вес уровня в силе доминатора";
+        day_start:f64=300.0,0.0,100000.0,"DayStart","Начало роста силы";
+        day_end:f64=22200.0,1.0,1000000.0,"DayEnd","Конец роста силы";
+        day_bonus:f64=3000.0,0.0,30000.0,"DayBonus","Наибольшая прибавка к силе за время";
+        war_weight:i32=150,0,1000,"WarWeight","Вес исхода войны";
+        rear_weight:i32=40,0,1000,"RearWeight","Вес удалённости от фронта";
+        reduction:i32=4,1,100,"Reduction","Делитель ослабленной поправки";
+        stage_cost:i32=1000,1,100000,"StageCost","Цена ступени силы";
+        mid_end:f64=11250.0,1.0,1000000.0,"MidEnd","Конец роста середины диапазона";
+        size_min:f64=0.9,0.1,1.0,"SizeMin","Множитель нижней границы размера";
+        condition_min:i32=5,0,100,"ConditionMin","Нижняя граница состояния снаряжения";
+        hook_cap:i32=7,1,8,"HookCap","Верхний уровень захвата";
     }
 }
 
 parameters! {
     NpcProgress {
-        need_wealth0: f64 = 0.9, 0.0, 5.0, "NeedWealth0", "Порог общей доли рейнджера с предпочтением 0а–г";
-        need_wealth1: f64 = 1.1, 0.0, 5.0, "NeedWealth1", "Порог общей доли рейнджера с предпочтением 1а–г";
-        need_wealth2: f64 = 1.2, 0.0, 5.0, "NeedWealth2", "Порог общей доли рейнджера с предпочтением 2а–г";
-        need_strength0: f64 = 0.3, 0.0, 1.0, "NeedStrength0", "Порог силы рейнджера с предпочтением 0а–г";
-        need_strength1: f64 = 0.5, 0.0, 1.0, "NeedStrength1", "Порог силы рейнджера с предпочтением 1а–г";
-        need_strength2: f64 = 0.6, 0.0, 1.0, "NeedStrength2", "Порог силы рейнджера с предпочтением 2а–г";
-        promote: f64 = 0.05, 0.0, 1.0, "Promote", "Попытка повысить звание рейнджераа–г";
-        money_limit: u32 = 50000, 0, 10000000, "MoneyLimit", "Предел денег для первой выплатыа–г";
-        money: f64 = 0.6, 0.0, 1.0, "Money", "Шанс первой выплаты рейнджеруа–г";
-        help: f64 = 0.05, 0.0, 1.0, "Help", "Шанс помощи с экипировкойа–г";
-        help_rich: f64 = 0.3, 0.0, 1.0, "HelpRich", "Допуск обеспеченного рейнджера к помощиа–г";
-        help_any: f64 = 0.01, 0.0, 1.0, "HelpAny", "Безусловная попытка помощиа–г";
-        money_roll: f64 = 0.7, 0.0, 5.0, "MoneyRoll", "Размах броска выбора денег вместо улучшенияа–г";
-        money_cap: i64 = 25000, 0, 10000000, "MoneyCap", "Верх средств для выбора денега–г";
-        improve_poor: f64 = 0.5, 0.0, 1.0, "ImprovePoor", "Улучшение отстающему рейнджеруа–г";
-        improve_any: f64 = 0.05, 0.0, 1.0, "ImproveAny", "Улучшение любому рейнджеруа–г";
-        weapon: f64 = 0.02, 0.0, 1.0, "Weapon", "Дополнительное орудие рейнджеруа–г";
-        weapon_rich: f64 = 0.001, 0.0, 1.0, "WeaponRich", "Допуск обеспеченного к орудиюа–г";
-        early_win: f64 = 0.4, 0.0, 1.0, "EarlyWin", "Победа над доминатором в начале партииа–г";
-        early_seed: i32 = 5, 1, 1000, "EarlySeed", "Делитель зерна для дополнительной попыткиа–г";
-        early_extra: f64 = 0.8, 0.0, 1.0, "EarlyExtra", "Дополнительная ранняя победаа–г";
-        dom_points_min: i32 = 3, 0, 10000, "DomPointsMin", "Минимум очков за доминатораа–г";
-        dom_points_max: i32 = 48, 0, 10000, "DomPointsMax", "Максимум очков за доминатораа–г";
-        dom_exp_min: i32 = 250, 0, 1000000, "DomExpMin", "Минимум опыта за доминатораа–г";
-        dom_exp_max: i32 = 500, 0, 1000000, "DomExpMax", "Максимум опыта за доминатораа–г";
-        liberation_roll: i32 = 13, 1, 1000, "LiberationRoll", "Период попытки освобождения по числу победа–г";
-        liberation_chance: f64 = 0.3, 0.0, 1.0, "LiberationChance", "Шанс освобождения в попыткеа–г";
-        liberation_period: i32 = 20, 1, 1000, "LiberationPeriod", "Период обязательного освобожденияа–г";
-        liberate_exp_min: i32 = 500, 0, 1000000, "LiberateExpMin", "Минимум опыта за освобождениеа–г";
-        liberate_exp_max: i32 = 1000, 0, 1000000, "LiberateExpMax", "Максимум опыта за освобождениеа–г";
-        pirate_win: f64 = 0.1, 0.0, 1.0, "PirateWin", "Шанс победы над пиратома–г";
-        pirate_fights_own: f64 = 0.1, 0.0, 1.0, "PirateFightsOwn", "Допуск пирата против своегоа–г";
-        piracy: f64 = 0.2, 0.0, 1.0, "Piracy", "Шанс пиратстваа–г";
-        piracy_other: f64 = 0.2, 0.0, 1.0, "PiracyOther", "Допуск к пиратству при другой карьереа–г";
-        experience: f64 = 0.09, 0.0, 1.0, "Experience", "Обычная прибавка опытаа–г";
-        leader_ahead: f64 = 0.4, 0.0, 1.0, "LeaderAhead", "Допуск опережающего рейнджера к опытуа–г";
-        leader_exp: f64 = 0.3, 0.0, 1.0, "LeaderExp", "Шанс опыта при игроке в лидераха–г";
-        early_day: u32 = 300, 0, 100000, "EarlyDay", "Длительность ранней раздачи опытаа–г";
-        early_exp: f64 = 0.3, 0.0, 1.0, "EarlyExp", "Шанс раннего опытаа–г";
-        leader_cut: f64 = 20.0, 0.0, 100.0, "LeaderCut", "Порог места игрока для крупной прибавки опытаа–г";
-        exp_min: i32 = 100, 0, 100000, "ExpMin", "Минимум опыта рейнджераа–г";
-        leader_exp_max: i32 = 1000, 0, 100000, "LeaderExpMax", "Максимум опыта при игроке в лидераха–г";
-        exp_max: i32 = 500, 0, 100000, "ExpMax", "Максимум обычного опыта рейнджераа–г";
-        catch_rank: u8 = 5, 0, 7, "CatchRank", "Верх звания отстающего рейнджераа–г";
-        catch: f64 = 0.05, 0.0, 1.0, "Catch", "Шанс догоняющей прибавкиа–г";
-        catch_min: i32 = 2, 0, 10000, "CatchMin", "Минимум очков догоняющемуа–г";
-        catch_max: i32 = 20, 0, 10000, "CatchMax", "Максимум очков догоняющемуа–г";
-        award_wins: i32 = 10, 1, 10000, "AwardWins", "Побед над доминаторами на наградуа–г";
-        award_limit: usize = 5, 0, 1000, "AwardLimit", "Предел наград при сравнении с игрокома–г";
-        award_below: f64 = 0.1, 0.0, 1.0, "AwardBelow", "Награда при отставании от игрокаа–г";
-        award_lead: usize = 5, 0, 1000, "AwardLead", "Запас наград сверх числа у игрокаа–г";
-        award_close: f64 = 0.004, 0.0, 1.0, "AwardClose", "Награда при небольшом опереженииа–г";
-        award_alone_limit: usize = 4, 0, 1000, "AwardAloneLimit", "Предел наград при игроке без награда–г";
-        award_alone: f64 = 0.006, 0.0, 1.0, "AwardAlone", "Награда при игроке без награда–г";
-        award_dominators: f64 = 0.004, 0.0, 1.0, "AwardDominators", "Награда по числу побед над доминаторамиа–г";
-        planet_tech: i32 = 3, 0, 8, "PlanetTech", "Минимум технологий для попытки получить орудие на планете, строго вышеа–г";
-        planet_gun: f64 = 0.1, 0.0, 1.0, "PlanetGun", "Попытка получить орудие на планетеа–г";
-        planet_always: i32 = 5, 0, 8, "PlanetAlways", "Допуск к орудию без второго броска, строго вышеа–г";
-        planet_low: f64 = 0.2, 0.0, 1.0, "PlanetLow", "Допуск к орудию при низких технологияха–г";
-        player_strong: f64 = 0.9, 0.0, 5.0, "PlayerStrong", "Доля силы сильного игрокаа–г";
-        planet_weak: f64 = 0.7, 0.0, 5.0, "PlanetWeak", "Слабость рейнджера при сильном игрокеа–г";
-        planet_very_weak: f64 = 0.3, 0.0, 5.0, "PlanetVeryWeak", "Безусловная слабость рейнджераа–г";
-        trader_exp: f64 = 0.06, 0.0, 1.0, "TraderExp", "Опыт торговцуа–г";
-        trader_promote: f64 = 0.03, 0.0, 1.0, "TraderPromote", "Повышение торговцуа–г";
-        limit: u8 = 4, 0, 7, "Limit", "Ограничение догоняющего повышенияа–г";
-        points_min: i32 = 10, 0, 10000, "PointsMin", "Нижняя граница очков коалицииа–г";
-        points_max: i32 = 20, 0, 10000, "PointsMax", "Верхняя граница очков коалицииа–г";
-        trader_award: f64 = 0.01, 0.0, 1.0, "TraderAward", "Награда торговцуа–г";
-        awards_per_rank: usize = 2, 0, 100, "AwardsPerRank", "Наград на званиеа–г";
-        clan_difficulty: f64 = 0.2, 0.0, 3.0, "ClanDifficulty", "Поправка шанса пирата клана за сложностьа–г";
-        clan_base: f64 = 0.6, 0.0, 5.0, "ClanBase", "Начальный множитель шансов кланаа–г";
-        clan_war_low: f64 = 1.3, 0.0, 5.0, "ClanWarLow", "Поправка при неудачах кланаа–г";
-        clan_war_high: f64 = 0.7, 0.0, 5.0, "ClanWarHigh", "Поправка при успехах кланаа–г";
-        clan_strength_step: f64 = 0.1, 0.0, 5.0, "ClanStrengthStep", "Поправка силы клана за сложностьа–г";
-        clan_strength_base: f64 = 0.6, 0.0, 5.0, "ClanStrengthBase", "База порога силы кланаа–г";
-        clan_help: f64 = 0.1, 0.0, 1.0, "ClanHelp", "Помощь пирату кланаа–г";
-        clan_poor: f64 = 0.4, 0.0, 1.0, "ClanPoor", "Условие помощи слабому пирату кланаа–г";
-        clan_help_any: f64 = 0.1, 0.0, 1.0, "ClanHelpAny", "Допуск любого пирата клана к помощиа–г";
-        clan_gun: f64 = 0.05, 0.0, 1.0, "ClanGun", "Дополнительное орудие кланаа–г";
-        clan_weak: f64 = 0.3, 0.0, 1.0, "ClanWeak", "Доля силы для орудия кланаа–г";
-        clan_need: f64 = 0.7, 0.0, 1.0, "ClanNeed", "Общая доля для орудия кланаа–г";
-        clan_gun_any: f64 = 0.001, 0.0, 1.0, "ClanGunAny", "Допуск к орудию клана без отставанияа–г";
-        clan_exp: f64 = 0.05, 0.0, 1.0, "ClanExp", "Опыт пирату кланаа–г";
-        pirate_promote: f64 = 0.01, 0.0, 1.0, "PiratePromote", "Пиратское повышениеа–г";
-        pirate_points_min: i32 = 16, 0, 10000, "PiratePointsMin", "Нижняя граница очков пиратаа–г";
-        pirate_points_max: i32 = 32, 0, 10000, "PiratePointsMax", "Верхняя граница очков пиратаа–г";
-        clan_award: f64 = 0.02, 0.0, 1.0, "ClanAward", "Награда пирату кланаа–г";
-        pirate_help: f64 = 0.2, 0.0, 1.0, "PirateHelp", "Помощь пиратуа–г";
-        pirate_poor: f64 = 0.7, 0.0, 1.0, "PiratePoor", "Порог помощи слабому пиратуа–г";
-        pirate_help_any: f64 = 0.3, 0.0, 1.0, "PirateHelpAny", "Помощь любому пиратуа–г";
-        pirate_gun: f64 = 0.05, 0.0, 1.0, "PirateGun", "Дополнительное орудие пиратаа–г";
-        pirate_weak: f64 = 0.5, 0.0, 1.0, "PirateWeak", "Порог силы для орудия пиратаа–г";
-        pirate_need: f64 = 1.0, 0.0, 5.0, "PirateNeed", "Порог общей доли для орудия пиратаа–г";
-        pirate_gun_any: f64 = 0.001, 0.0, 1.0, "PirateGunAny", "Допуск к орудию пирата без отставанияа–г";
-        pirate_exp: f64 = 0.2, 0.0, 1.0, "PirateExp", "Опыт пиратуа–г";
-        pirate_exp_min: i32 = 250, 0, 1000000, "PirateExpMin", "Минимум опыта пиратуа–г";
-        pirate_exp_max: i32 = 1000, 0, 1000000, "PirateExpMax", "Максимум опыта пиратуа–г";
-        pirate_coalition: f64 = 0.1, 0.0, 1.0, "PirateCoalition", "Повышение пирата у коалицииа–г";
-        pirate_award: f64 = 0.03, 0.0, 1.0, "PirateAward", "Награда пиратуа–г";
-        warrior_exp: f64 = 0.05, 0.0, 1.0, "WarriorExp", "Опыт военномуа–г";
-        warrior_promote: f64 = 0.01, 0.0, 1.0, "WarriorPromote", "Повышение военногоа–г";
-        flag_limit: u8 = 6, 0, 7, "FlagLimit", "Предел повышения флагманаа–г";
-        warrior_award: f64 = 0.02, 0.0, 1.0, "WarriorAward", "Награда военномуа–г";
-        improve_pass: f64 = 0.5, 0.0, 1.0, "ImprovePass", "Попытка улучшить отдельный предмета–г";
+        need_wealth0: f64 = 0.9, 0.0, 5.0, "NeedWealth0", "Порог общей доли рейнджера с предпочтением 0";
+        need_wealth1: f64 = 1.1, 0.0, 5.0, "NeedWealth1", "Порог общей доли рейнджера с предпочтением 1";
+        need_wealth2: f64 = 1.2, 0.0, 5.0, "NeedWealth2", "Порог общей доли рейнджера с предпочтением 2";
+        need_strength0: f64 = 0.3, 0.0, 1.0, "NeedStrength0", "Порог силы рейнджера с предпочтением 0";
+        need_strength1: f64 = 0.5, 0.0, 1.0, "NeedStrength1", "Порог силы рейнджера с предпочтением 1";
+        need_strength2: f64 = 0.6, 0.0, 1.0, "NeedStrength2", "Порог силы рейнджера с предпочтением 2";
+        promote: f64 = 0.05, 0.0, 1.0, "Promote", "Попытка повысить звание рейнджера";
+        money_limit: u32 = 50000, 0, 10000000, "MoneyLimit", "Предел денег для первой выплаты";
+        money: f64 = 0.6, 0.0, 1.0, "Money", "Шанс первой выплаты рейнджеру";
+        help: f64 = 0.05, 0.0, 1.0, "Help", "Шанс помощи с экипировкой";
+        help_rich: f64 = 0.3, 0.0, 1.0, "HelpRich", "Допуск обеспеченного рейнджера к помощи";
+        help_any: f64 = 0.01, 0.0, 1.0, "HelpAny", "Безусловная попытка помощи";
+        money_roll: f64 = 0.7, 0.0, 5.0, "MoneyRoll", "Размах броска выбора денег вместо улучшения";
+        money_cap: i64 = 25000, 0, 10000000, "MoneyCap", "Верх средств для выбора денег";
+        improve_poor: f64 = 0.5, 0.0, 1.0, "ImprovePoor", "Улучшение отстающему рейнджеру";
+        improve_any: f64 = 0.05, 0.0, 1.0, "ImproveAny", "Улучшение любому рейнджеру";
+        weapon: f64 = 0.02, 0.0, 1.0, "Weapon", "Дополнительное орудие рейнджеру";
+        weapon_rich: f64 = 0.001, 0.0, 1.0, "WeaponRich", "Допуск обеспеченного к орудию";
+        early_win: f64 = 0.4, 0.0, 1.0, "EarlyWin", "Победа над доминатором в начале партии";
+        early_seed: i32 = 5, 1, 1000, "EarlySeed", "Делитель зерна для дополнительной попытки";
+        early_extra: f64 = 0.8, 0.0, 1.0, "EarlyExtra", "Дополнительная ранняя победа";
+        dom_points_min: i32 = 3, 0, 10000, "DomPointsMin", "Минимум очков за доминатора";
+        dom_points_max: i32 = 48, 0, 10000, "DomPointsMax", "Максимум очков за доминатора";
+        dom_exp_min: i32 = 250, 0, 1000000, "DomExpMin", "Минимум опыта за доминатора";
+        dom_exp_max: i32 = 500, 0, 1000000, "DomExpMax", "Максимум опыта за доминатора";
+        liberation_roll: i32 = 13, 1, 1000, "LiberationRoll", "Период попытки освобождения по числу побед";
+        liberation_chance: f64 = 0.3, 0.0, 1.0, "LiberationChance", "Шанс освобождения в попытке";
+        liberation_period: i32 = 20, 1, 1000, "LiberationPeriod", "Период обязательного освобождения";
+        liberate_exp_min: i32 = 500, 0, 1000000, "LiberateExpMin", "Минимум опыта за освобождение";
+        liberate_exp_max: i32 = 1000, 0, 1000000, "LiberateExpMax", "Максимум опыта за освобождение";
+        pirate_win: f64 = 0.1, 0.0, 1.0, "PirateWin", "Шанс победы над пиратом";
+        pirate_fights_own: f64 = 0.1, 0.0, 1.0, "PirateFightsOwn", "Допуск пирата против своего";
+        piracy: f64 = 0.2, 0.0, 1.0, "Piracy", "Шанс пиратства";
+        piracy_other: f64 = 0.2, 0.0, 1.0, "PiracyOther", "Допуск к пиратству при другой карьере";
+        experience: f64 = 0.09, 0.0, 1.0, "Experience", "Обычная прибавка опыта";
+        leader_ahead: f64 = 0.4, 0.0, 1.0, "LeaderAhead", "Допуск опережающего рейнджера к опыту";
+        leader_exp: f64 = 0.3, 0.0, 1.0, "LeaderExp", "Шанс опыта при игроке в лидерах";
+        early_day: u32 = 300, 0, 100000, "EarlyDay", "Длительность ранней раздачи опыта";
+        early_exp: f64 = 0.3, 0.0, 1.0, "EarlyExp", "Шанс раннего опыта";
+        leader_cut: f64 = 20.0, 0.0, 100.0, "LeaderCut", "Порог места игрока для крупной прибавки опыта";
+        exp_min: i32 = 100, 0, 100000, "ExpMin", "Минимум опыта рейнджера";
+        leader_exp_max: i32 = 1000, 0, 100000, "LeaderExpMax", "Максимум опыта при игроке в лидерах";
+        exp_max: i32 = 500, 0, 100000, "ExpMax", "Максимум обычного опыта рейнджера";
+        catch_rank: u8 = 5, 0, 7, "CatchRank", "Верх звания отстающего рейнджера";
+        catch: f64 = 0.05, 0.0, 1.0, "Catch", "Шанс догоняющей прибавки";
+        catch_min: i32 = 2, 0, 10000, "CatchMin", "Минимум очков догоняющему";
+        catch_max: i32 = 20, 0, 10000, "CatchMax", "Максимум очков догоняющему";
+        award_wins: i32 = 10, 1, 10000, "AwardWins", "Побед над доминаторами на награду";
+        award_limit: usize = 5, 0, 1000, "AwardLimit", "Предел наград при сравнении с игроком";
+        award_below: f64 = 0.1, 0.0, 1.0, "AwardBelow", "Награда при отставании от игрока";
+        award_lead: usize = 5, 0, 1000, "AwardLead", "Запас наград сверх числа у игрока";
+        award_close: f64 = 0.004, 0.0, 1.0, "AwardClose", "Награда при небольшом опережении";
+        award_alone_limit: usize = 4, 0, 1000, "AwardAloneLimit", "Предел наград при игроке без наград";
+        award_alone: f64 = 0.006, 0.0, 1.0, "AwardAlone", "Награда при игроке без наград";
+        award_dominators: f64 = 0.004, 0.0, 1.0, "AwardDominators", "Награда по числу побед над доминаторами";
+        planet_tech: i32 = 3, 0, 8, "PlanetTech", "Минимум технологий для попытки получить орудие на планете, строго выше";
+        planet_gun: f64 = 0.1, 0.0, 1.0, "PlanetGun", "Попытка получить орудие на планете";
+        planet_always: i32 = 5, 0, 8, "PlanetAlways", "Допуск к орудию без второго броска, строго выше";
+        planet_low: f64 = 0.2, 0.0, 1.0, "PlanetLow", "Допуск к орудию при низких технологиях";
+        player_strong: f64 = 0.9, 0.0, 5.0, "PlayerStrong", "Доля силы сильного игрока";
+        planet_weak: f64 = 0.7, 0.0, 5.0, "PlanetWeak", "Слабость рейнджера при сильном игроке";
+        planet_very_weak: f64 = 0.3, 0.0, 5.0, "PlanetVeryWeak", "Безусловная слабость рейнджера";
+        trader_exp: f64 = 0.06, 0.0, 1.0, "TraderExp", "Опыт торговцу";
+        trader_promote: f64 = 0.03, 0.0, 1.0, "TraderPromote", "Повышение торговцу";
+        limit: u8 = 4, 0, 7, "Limit", "Ограничение догоняющего повышения";
+        points_min: i32 = 10, 0, 10000, "PointsMin", "Нижняя граница очков коалиции";
+        points_max: i32 = 20, 0, 10000, "PointsMax", "Верхняя граница очков коалиции";
+        trader_award: f64 = 0.01, 0.0, 1.0, "TraderAward", "Награда торговцу";
+        awards_per_rank: usize = 2, 0, 100, "AwardsPerRank", "Наград на звание";
+        clan_difficulty: f64 = 0.2, 0.0, 3.0, "ClanDifficulty", "Поправка шанса пирата клана за сложность";
+        clan_base: f64 = 0.6, 0.0, 5.0, "ClanBase", "Начальный множитель шансов клана";
+        clan_war_low: f64 = 1.3, 0.0, 5.0, "ClanWarLow", "Поправка при неудачах клана";
+        clan_war_high: f64 = 0.7, 0.0, 5.0, "ClanWarHigh", "Поправка при успехах клана";
+        clan_strength_step: f64 = 0.1, 0.0, 5.0, "ClanStrengthStep", "Поправка силы клана за сложность";
+        clan_strength_base: f64 = 0.6, 0.0, 5.0, "ClanStrengthBase", "База порога силы клана";
+        clan_help: f64 = 0.1, 0.0, 1.0, "ClanHelp", "Помощь пирату клана";
+        clan_poor: f64 = 0.4, 0.0, 1.0, "ClanPoor", "Условие помощи слабому пирату клана";
+        clan_help_any: f64 = 0.1, 0.0, 1.0, "ClanHelpAny", "Допуск любого пирата клана к помощи";
+        clan_gun: f64 = 0.05, 0.0, 1.0, "ClanGun", "Дополнительное орудие клана";
+        clan_weak: f64 = 0.3, 0.0, 1.0, "ClanWeak", "Доля силы для орудия клана";
+        clan_need: f64 = 0.7, 0.0, 1.0, "ClanNeed", "Общая доля для орудия клана";
+        clan_gun_any: f64 = 0.001, 0.0, 1.0, "ClanGunAny", "Допуск к орудию клана без отставания";
+        clan_exp: f64 = 0.05, 0.0, 1.0, "ClanExp", "Опыт пирату клана";
+        pirate_promote: f64 = 0.01, 0.0, 1.0, "PiratePromote", "Пиратское повышение";
+        pirate_points_min: i32 = 16, 0, 10000, "PiratePointsMin", "Нижняя граница очков пирата";
+        pirate_points_max: i32 = 32, 0, 10000, "PiratePointsMax", "Верхняя граница очков пирата";
+        clan_award: f64 = 0.02, 0.0, 1.0, "ClanAward", "Награда пирату клана";
+        pirate_help: f64 = 0.2, 0.0, 1.0, "PirateHelp", "Помощь пирату";
+        pirate_poor: f64 = 0.7, 0.0, 1.0, "PiratePoor", "Порог помощи слабому пирату";
+        pirate_help_any: f64 = 0.3, 0.0, 1.0, "PirateHelpAny", "Помощь любому пирату";
+        pirate_gun: f64 = 0.05, 0.0, 1.0, "PirateGun", "Дополнительное орудие пирата";
+        pirate_weak: f64 = 0.5, 0.0, 1.0, "PirateWeak", "Порог силы для орудия пирата";
+        pirate_need: f64 = 1.0, 0.0, 5.0, "PirateNeed", "Порог общей доли для орудия пирата";
+        pirate_gun_any: f64 = 0.001, 0.0, 1.0, "PirateGunAny", "Допуск к орудию пирата без отставания";
+        pirate_exp: f64 = 0.2, 0.0, 1.0, "PirateExp", "Опыт пирату";
+        pirate_exp_min: i32 = 250, 0, 1000000, "PirateExpMin", "Минимум опыта пирату";
+        pirate_exp_max: i32 = 1000, 0, 1000000, "PirateExpMax", "Максимум опыта пирату";
+        pirate_coalition: f64 = 0.1, 0.0, 1.0, "PirateCoalition", "Повышение пирата у коалиции";
+        pirate_award: f64 = 0.03, 0.0, 1.0, "PirateAward", "Награда пирату";
+        warrior_exp: f64 = 0.05, 0.0, 1.0, "WarriorExp", "Опыт военному";
+        warrior_promote: f64 = 0.01, 0.0, 1.0, "WarriorPromote", "Повышение военного";
+        flag_limit: u8 = 6, 0, 7, "FlagLimit", "Предел повышения флагмана";
+        warrior_award: f64 = 0.02, 0.0, 1.0, "WarriorAward", "Награда военному";
+        improve_pass: f64 = 0.5, 0.0, 1.0, "ImprovePass", "Попытка улучшить отдельный предмет";
     }
 }
 
@@ -3061,14 +3061,14 @@ impl Improvement {
             &mut self.cb_node_rate,
             0.0,
             1.0,
-            "Доля цены в узлах на базе союзных доминаторова",
+            "Доля цены в узлах на базе союзных доминаторов",
         )?;
         f.key(
             "NodeRate",
             &mut self.node_rate,
             0.0,
             1.0,
-            "Доля цены в узлах на научной базеб",
+            "Доля цены в узлах на научной базе",
         )?;
         f.key(
             "PriceDivisor",
@@ -3094,7 +3094,7 @@ impl Improvement {
                 &mut self.cost[i],
                 0.0,
                 10.0,
-                "Доля цены улучшения на базе и в прибавке к стоимостиб",
+                "Доля цены улучшения на базе и в прибавке к стоимости",
             )?;
             for (name, p, max) in [
                 ("Armor", &mut self.armor[i], 100),
@@ -3590,103 +3590,103 @@ impl ArtifactRules {
 
 parameters! {
     Appraisal {
-        speed_floor: f64 = 100.0, 1.0, 1000.0, "SpeedFloor", "Минимальная скорость для оценки дальностиа";
-        blind_missile: f64 = 0.1, 0.0, 1.0, "BlindMissile", "Доля ракетного урона без радараа";
-        shield_floor: f64 = 5.0, 0.01, 100.0, "ShieldFloor", "Нижняя граница делителя защитыа";
-        shield_pivot: f64 = 45.0, 1.0, 100.0, "ShieldPivot", "Порог второй поправки защитыа";
-        hook_cap: f64 = 250.0, 0.0, 5000.0, "HookCap", "Верхний предел линейной части оценки захватаа";
-        hook_factor: f64 = 0.1, 0.0, 10.0, "HookFactor", "Коэффициент дополнительной части оценки захватаа";
-        size_limit: f64 = 4.0, 1.01, 100.0, "SizeLimit", "Максимум массы в средних корпусаха";
-        size_low: f64 = 0.333, 0.0, 1.0, "SizeLow", "Доля оценки при предельной массеа";
-        hull_part: f64 = 0.1, 0.0, 1.0, "HullPart", "Доля корпуса при оценке массыа";
-        frag_floor: f64 = 0.1, 0.001, 10.0, "FragFloor", "Минимальный делитель (хрупкость корпуса) в оценке дроида у всех видов кораблейа";
-        trader_bonus: f64 = 1.3, 0.0, 10.0, "TraderBonus", "Предпочтение торговца по специализацииа";
-        pirate_speed_ratio: f64 = 1.2, 0.0, 10.0, "PirateSpeedRatio", "Поправка пирата на соотношение скоростейа";
-        pirate_bonus: f64 = 1.3, 0.0, 10.0, "PirateBonus", "Предпочтение пирата по специализацииа";
-        pirate_penalty: f64 = 0.7, 0.0, 10.0, "PiratePenalty", "Ослабление оценки урона пиратома";
-        ranger_bonus: f64 = 1.3, 0.0, 10.0, "RangerBonus", "Предпочтение рейнджера по карьереа";
-        trader_noise: i32 = 20, 0, 99, "TraderNoise", "Размах шума у торговцаа";
-        pirate_noise: i32 = 25, 0, 99, "PirateNoise", "Размах шума у пиратаа";
-        ranger_noise: i32 = 15, 0, 99, "RangerNoise", "Размах шума у рейнджераа";
-        warrior_noise: i32 = 10, 0, 99, "WarriorNoise", "Размах шума у воинаа";
-        trader_armor: f64 = 150.0, 0.0, 5000.0, "TraderArmor", "Вес брони у торговцаа";
-        trader_fuel: f64 = 3.5, 0.0, 5000.0, "TraderFuel", "Вес топлива у торговцаа";
-        trader_speed: f64 = 1.1, 0.0, 5000.0, "TraderSpeed", "Вес скорости у торговцаа";
-        trader_jump: f64 = 30.0, 0.0, 5000.0, "TraderJump", "Вес прыжка у торговцаа";
-        trader_radar: f64 = 0.07, 0.0, 5000.0, "TraderRadar", "Вес радара у торговцаа";
-        trader_scanner: f64 = 3.0, 0.0, 5000.0, "TraderScanner", "Вес сканера у торговцаа";
-        trader_scan_tag: f64 = 20.0, 0.0, 5000.0, "TraderScanTag", "Вес метки сканера у торговцаа";
-        trader_droid: f64 = 8.0, 0.0, 5000.0, "TraderDroid", "Вес дроида у торговцаа";
-        trader_shield: f64 = 6.0, 0.0, 5000.0, "TraderShield", "Вес защиты у торговцаа";
-        trader_damage: f64 = 9.0, 0.0, 5000.0, "TraderDamage", "Вес урона у торговцаа";
-        trader_missile: f64 = 9.0, 0.0, 5000.0, "TraderMissile", "Вес ракетного урона у торговцаа";
-        trader_range: f64 = 1.2, 0.0, 5000.0, "TraderRange", "Вес дальности у торговцаа";
-        trader_mass: f64 = 5500.0, 0.0, 100000.0, "TraderMass", "Вес массы у торговцаа";
+        speed_floor: f64 = 100.0, 1.0, 1000.0, "SpeedFloor", "Минимальная скорость для оценки дальности";
+        blind_missile: f64 = 0.1, 0.0, 1.0, "BlindMissile", "Доля ракетного урона без радара";
+        shield_floor: f64 = 5.0, 0.01, 100.0, "ShieldFloor", "Нижняя граница делителя защиты";
+        shield_pivot: f64 = 45.0, 1.0, 100.0, "ShieldPivot", "Порог второй поправки защиты";
+        hook_cap: f64 = 250.0, 0.0, 5000.0, "HookCap", "Верхний предел линейной части оценки захвата";
+        hook_factor: f64 = 0.1, 0.0, 10.0, "HookFactor", "Коэффициент дополнительной части оценки захвата";
+        size_limit: f64 = 4.0, 1.01, 100.0, "SizeLimit", "Максимум массы в средних корпусах";
+        size_low: f64 = 0.333, 0.0, 1.0, "SizeLow", "Доля оценки при предельной массе";
+        hull_part: f64 = 0.1, 0.0, 1.0, "HullPart", "Доля корпуса при оценке массы";
+        frag_floor: f64 = 0.1, 0.001, 10.0, "FragFloor", "Минимальный делитель (хрупкость корпуса) в оценке дроида у всех видов кораблей";
+        trader_bonus: f64 = 1.3, 0.0, 10.0, "TraderBonus", "Предпочтение торговца по специализации";
+        pirate_speed_ratio: f64 = 1.2, 0.0, 10.0, "PirateSpeedRatio", "Поправка пирата на соотношение скоростей";
+        pirate_bonus: f64 = 1.3, 0.0, 10.0, "PirateBonus", "Предпочтение пирата по специализации";
+        pirate_penalty: f64 = 0.7, 0.0, 10.0, "PiratePenalty", "Ослабление оценки урона пиратом";
+        ranger_bonus: f64 = 1.3, 0.0, 10.0, "RangerBonus", "Предпочтение рейнджера по карьере";
+        trader_noise: i32 = 20, 0, 99, "TraderNoise", "Размах шума у торговца";
+        pirate_noise: i32 = 25, 0, 99, "PirateNoise", "Размах шума у пирата";
+        ranger_noise: i32 = 15, 0, 99, "RangerNoise", "Размах шума у рейнджера";
+        warrior_noise: i32 = 10, 0, 99, "WarriorNoise", "Размах шума у воина";
+        trader_armor: f64 = 150.0, 0.0, 5000.0, "TraderArmor", "Вес брони у торговца";
+        trader_fuel: f64 = 3.5, 0.0, 5000.0, "TraderFuel", "Вес топлива у торговца";
+        trader_speed: f64 = 1.1, 0.0, 5000.0, "TraderSpeed", "Вес скорости у торговца";
+        trader_jump: f64 = 30.0, 0.0, 5000.0, "TraderJump", "Вес прыжка у торговца";
+        trader_radar: f64 = 0.07, 0.0, 5000.0, "TraderRadar", "Вес радара у торговца";
+        trader_scanner: f64 = 3.0, 0.0, 5000.0, "TraderScanner", "Вес сканера у торговца";
+        trader_scan_tag: f64 = 20.0, 0.0, 5000.0, "TraderScanTag", "Вес метки сканера у торговца";
+        trader_droid: f64 = 8.0, 0.0, 5000.0, "TraderDroid", "Вес дроида у торговца";
+        trader_shield: f64 = 6.0, 0.0, 5000.0, "TraderShield", "Вес защиты у торговца";
+        trader_damage: f64 = 9.0, 0.0, 5000.0, "TraderDamage", "Вес урона у торговца";
+        trader_missile: f64 = 9.0, 0.0, 5000.0, "TraderMissile", "Вес ракетного урона у торговца";
+        trader_range: f64 = 1.2, 0.0, 5000.0, "TraderRange", "Вес дальности у торговца";
+        trader_mass: f64 = 5500.0, 0.0, 100000.0, "TraderMass", "Вес массы у торговца";
         trader_hull_part: f64 = 0.2, 0.0, 1.0, "TraderHullPart", "Доля корпуса при оценке массы у торговца";
-        pirate_armor: f64 = 150.0, 0.0, 5000.0, "PirateArmor", "Вес брони у пиратаа";
-        pirate_fuel: f64 = 2.0, 0.0, 5000.0, "PirateFuel", "Вес топлива у пиратаа";
-        pirate_speed: f64 = 1.2, 0.0, 5000.0, "PirateSpeed", "Вес скорости у пиратаа";
-        pirate_jump: f64 = 20.0, 0.0, 5000.0, "PirateJump", "Вес прыжка у пиратаа";
-        pirate_radar: f64 = 0.05, 0.0, 5000.0, "PirateRadar", "Вес радара у пиратаа";
-        pirate_scanner: f64 = 10.0, 0.0, 5000.0, "PirateScanner", "Вес сканера у пиратаа";
-        pirate_scan_tag: f64 = 35.0, 0.0, 5000.0, "PirateScanTag", "Вес метки сканера у пиратаа";
-        pirate_droid: f64 = 10.0, 0.0, 5000.0, "PirateDroid", "Вес дроида у пиратаа";
-        pirate_hook: f64 = 1.3, 0.0, 5000.0, "PirateHook", "Вес захвата у пиратаа";
-        pirate_shield: f64 = 5.0, 0.0, 5000.0, "PirateShield", "Вес защиты у пиратаа";
-        pirate_damage: f64 = 12.0, 0.0, 5000.0, "PirateDamage", "Вес урона у пиратаа";
-        pirate_missile: f64 = 12.0, 0.0, 5000.0, "PirateMissile", "Вес ракетного урона у пиратаа";
-        pirate_hook_range: f64 = 0.1, 0.0, 5000.0, "PirateHookRange", "Вес дальности захвата у пиратаа";
-        pirate_mass: f64 = 6000.0, 0.0, 100000.0, "PirateMass", "Вес массы у пиратаа";
-        ranger_armor: f64 = 200.0, 0.0, 5000.0, "RangerArmor", "Вес брони у рейнджераа";
-        ranger_fuel: f64 = 2.5, 0.0, 5000.0, "RangerFuel", "Вес топлива у рейнджераа";
-        ranger_jump: f64 = 25.0, 0.0, 5000.0, "RangerJump", "Вес прыжка у рейнджераа";
-        ranger_radar: f64 = 0.063, 0.0, 5000.0, "RangerRadar", "Вес радара у рейнджераа";
-        ranger_scanner: f64 = 5.0, 0.0, 5000.0, "RangerScanner", "Вес сканера у рейнджераа";
-        ranger_scan_tag: f64 = 20.0, 0.0, 5000.0, "RangerScanTag", "Вес метки сканера у рейнджераа";
-        ranger_droid: f64 = 10.0, 0.0, 5000.0, "RangerDroid", "Вес дроида у рейнджераа";
-        ranger_hook: f64 = 1.5, 0.0, 5000.0, "RangerHook", "Вес захвата у рейнджераа";
-        ranger_shield: f64 = 5.0, 0.0, 5000.0, "RangerShield", "Вес защиты у рейнджераа";
-        ranger_damage: f64 = 10.0, 0.0, 5000.0, "RangerDamage", "Вес урона у рейнджераа";
-        ranger_missile: f64 = 10.0, 0.0, 5000.0, "RangerMissile", "Вес ракетного урона у рейнджераа";
-        ranger_hook_range: f64 = 0.15, 0.0, 5000.0, "RangerHookRange", "Вес дальности захвата у рейнджераа";
-        ranger_mass: f64 = 5000.0, 0.0, 100000.0, "RangerMass", "Вес массы у рейнджераа";
-        warrior_armor: f64 = 200.0, 0.0, 5000.0, "WarriorArmor", "Вес брони у военногоа";
-        warrior_fuel: f64 = 0.5, 0.0, 5000.0, "WarriorFuel", "Вес топлива у военногоа";
-        flag_fuel: f64 = 0.25, 0.0, 5000.0, "FlagFuel", "Вес топлива у флагманаа";
-        warrior_speed: f64 = 0.2, 0.0, 5000.0, "WarriorSpeed", "Вес скорости у военногоа";
-        warrior_jump: f64 = 5.0, 0.0, 5000.0, "WarriorJump", "Вес прыжка у военногоа";
-        warrior_radar: f64 = 0.025, 0.0, 5000.0, "WarriorRadar", "Вес радара у военногоа";
-        flag_radar: f64 = 0.0375, 0.0, 5000.0, "FlagRadar", "Вес радара у флагманаа";
-        warrior_scanner: f64 = 3.0, 0.0, 5000.0, "WarriorScanner", "Вес сканера у военногоа";
-        warrior_scan_tag: f64 = 30.0, 0.0, 5000.0, "WarriorScanTag", "Вес метки сканера у военногоа";
-        warrior_droid: f64 = 10.0, 0.0, 5000.0, "WarriorDroid", "Вес дроида у военногоа";
-        flag_droid: f64 = 1.5, 0.0, 5000.0, "FlagDroid", "Вес дроида у флагманаа";
-        warrior_hook: f64 = 1.3, 0.0, 5000.0, "WarriorHook", "Вес захвата у военногоа";
-        warrior_shield: f64 = 5.0, 0.0, 5000.0, "WarriorShield", "Вес защиты у военногоа";
-        warrior_damage: f64 = 12.0, 0.0, 5000.0, "WarriorDamage", "Вес урона у военногоа";
-        warrior_missile: f64 = 12.0, 0.0, 5000.0, "WarriorMissile", "Вес ракетного урона у военногоа";
-        flag_range: f64 = 3.0, 0.0, 5000.0, "FlagRange", "Вес дальности у флагманаа";
-        warrior_range: f64 = 1.5, 0.0, 5000.0, "WarriorRange", "Вес дальности у военногоа";
-        warrior_mass: f64 = 1000.0, 0.0, 100000.0, "WarriorMass", "Вес массы у военногоа";
+        pirate_armor: f64 = 150.0, 0.0, 5000.0, "PirateArmor", "Вес брони у пирата";
+        pirate_fuel: f64 = 2.0, 0.0, 5000.0, "PirateFuel", "Вес топлива у пирата";
+        pirate_speed: f64 = 1.2, 0.0, 5000.0, "PirateSpeed", "Вес скорости у пирата";
+        pirate_jump: f64 = 20.0, 0.0, 5000.0, "PirateJump", "Вес прыжка у пирата";
+        pirate_radar: f64 = 0.05, 0.0, 5000.0, "PirateRadar", "Вес радара у пирата";
+        pirate_scanner: f64 = 10.0, 0.0, 5000.0, "PirateScanner", "Вес сканера у пирата";
+        pirate_scan_tag: f64 = 35.0, 0.0, 5000.0, "PirateScanTag", "Вес метки сканера у пирата";
+        pirate_droid: f64 = 10.0, 0.0, 5000.0, "PirateDroid", "Вес дроида у пирата";
+        pirate_hook: f64 = 1.3, 0.0, 5000.0, "PirateHook", "Вес захвата у пирата";
+        pirate_shield: f64 = 5.0, 0.0, 5000.0, "PirateShield", "Вес защиты у пирата";
+        pirate_damage: f64 = 12.0, 0.0, 5000.0, "PirateDamage", "Вес урона у пирата";
+        pirate_missile: f64 = 12.0, 0.0, 5000.0, "PirateMissile", "Вес ракетного урона у пирата";
+        pirate_hook_range: f64 = 0.1, 0.0, 5000.0, "PirateHookRange", "Вес дальности захвата у пирата";
+        pirate_mass: f64 = 6000.0, 0.0, 100000.0, "PirateMass", "Вес массы у пирата";
+        ranger_armor: f64 = 200.0, 0.0, 5000.0, "RangerArmor", "Вес брони у рейнджера";
+        ranger_fuel: f64 = 2.5, 0.0, 5000.0, "RangerFuel", "Вес топлива у рейнджера";
+        ranger_jump: f64 = 25.0, 0.0, 5000.0, "RangerJump", "Вес прыжка у рейнджера";
+        ranger_radar: f64 = 0.063, 0.0, 5000.0, "RangerRadar", "Вес радара у рейнджера";
+        ranger_scanner: f64 = 5.0, 0.0, 5000.0, "RangerScanner", "Вес сканера у рейнджера";
+        ranger_scan_tag: f64 = 20.0, 0.0, 5000.0, "RangerScanTag", "Вес метки сканера у рейнджера";
+        ranger_droid: f64 = 10.0, 0.0, 5000.0, "RangerDroid", "Вес дроида у рейнджера";
+        ranger_hook: f64 = 1.5, 0.0, 5000.0, "RangerHook", "Вес захвата у рейнджера";
+        ranger_shield: f64 = 5.0, 0.0, 5000.0, "RangerShield", "Вес защиты у рейнджера";
+        ranger_damage: f64 = 10.0, 0.0, 5000.0, "RangerDamage", "Вес урона у рейнджера";
+        ranger_missile: f64 = 10.0, 0.0, 5000.0, "RangerMissile", "Вес ракетного урона у рейнджера";
+        ranger_hook_range: f64 = 0.15, 0.0, 5000.0, "RangerHookRange", "Вес дальности захвата у рейнджера";
+        ranger_mass: f64 = 5000.0, 0.0, 100000.0, "RangerMass", "Вес массы у рейнджера";
+        warrior_armor: f64 = 200.0, 0.0, 5000.0, "WarriorArmor", "Вес брони у военного";
+        warrior_fuel: f64 = 0.5, 0.0, 5000.0, "WarriorFuel", "Вес топлива у военного";
+        flag_fuel: f64 = 0.25, 0.0, 5000.0, "FlagFuel", "Вес топлива у флагмана";
+        warrior_speed: f64 = 0.2, 0.0, 5000.0, "WarriorSpeed", "Вес скорости у военного";
+        warrior_jump: f64 = 5.0, 0.0, 5000.0, "WarriorJump", "Вес прыжка у военного";
+        warrior_radar: f64 = 0.025, 0.0, 5000.0, "WarriorRadar", "Вес радара у военного";
+        flag_radar: f64 = 0.0375, 0.0, 5000.0, "FlagRadar", "Вес радара у флагмана";
+        warrior_scanner: f64 = 3.0, 0.0, 5000.0, "WarriorScanner", "Вес сканера у военного";
+        warrior_scan_tag: f64 = 30.0, 0.0, 5000.0, "WarriorScanTag", "Вес метки сканера у военного";
+        warrior_droid: f64 = 10.0, 0.0, 5000.0, "WarriorDroid", "Вес дроида у военного";
+        flag_droid: f64 = 1.5, 0.0, 5000.0, "FlagDroid", "Вес дроида у флагмана";
+        warrior_hook: f64 = 1.3, 0.0, 5000.0, "WarriorHook", "Вес захвата у военного";
+        warrior_shield: f64 = 5.0, 0.0, 5000.0, "WarriorShield", "Вес защиты у военного";
+        warrior_damage: f64 = 12.0, 0.0, 5000.0, "WarriorDamage", "Вес урона у военного";
+        warrior_missile: f64 = 12.0, 0.0, 5000.0, "WarriorMissile", "Вес ракетного урона у военного";
+        flag_range: f64 = 3.0, 0.0, 5000.0, "FlagRange", "Вес дальности у флагмана";
+        warrior_range: f64 = 1.5, 0.0, 5000.0, "WarriorRange", "Вес дальности у военного";
+        warrior_mass: f64 = 1000.0, 0.0, 100000.0, "WarriorMass", "Вес массы у военного";
         base_fuel: f64 = 2.5, 0.0, 5000.0, "BaseFuel", "Вес топлива у доминатора";
         base_jump: f64 = 25.0, 0.0, 5000.0, "BaseJump", "Вес прыжка у доминатора";
         base_radar: f64 = 0.05, 0.0, 5000.0, "BaseRadar", "Вес радара у доминатора";
         base_scanner: f64 = 5.0, 0.0, 5000.0, "BaseScanner", "Вес сканера у доминатора";
-        drone_armor: f64 = 200.0, 0.0, 5000.0, "DroneArmor", "Вес брони у дронаа";
-        drone_scan_tag: f64 = 20.0, 0.0, 5000.0, "DroneScanTag", "Вес метки сканера у дронаа";
-        drone_droid: f64 = 10.0, 0.0, 5000.0, "DroneDroid", "Вес дроида у дронаа";
-        drone_shield: f64 = 5.0, 0.0, 5000.0, "DroneShield", "Вес защиты у дронаа";
-        drone_damage: f64 = 10.0, 0.0, 5000.0, "DroneDamage", "Вес урона у дронаа";
-        drone_missile: f64 = 10.0, 0.0, 5000.0, "DroneMissile", "Вес ракетного урона у дронаа";
-        drone_hook_range: f64 = 0.1, 0.0, 5000.0, "DroneHookRange", "Вес дальности захвата у дронаа";
-        drone_mass: f64 = 5000.0, 0.0, 100000.0, "DroneMass", "Вес массы у дронаа";
-        station_armor: f64 = 300.0, 0.0, 5000.0, "StationArmor", "Вес брони у станцииа";
-        station_scan_tag: f64 = 20.0, 0.0, 5000.0, "StationScanTag", "Вес метки сканера у станцииа";
-        station_droid: f64 = 20.0, 0.0, 5000.0, "StationDroid", "Вес дроида у станцииа";
-        station_shield: f64 = 8.0, 0.0, 5000.0, "StationShield", "Вес защиты у станцииа";
-        station_damage: f64 = 10.0, 0.0, 5000.0, "StationDamage", "Вес урона у станцииа";
-        station_missile: f64 = 10.0, 0.0, 5000.0, "StationMissile", "Вес ракетного урона у станцииа";
-        station_hook_range: f64 = 1.5, 0.0, 5000.0, "StationHookRange", "Вес дальности захвата у станцииа";
+        drone_armor: f64 = 200.0, 0.0, 5000.0, "DroneArmor", "Вес брони у дрона";
+        drone_scan_tag: f64 = 20.0, 0.0, 5000.0, "DroneScanTag", "Вес метки сканера у дрона";
+        drone_droid: f64 = 10.0, 0.0, 5000.0, "DroneDroid", "Вес дроида у дрона";
+        drone_shield: f64 = 5.0, 0.0, 5000.0, "DroneShield", "Вес защиты у дрона";
+        drone_damage: f64 = 10.0, 0.0, 5000.0, "DroneDamage", "Вес урона у дрона";
+        drone_missile: f64 = 10.0, 0.0, 5000.0, "DroneMissile", "Вес ракетного урона у дрона";
+        drone_hook_range: f64 = 0.1, 0.0, 5000.0, "DroneHookRange", "Вес дальности захвата у дрона";
+        drone_mass: f64 = 5000.0, 0.0, 100000.0, "DroneMass", "Вес массы у дрона";
+        station_armor: f64 = 300.0, 0.0, 5000.0, "StationArmor", "Вес брони у станции";
+        station_scan_tag: f64 = 20.0, 0.0, 5000.0, "StationScanTag", "Вес метки сканера у станции";
+        station_droid: f64 = 20.0, 0.0, 5000.0, "StationDroid", "Вес дроида у станции";
+        station_shield: f64 = 8.0, 0.0, 5000.0, "StationShield", "Вес защиты у станции";
+        station_damage: f64 = 10.0, 0.0, 5000.0, "StationDamage", "Вес урона у станции";
+        station_missile: f64 = 10.0, 0.0, 5000.0, "StationMissile", "Вес ракетного урона у станции";
+        station_hook_range: f64 = 1.5, 0.0, 5000.0, "StationHookRange", "Вес дальности захвата у станции";
     }
 }
 
@@ -4251,26 +4251,26 @@ parameters! {
         pirate_area: f64 = 0.3, 0.0, 10.0, "PirateArea", "Пират, область";
         disable: f64 = 4.0, 0.0, 10.0, "Disable", "Пират, вывод из строя";
         missile: f64 = 1.2, 0.0, 10.0, "Missile", "Пират, ракетный класс";
-        base_destruct: f64 = 1.05, 0.0, 10.0, "BaseDestruct", "Дрон и доминатор, разрушениеа";
-        base_drain: f64 = 1.5, 0.0, 10.0, "BaseDrain", "Дрон и доминатор, откачкаа";
-        base_shock: f64 = 1.1, 0.0, 10.0, "BaseShock", "Дрон и доминатор, шока";
-        base_shock_extra: f64 = 0.05, 0.0, 10.0, "BaseShockExtra", "Дрон и доминатор, добавка шокаа";
-        base_acid: f64 = 1.1, 0.0, 10.0, "BaseAcid", "Дрон и доминатор, кислотаа";
-        base_magnetic: f64 = 1.1, 0.0, 10.0, "BaseMagnetic", "Дрон и доминатор, магнита";
-        base_scan: f64 = 0.1, 0.0, 10.0, "BaseScan", "Дрон и доминатор, сканированиеа";
-        base_scan_slow: f64 = 0.05, 0.0, 10.0, "BaseScanSlow", "Дрон и доминатор, сканирование с замедлением двигателяа";
-        base_destruct_extra: f64 = 1.0, 0.0, 100.0, "BaseDestructExtra", "Дрон и доминатор, добавка разрушенияа";
-        base_decelerate: f64 = 2.0, 0.0, 100.0, "BaseDecelerate", "Дрон и доминатор, добавка сбоева";
-        base_decelerate_art: f64 = 5.0, 0.0, 100.0, "BaseDecelerateArt", "Дрон и доминатор, добавка артефакта сбоева";
-        base_acid_extra: f64 = 2.0, 0.0, 10.0, "BaseAcidExtra", "Дрон и доминатор, добавка кислотыа";
-        base_extra: f64 = 5.0, 0.0, 100.0, "BaseExtra", "Дрон и доминатор, добавка сканированияа";
-        base_slow_extra: f64 = 1.0, 0.0, 100.0, "BaseSlowExtra", "Дрон и доминатор, добавка замедления двигателяа";
-        base_torpedo: f64 = 0.5, 0.0, 10.0, "BaseTorpedo", "Дрон и доминатор, торпеда и снаряд-ракетаа";
-        base_chain: f64 = 1.1, 0.0, 10.0, "BaseChain", "Дрон и доминатор, цепочкаа";
-        base_chain_extra: f64 = 0.2, 0.0, 10.0, "BaseChainExtra", "Дрон и доминатор, следующее звеноа";
-        base_splash: f64 = 1.0, 0.0, 10.0, "BaseSplash", "Дрон и доминатор, соседние целиа";
-        base_explosion: f64 = 0.1, 0.0, 10.0, "BaseExplosion", "Дрон и доминатор, взрыва";
-        base_area: f64 = 1.3, 0.0, 10.0, "BaseArea", "Дрон и доминатор, областьа";
+        base_destruct: f64 = 1.05, 0.0, 10.0, "BaseDestruct", "Дрон и доминатор, разрушение";
+        base_drain: f64 = 1.5, 0.0, 10.0, "BaseDrain", "Дрон и доминатор, откачка";
+        base_shock: f64 = 1.1, 0.0, 10.0, "BaseShock", "Дрон и доминатор, шок";
+        base_shock_extra: f64 = 0.05, 0.0, 10.0, "BaseShockExtra", "Дрон и доминатор, добавка шока";
+        base_acid: f64 = 1.1, 0.0, 10.0, "BaseAcid", "Дрон и доминатор, кислота";
+        base_magnetic: f64 = 1.1, 0.0, 10.0, "BaseMagnetic", "Дрон и доминатор, магнит";
+        base_scan: f64 = 0.1, 0.0, 10.0, "BaseScan", "Дрон и доминатор, сканирование";
+        base_scan_slow: f64 = 0.05, 0.0, 10.0, "BaseScanSlow", "Дрон и доминатор, сканирование с замедлением двигателя";
+        base_destruct_extra: f64 = 1.0, 0.0, 100.0, "BaseDestructExtra", "Дрон и доминатор, добавка разрушения";
+        base_decelerate: f64 = 2.0, 0.0, 100.0, "BaseDecelerate", "Дрон и доминатор, добавка сбоев";
+        base_decelerate_art: f64 = 5.0, 0.0, 100.0, "BaseDecelerateArt", "Дрон и доминатор, добавка артефакта сбоев";
+        base_acid_extra: f64 = 2.0, 0.0, 10.0, "BaseAcidExtra", "Дрон и доминатор, добавка кислоты";
+        base_extra: f64 = 5.0, 0.0, 100.0, "BaseExtra", "Дрон и доминатор, добавка сканирования";
+        base_slow_extra: f64 = 1.0, 0.0, 100.0, "BaseSlowExtra", "Дрон и доминатор, добавка замедления двигателя";
+        base_torpedo: f64 = 0.5, 0.0, 10.0, "BaseTorpedo", "Дрон и доминатор, торпеда и снаряд-ракета";
+        base_chain: f64 = 1.1, 0.0, 10.0, "BaseChain", "Дрон и доминатор, цепочка";
+        base_chain_extra: f64 = 0.2, 0.0, 10.0, "BaseChainExtra", "Дрон и доминатор, следующее звено";
+        base_splash: f64 = 1.0, 0.0, 10.0, "BaseSplash", "Дрон и доминатор, соседние цели";
+        base_explosion: f64 = 0.1, 0.0, 10.0, "BaseExplosion", "Дрон и доминатор, взрыв";
+        base_area: f64 = 1.3, 0.0, 10.0, "BaseArea", "Дрон и доминатор, область";
         noise: i32 = 20, 0, 100, "Noise", "Разброс";
         shield_start: f64 = 0.5, 0.0, 10.0, "ShieldStart", "Защита на первом уровне";
         shield_end: f64 = 1.2, 0.0, 10.0, "ShieldEnd", "Защита на восьмом уровне";
@@ -4361,7 +4361,7 @@ impl StationKit {
             for (left, right, field, limit, desc) in [
                 (lo, hi, "Mass", 100000, "Базовая масса корпуса станции"),
                 (lmin, lmax, "Level", 8, "Уровень корпуса станции"),
-                (a, b, "Droid", 8, "Уровень дроида станцииа"),
+                (a, b, "Droid", 8, "Уровень дроида станции"),
             ] {
                 let low = name(field) + "Min";
                 let high = name(field) + "Max";
@@ -4381,14 +4381,14 @@ impl StationKit {
                 &mut self.shield_min[i],
                 1,
                 8,
-                "Нижний уровень защиты станцииа",
+                "Нижний уровень защиты станции",
             )?;
             f.key(
                 &name("Shield"),
                 &mut self.shield[i],
                 1,
                 8,
-                "Верхний уровень защиты станцииа",
+                "Верхний уровень защиты станции",
             )?;
             f.ordered(
                 &name("ShieldMin"),
@@ -4401,7 +4401,7 @@ impl StationKit {
                 &mut self.range[i],
                 0,
                 10000,
-                "Нижний предел дальности станцииа",
+                "Нижний предел дальности станции",
             )?;
         }
         Ok(())
@@ -5614,7 +5614,7 @@ parameters! {
 
 parameters! {
     CatchUp {
-        experience_decay: f64 = 1e-6, 0.0, 1.0, "ExperienceDecay", "Снижение прироста опыта";
+        experience_decay: f64 = 1e-6, 0.0, 1.0, "ExperienceDecay", "Не действует: опыт прогресса прибавляется целиком; ключ оставлен для старых файлов";
         start_min: f64 = 5.0, 0.0, 100.0, "StartMin", "Стартовое число улучшений от";
         start_max: f64 = 50.0, 0.0, 100.0, "StartMax", "Стартовое число улучшений до";
         cycle: i32 = 53, 1, 10000, "Cycle", "Период развития в космосе";
@@ -5664,6 +5664,7 @@ parameters! {
         landing_radius: f64 = 0.7, 0.0, 1.0, "LandingRadius", "Доля радиуса планеты";
         base_far: f64 = 400.0, 0.0, 10000000.0, "BaseFar", "Дальний подход к базе";
         base_near: f64 = 200.0, 0.0, 10000000.0, "BaseNear", "Точка подхода к базе";
+        dock_shift: i32 = 5, 0, 100, "DockShift", "Сдвиг точки стыковки у стоящего ровно в ней";
         exit_tries: u32 = 5u32, 0, 100, "ExitTries", "Дополнительные попытки взлёта";
         takeoff: f64 = 400.0, 0.0, 10000000.0, "Takeoff", "Расстояние вылета";
         takeoff_angle: i32 = 5, 0, 100, "TakeoffAngle", "Разброс курса взлёта";
@@ -5759,6 +5760,7 @@ parameters! {
         transport_hp: f64 = 0.5, 0.0, 10.0, "TransportHp", "Множитель целостности транспорта";
         transport_base: f64 = 0.2, 0.0, 10.0, "TransportBase", "Поправка целостности транспорта";
         pirate_hp: f64 = 0.6, 0.0, 10.0, "PirateHp", "Порог прочности пирата";
+        military_hp: f64 = 0.5, 0.0, 10.0, "MilitaryHp", "Порог прочности военного для выкупа";
         pressure_div: f64 = 2.0, 0.001, 1000.0, "PressureDiv", "Делитель при давлении";
         ranger_license: f64 = 1.15, 0.0, 10.0, "RangerLicense", "Лицензия против рейнджера";
         ranger_hp: f64 = 80.0, 0.0, 100.0, "RangerHp", "Порог прочности рейнджера";
@@ -5824,8 +5826,8 @@ parameters! {
         ranger_license: f64 = 1.15, 0.0, 10.0, "RangerLicense", "Влияние лицензии на рейнджера";
         trader_license: f64 = 0.8, 0.0, 10.0, "TraderLicense", "Влияние лицензии на транспорт";
         shown: f64 = 0.8, 0.0, 1.0, "Shown", "Порог показа отказа игроку";
-        ranger_points: u32 = 2, 0, 10000, "RangerPoints", "Пиратские очки за вымогательство у рейнджераа";
-        trader_points: u32 = 1, 0, 10000, "TraderPoints", "Пиратские очки за вымогательство у транспортаа";
+        ranger_points: u32 = 2, 0, 10000, "RangerPoints", "Пиратские очки за вымогательство у рейнджера";
+        trader_points: u32 = 1, 0, 10000, "TraderPoints", "Пиратские очки за вымогательство у транспорта";
         goods_passes: usize = 3, 1, 100, "GoodsPasses", "Число проходов по товарам";
         goods_div_min: f64 = 2.0, 1.0, 100.0, "GoodsDivMin", "Минимальный делитель количества";
         goods_div_max: f64 = 8.0, 1.0, 100.0, "GoodsDivMax", "Максимальный делитель количества";

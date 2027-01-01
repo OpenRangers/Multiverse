@@ -14,10 +14,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Картинка доминатора вместо картинки обычного корабля: не игрок,
-/// не доминатор, не станция и не транклюкатор; серия `id mod 3` (Блазер, Келлер, Террон), вид `(id shr 1) mod 7 + 1`.
+/// не доминатор, не станция, не транклюкатор и не тот, кому облик дал скрипт; серия `id mod 3` (Блазер, Келлер, Террон),
+/// вид `(id shr 1) mod 7 + 1`.
 pub(crate) fn dom_graph(s: &ShipInfo) -> Option<String> {
     let rest = s.graph.strip_prefix("Ship.")?;
     if s.station
+        || s.script_look
         || s.player.is_some()
         || s.owner == 5
         || ["Blazer.", "Keller.", "Terron.", "Tranclucator"]
@@ -589,26 +591,30 @@ impl Game {
     }
 
     /// Не подменять загружающуюся анимацию шаром даже на один кадр. Для отсутствующей
-    /// в установке графики оставляем обычное запасное изображение планеты.
+    /// в установке графики оставляем обычное запасное изображение планеты. Анимация — с кадра 0, а при следующем показе — с
+    /// того, на котором сцену закрыли.
     pub(super) fn draw_planet_station(
-        &self,
+        &mut self,
         gfx: &Gfx,
         out: &mut Vec<Draw>,
         id: u32,
         at: (f32, f32),
     ) -> bool {
-        let Some(art) = self.scene.planet_stations.get(&id) else {
+        let Some(art) = self.scene.planet_stations.get(&id).cloned() else {
             return false;
         };
         let Some(img) = self.art_tex(&art.key) else {
             return self.pending.contains(&art.key);
         };
-        let frame = img.1.frame_at(start_of(id), self.now_ms, 60);
+        let frame = img
+            .1
+            .frame_at(0, self.sky.planet_station_ms(id, self.now_ms), 60);
         self.blit_at(gfx, out, &img, frame, at, 1.0);
         true
     }
 
-    /// Станции и боссы слоя `layer`: родной холст `.gai`, без поворота, центр холста в `Trunc(x, y)`.
+    /// Станции и боссы слоя `layer`: родной холст `.gai`, без поворота, центр холста в `Trunc(x, y)`. `ships` — по
+    /// очереди появления: кто раньше, тот сверху.
     pub(super) fn draw_stations(
         &mut self,
         gfx: &Gfx,
@@ -622,7 +628,7 @@ impl Game {
             .iter()
             .flat_map(|tail| tail.victims(tick))
             .filter(|(target, _)| !ships.iter().any(|live| live.id == target.id));
-        for (p, old) in ships.iter().map(|s| (s, None)).chain(dying) {
+        for (p, old) in self.stage.back_to_front(ships, dying) {
             let ((info, art), fade) = if let Some(dying) = old {
                 dying
             } else {
@@ -744,7 +750,7 @@ impl Game {
         }
     }
 
-    /// Астероиды: положения из плёнки по кадру, родной холст, вращение — сама анимация.
+    /// Астероиды: положения из плёнки по кадру, родной холст, вращение — сама анимация; первый по списку — сверху.
     pub(super) fn draw_asteroids(&mut self, gfx: &Gfx, out: &mut Vec<Draw>) {
         let Some(film) = &self.film else { return };
         // Растянутая плёнка — между кадрами.
@@ -752,7 +758,7 @@ impl Game {
             Some(f) => super::flow_film::asteroids(film, f),
             None => film.sample_asteroids(self.frame()),
         };
-        for p in poses {
+        for p in poses.into_iter().rev() {
             let Some(art) = self.scene.asteroids.iter().find(|a| a.id == p.id) else {
                 continue;
             };
@@ -775,20 +781,26 @@ impl Game {
             && !self.fx.item_removed(it.id, self.frame(), self.fx_tick())
     }
 
-    /// Предметы в космосе: родной холст, случайный начальный кадр, центр в `Trunc(x, y)`.
-    pub(super) fn draw_items(&self, gfx: &Gfx, out: &mut Vec<Draw>) {
+    /// Где предмет на этом кадре; `None` — его нет или он ещё не выпал.
+    pub(super) fn item_spot(&self, it: &ItemArt) -> Option<(f32, f32)> {
         let frame = self.frame();
-        for it in &self.scene.items {
+        if !self.item_shown(it) {
+            return None;
+        }
+        self.fx
+            .drop_at(it.id, frame)
+            .unwrap_or_else(|| Some(self.fx.pull_at(it.id, frame).unwrap_or((it.x, it.y))))
+    }
+
+    /// Предметы в космосе: родной холст, случайный начальный кадр, центр в `Trunc(x, y)`; кто появился раньше — сверху.
+    pub(super) fn draw_items(&self, gfx: &Gfx, out: &mut Vec<Draw>) {
+        let mut items: Vec<_> = (self.scene.items.iter())
+            .filter_map(|it| Some((it, self.item_spot(it)?)))
+            .collect();
+        self.stage.items.sort(&mut items, |i| i.0.id);
+        for (it, (x, y)) in items.into_iter().rev() {
             let Some(img) = self.art_tex(&it.key) else {
                 continue;
-            };
-            if !self.item_shown(it) {
-                continue;
-            }
-            let (x, y) = match self.fx.drop_at(it.id, frame) {
-                Some(Some(p)) => p,
-                Some(None) => continue,
-                None => self.fx.pull_at(it.id, frame).unwrap_or((it.x, it.y)),
             };
             let a = self.to_screen(gfx, x, y);
             let f = img.1.frame_at(start_of(it.id), self.now_ms, 50);
@@ -1189,7 +1201,8 @@ impl Game {
             .iter()
             .flat_map(|tail| tail.victims(tick))
             .filter(|(target, _)| !ships.iter().any(|live| live.id == target.id));
-        for (s, old) in ships.iter().map(|s| (s, None)).chain(dying) {
+        // Кто появился на сцене раньше — сверху.
+        for (s, old) in self.stage.back_to_front(ships, dying) {
             let ((info, art), fade) = if let Some(dying) = old {
                 dying
             } else {

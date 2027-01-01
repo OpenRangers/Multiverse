@@ -170,10 +170,10 @@ impl World {
             }
             ENGINE => {
                 f.push(("Speed", it.speed.to_string()));
-                f.push(("Jump", it.jump.to_string()));
+                f.push(("Jump", it.jump_range().to_string()));
             }
             45 => f.push(("Radius", it.radar.to_string())),
-            46 => f.push(("Power", it.scanner.to_string())),
+            46 => f.push(("Power", it.scan_level().to_string())),
             47 => f.push(("Repair", it.droid.to_string())),
             48 => {
                 f.push(("Power", it.hook_power.to_string()));

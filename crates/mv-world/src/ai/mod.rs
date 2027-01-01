@@ -106,6 +106,11 @@ pub struct Patch {
     pub group_step: Option<u16>,
     pub pressure: Option<f64>,
     pub in_fear: Option<bool>,
+    /// Итог первого пересчёта страха за сутки у рейнджера в космосе, из общей части: по нему — очередь планет. `None` — решение вне суток корабля.
+    pub(crate) first_fear: Option<bool>,
+    /// Страх последнего пересчёта перед выкупом преследователю: враг и давление набега этого же
+    /// пересчёта уже в корабле, дерево вида берёт его, а не считает заново.
+    pub(crate) fear_done: Option<bool>,
     /// Сглаженные скорости после общей части суток: своя и врагов.
     pub smooth_speeds: Option<(i32, i32)>,
     /// Скорость дня пересчитана событием суток (починка на месте): с текущим грузом и выходом двигателя после суточной
@@ -120,9 +125,10 @@ pub struct Patch {
     pub absolute: bool,
     /// Корабль на планете или у станции заправился до полного бака.
     pub refuel: bool,
-    /// Там же пополнены ракеты и торпеды — до полного, бесплатно; вдали от игрока —
-    /// и раз в 50 суток в любом месте ([`stay::rearm_due`]).
+    /// Там же пополнены ракеты и торпеды — до полного, бесплатно.
     pub(crate) rearm: bool,
+    /// То же вдали от игрока, раз в 50 суток в любом месте, — только у надетых орудий ([`stay::rearm_due`]).
+    pub(crate) rearm_worn: bool,
     /// Корабль выходит из группы военной операции (бой в звезде).
     pub leave_group: bool,
     /// Список «что подобрать» после занесения предметов в радиусе крюка.
@@ -517,13 +523,20 @@ fn near_battle(v: &View, c: &mut Ship, near: &[(ShipId, i32)], patch: &mut Patch
 }
 
 /// Следование NPC за кораблём, к которому отношение не хуже «плохого» (`≥ 10`), снимается в начале суток; напарника это
-/// не касается.
+/// не касается. За самим собой — тоже: отношение к себе 100.
 fn drops_friendly_follow(v: &View, s: &Ship) -> bool {
     s.order.kind == OrderKind::Follow
         && s.order.obj != s.ai.partner
-        && v.ship(s.order.obj).is_some_and(|t| {
-            t.id != s.id && relation::relation(v, s, t) >= v.w.rules.balance.conduct.hostile
-        })
+        && (v.ship(s.order.obj))
+            .is_some_and(|t| relation::relation(v, s, t) >= v.w.rules.balance.conduct.hostile)
+}
+
+/// Корабль без положительной скорости (нет двигателя или бака, перегруз) теряет в начале суток любой приказ, кроме
+/// телепорта; под замком приказов скрипта — нет.
+fn drops_stuck_order(v: &View, s: &Ship) -> bool {
+    !matches!(s.order.kind, OrderKind::None | OrderKind::Teleport)
+        && s.ai.script_absolute == 0
+        && v.w.day_speed(s) <= 0.0
 }
 
 /// Сглаженные скорости корабля после общей части суток: своя — `(29·своя + S) div 30`, `S` —
@@ -582,11 +595,7 @@ fn smooth_enemy(v: &View, s: &Ship) -> i32 {
     v.ship(s.ai.enemy)
         .filter(|e| s.ai.enemy != 0 && e.star == s.star && v.in_space(e))
         .map_or(s.ai.enemy_speed, |e| {
-            // Враг ещё не сходил сегодня — скорость вчерашнего последнего расчёта: в ней и форсаж, который уже снят. Сходил, разогнан или управляется игроком — расчётная сейчас.
-            let today = i32::try_from(v.w.day).unwrap_or(i32::MAX);
-            let waits = !e.human && e.player.is_none() && e.ai.last_day < today && !e.afterburner;
-            let speed = if waits { e.speed } else { v.w.day_speed(e) };
-            ((v.w.rules.balance.conduct.window - 1) * s.ai.enemy_speed + speed as i32)
+            ((v.w.rules.balance.conduct.window - 1) * s.ai.enemy_speed + v.speed_of(e) as i32)
                 / v.w.rules.balance.conduct.window
         })
 }
@@ -683,6 +692,11 @@ fn opening(v: &View, original: Ship) -> Opening {
     }
     // Общая часть суток: сглаженные скорости обновляются до решений и до покупки на планете.
     let mut smoothed = s.clone();
+    // Враг — он сам: снимается при каждом проходе суток.
+    if s.ai.enemy == s.id {
+        smoothed.ai.enemy = 0;
+        patch.enemy = Some(0);
+    }
     if let Some((progress, health)) = &patch.health {
         smoothed.gear.health.clone_from(progress);
         smoothed.ai.health = health.clone();
@@ -694,7 +708,7 @@ fn opening(v: &View, original: Ship) -> Opening {
             0
         };
         patch.days_docked = Some(smoothed.ai.days_docked);
-        patch.rearm = stay::rearm_due(v, s);
+        patch.rearm_worn = stay::rearm_due(v, s);
         // «Знание техники» на планете и у станции — до техуровня галактики. В сейвах обеих партий 29 из
         // 29 новорождённых и вышедших из гарнизона (`r007tape_A` 342: пират 1343 на планете 325 — 0, в сутки 343 — 3).
         if let Some(k) = crate::artefacts::learned_tech(v, s) {
@@ -703,8 +717,10 @@ fn opening(v: &View, original: Ship) -> Opening {
         }
         // Пират на пиратской планете каждые сутки пишет её «последней планетой посадки», без взлёта: в сейвах
         // `regress_menu_A` 14 из 14, `r007tape_A` 19 из 19 (на планетах коалиции — 0 из 379 и 0 из 189; торговцы на
-        // пиратских — 0 из 6). Пират 585 `regress_menu_A` 306 на планете 319: 320 → 319.
+        // пиратских — 0 из 6). Пират 585 `regress_menu_A` 306 на планете 319: 320 → 319. Под управлением скрипта этого шага
+        // нет.
         if s.look.label == LABEL_PIRATE
+            && !stay::under_script(v, s)
             && let Some(pid) = s.planet
             && v.w
                 .planets
@@ -812,6 +828,8 @@ fn finish_decision(
         smoothed.ai.pickups.clone_from(&list);
         patch.pickups = Some(list);
     }
+    // Скорость решающего — расчётная сейчас, не вчерашняя; в космосе — ещё раз перед деревом.
+    smoothed.speed = v.w.day_speed(&smoothed);
     // Первый пересчёт страха торговца — в общей части суток, и на планете, и у станции: цикл угроз по кораблям в космосе звезды от положения корабля может сменить врага.
     // `regress_menu_A` 304…311: транспорт 85 на планете 49 каждые сутки берёт врагом ближайшего из доминаторов 306, 931,
     // 313 по правилу смены врага в цикле — 7 из 7 корабле-суток (85 и 89). В космосе оба пересчёта — в дереве вида.
@@ -833,7 +851,7 @@ fn finish_decision(
     if !rerun
         && (smoothed.planet.is_some() || smoothed.docked.is_some())
         && smoothed.look.label == LABEL_PIRATE
-        && smoothed.look.pirate_kind == 0
+        && !pirate::is_clan(&smoothed)
         && smoothed.player.is_none()
         && !smoothed.human
     {
@@ -850,11 +868,12 @@ fn finish_decision(
     }
     let s = &smoothed;
     if s.planet.is_some() || s.docked.is_some() {
-        // Страх рейнджера и пирата клана на месте стоянки: дальше в эти сутки его только помнят.
+        // Страх рейнджера, военного и пирата клана на месте стоянки: дальше в эти сутки его только помнят.
         if !rerun && !s.human && s.player.is_none() {
             match s.look.label {
                 LABEL_RANGER => patch.in_fear = Some(fear::ranger_grounded(v, s)),
-                LABEL_PIRATE if s.look.pirate_kind != 0 => {
+                LABEL_MILITARY => patch.in_fear = Some(fear::military(v, s)),
+                LABEL_PIRATE if pirate::is_clan(s) => {
                     patch.in_fear = Some(fear::clan_pirate(v, s));
                 }
                 _ => {}
@@ -876,11 +895,23 @@ fn finish_decision(
             patch.refuel = true;
             stay::on_ground(v, s, &mut rng, &mut patch)
         };
-        return Outcome {
+        let mut out = Outcome {
             act,
             rng: rng.0,
             patch,
         };
+        // Взлёт кораблю без положительной скорости не выдаётся: считаем с
+        // купленным за эти сутки.
+        if matches!(out.act, Act::Set(Goal::TakeOff))
+            && (s.speed <= 0.0 || out.patch.bought.is_some())
+        {
+            let mut c = s.clone();
+            apply_outcome_with(&v.w.rules.balance, &mut c, &out);
+            if v.w.day_speed(&c) <= 0.0 {
+                out.act = Act::Clear;
+            }
+        }
+        return out;
     }
     let s = &mut smoothed;
     if !rerun && let Some(o) = overload::shed(v, s, &mut rng, v.next_item_id()) {
@@ -936,9 +967,11 @@ fn finish_decision(
     // начало его суток прошло под скриптом.
     let dropped = !patch.script_only
         && !patch.released
-        && s.ai.script_absolute == 0
-        && drops_friendly_follow(v, s)
-        && !(s.look.label == LABEL_RANGER && ranger::scripted(v, s) != ranger::Scripted::Free);
+        && ((s.ai.script_absolute == 0
+            && drops_friendly_follow(v, s)
+            && !(s.look.label == LABEL_RANGER
+                && ranger::scripted(v, s) != ranger::Scripted::Free))
+            || drops_stuck_order(v, s));
     if dropped {
         s.order = Order::none().keeping_point(&s.order);
         s.ai.absolute = false;
@@ -952,16 +985,23 @@ fn finish_decision(
         patch.artifact_wear = crate::wear::wears_artifacts(s).then_some(wear);
         patch.engine_wear = heavy_engine(v, s, &mut rng);
     }
-    // Дерево вида сегодня не считается (корабль под скриптом, без скорости) — первый пересчёт страха суток всё равно идёт: признак, новый враг, давление набега. У прочих оба — в дереве; у
+    // Дерево вида сегодня не считается (корабль под скриптом) — первый пересчёт страха суток всё равно идёт: признак, новый враг, давление набега. У прочих оба — в дереве; у
     // отпущенного кодом состояния первый уже прошёл в общей части, до суток скрипта.
-    let no_tree =
-        patch.script_only || s.speed <= 0.0 || (s.look.label == LABEL_RANGER && !free_ranger);
+    let no_tree = patch.script_only || (s.look.label == LABEL_RANGER && !free_ranger);
     if no_tree && !patch.released && has_fear(s) {
         let r = fear::recount(v, s);
         r.apply(s);
         r.store(&mut patch);
     }
     let released = patch.released;
+    // Очередь планет рейнджера строится по этому, первому пересчёту.
+    if free_ranger {
+        patch.first_fear = Some(if released {
+            s.ai.in_fear
+        } else {
+            fear::ranger(v, s)
+        });
+    }
     let near = if released {
         Vec::new()
     } else {
@@ -998,6 +1038,10 @@ fn finish_decision(
     if free_ranger && !(rerun && patch.progress.is_some()) {
         progress::in_space(v, s, &mut rng, &mut patch);
     }
+    // Дальше решения считают сутки пути по скорости этого момента: нынешние груз и снаряжение, форсаж и выход двигателя
+    // начала суток. В поле —
+    // посчитанная в начале этой функции, до сброса груза, дроида и прогресса.
+    s.speed = v.w.day_speed(s);
     let s = &*s;
     // Босс: ремонт — первым шагом своей логики, уже после дроида, утечки бака и износа. И под управлением скрипта.
     let boss = dominator::boss_series(v.w, s.id);
@@ -1019,6 +1063,7 @@ fn finish_decision(
     // Транспорт — тоже, и NPC-врагу: страх — второй пересчёт суток (цикл угроз
     // может сменить врага — предложение идёт уже новому), после принятого — пересчёт, врагом становится ближайший из
     // оставшихся преследователей, при страхе — новое предложение. Тяг до п. 3.1 у торговца нет, поэтому это здесь.
+    // Пересчёт страха суток у рейнджера, независимого пирата и транспорта — здесь; дерево берёт его итог.
     if patch.script_only {
         // Сутки скрипта — вместо решения: цели орудий ставят его приказы состояния, после кода
         // ([`World::script_ship_day`]); скрипт сегодня не идёт — на том же месте списка.
@@ -1032,45 +1077,42 @@ fn finish_decision(
         };
     }
     let ransomed;
+    patch.fear_done = None;
     let transport = s.look.label == LABEL_TRANSPORT && s.player.is_none() && !s.human;
     let s = if (matches!(s.look.label, LABEL_PIRATE | LABEL_RANGER)
         && !(s.look.label == LABEL_RANGER && ranger::scripted(v, s) != ranger::Scripted::Free))
         || transport
     {
+        let clan = s.look.label == LABEL_PIRATE && pirate::is_clan(s);
         let mut cur: Option<Ship> = None;
+        // И страх, и враг, которому предлагают, — из одного пересчёта, стоящего прямо перед предложением: в начале суток это второй, у отпущенного скриптом первый
+        // уже прошёл выше, в повторе — ровно один. Пират 760 с прежним врагом 1324 откупается от гонящегося за ним
+        // торговца 384.
+        let mut once = patch.released || no_tree;
         loop {
             let me = cur.as_ref().unwrap_or(s);
-            let afraid = if transport {
-                let (f, changed) = fear::trader_day(v, me, patch.released);
-                if let Some(e) = changed {
+            let afraid = if clan {
+                fear::of(v, me)
+            } else {
+                let r = if once {
+                    fear::recount(v, me)
+                } else {
+                    fear::recount_twice(v, me)
+                };
+                once = true;
+                r.store(&mut patch);
+                patch.fear_done = Some(r.fear);
+                if r.enemy.is_some() || r.pressure.is_some() {
                     let mut c = me.clone();
-                    c.ai.enemy = e;
-                    patch.enemy = Some(e);
+                    r.apply(&mut c);
                     cur = Some(c);
                 }
-                f
-            } else {
-                fear::of(v, me)
+                r.fear
             };
-            let me = cur.as_ref().unwrap_or(s);
             if !afraid {
                 break;
             }
-            // Пират и рейнджер торгуются уже с тем, кого пересчёт страха сделал врагом: пират 760 с прежним врагом 1324
-            // откупается от гонящегося за ним торговца 384.
-            let chaser = match s.look.label {
-                LABEL_RANGER => fear::ranger_day(v, me, patch.released).1,
-                LABEL_PIRATE if s.look.pirate_kind == 0 => {
-                    fear::independent_pirate_day(v, me, patch.released).1
-                }
-                _ => None,
-            };
-            let renewed = chaser.map(|e| {
-                let mut c = me.clone();
-                c.ai.enemy = e;
-                c
-            });
-            let me = renewed.as_ref().unwrap_or(me);
+            let me = cur.as_ref().unwrap_or(s);
             let Some(x) = extort::ransom(v, me, &mut rng, &patch.hails, &mut patch.activity) else {
                 break;
             };
@@ -1105,6 +1147,11 @@ fn finish_decision(
             if c.ai.enemy == to {
                 c.ai.enemy = 0;
             }
+            // Перемирие снимает давление набега у обоих.
+            if c.ai.pressure != 0.0 {
+                c.ai.pressure = 0.0;
+                patch.pressure = Some(0.0);
+            }
             if let Some(mut t) = v.ship(to).cloned() {
                 t.ai.money = t.ai.money.saturating_add(money);
                 t.ai.truce = c.id;
@@ -1115,13 +1162,10 @@ fn finish_decision(
                 crate::targets::drop_aims_at(&mut t, c.id);
                 // Перемирие снимает у согласившегося следование за предлагающим: кто решает позже, решает уже без него; кто уже решил — сутки заново при применении (`World::truce_pair`).
                 crate::ship_talk::stop_following(&mut t, c.id);
+                v.grateful(&mut t, &c);
                 v.put(t);
             }
-            let clan = c.look.label == LABEL_PIRATE && c.look.pirate_kind != 0;
-            // У транспорта врага ставит пересчёт страха в начале следующего круга.
-            if !transport && let Some(e) = fear::threat_enemy(v, &c) {
-                c.ai.enemy = e;
-            }
+            // Нового врага ставит пересчёт страха в начале следующего круга; у пирата клана повтора нет.
             patch.money = Some(c.ai.money);
             patch.enemy = Some(c.ai.enemy);
             cur = Some(c);
@@ -1143,9 +1187,7 @@ fn finish_decision(
     // и выкупа, до поиска напарника, с врагом цикла угроз; обычный военный — сразу после страха. Пират и торговец —
     // ниже, после разговора в бою; флагман, доминаторы — в своих деревьях.
     if free_ranger {
-        let enemy = fear::ranger_day(v, s, patch.released)
-            .1
-            .unwrap_or(s.ai.enemy);
+        let enemy = fear::ranger_day(v, s, &patch).1.unwrap_or(s.ai.enemy);
         aim_at(v, s, enemy, &mut rng, &mut patch);
     } else if s.look.label == LABEL_MILITARY && s.ai.sub_kind != 1 {
         aim(v, s, &mut rng, &mut patch);
@@ -1176,7 +1218,7 @@ fn finish_decision(
     // Ведомый, чьи сутки кончит ранняя проверка, до разговоров не доходит.
     let repeats = s.look.label == LABEL_RANGER
         && ranger::scripted(v, s) == ranger::Scripted::Free
-        && ranger::follower_done(v, s, patch.released);
+        && ranger::follower_done(v, s, &patch);
     let target = (matches!(s.look.label, LABEL_PIRATE | LABEL_RANGER)
         && !repeats
         && !(s.look.label == LABEL_RANGER && ranger::scripted(v, s) != ranger::Scripted::Free))
@@ -1203,7 +1245,12 @@ fn finish_decision(
         patch.extortions.push(x);
         if let Some((goods, pos)) = gain {
             let again = day_again(v, &mut c, &mut rng, &mut patch);
-            if goods && c.speed > 0.0 {
+            if goods && c.speed <= 0.0 {
+                // Стоящему полёт за грузом не ложится и прежний приказ снимает.
+                c.order.clear();
+                c.ai.absolute = false;
+                extorted_to = Some((Act::Clear, false));
+            } else if goods {
                 let fly = Goal::Fly(pos);
                 c.order = fly.order();
                 c.ai.absolute = true;
@@ -1228,7 +1275,6 @@ fn finish_decision(
     let helped;
     let s = if !repeats
         && !(s.look.label == LABEL_RANGER && ranger::scripted(v, s) != ranger::Scripted::Free)
-        && s.speed > 0.0
         && let Some(t) = help::talk_due(v, s).and_then(|id| v.ship(id)).cloned()
     {
         let got = help::ask(v, s, &t, &mut rng, &mut patch);
@@ -1253,21 +1299,17 @@ fn finish_decision(
         LABEL_TRANSPORT => aim(v, s, &mut rng, &mut patch),
         // Врага независимого пирата может сменить цикл угроз страха.
         LABEL_PIRATE => {
-            let changed = (s.look.pirate_kind == 0)
-                .then(|| fear::independent_pirate_day(v, s, patch.released).1)
+            let changed = (!pirate::is_clan(s))
+                .then(|| fear::independent_pirate_day(v, s, &patch).1)
                 .flatten();
             aim_at(v, s, changed.unwrap_or(s.ai.enemy), &mut rng, &mut patch);
         }
         _ => {}
     }
-    let mut act = if s.speed <= 0.0 {
-        // Второй пересчёт суток — в дереве.
-        if has_fear(s) {
-            fear::recount(v, s).store(&mut patch);
-        }
-        if boss.is_some() {
-            dominator::standing(v, s, &mut rng, &mut patch);
-        }
+    // Без положительной скорости дерево идёт целиком, со всеми тягами и записями — не
+    // ложатся только приказы движения ([`tree::Tree::set`] и ниже). У стоящего босса — миссия и вторжения.
+    let mut act = if s.speed <= 0.0 && boss.is_some() {
+        dominator::standing(v, s, &mut rng, &mut patch);
         Act::Keep
     } else {
         match s.look.label {
@@ -1279,7 +1321,7 @@ fn finish_decision(
             _ => Act::Keep,
         }
     };
-    // Дерево целей не назначало: Келлер — последним делом; стоячий корабль и рейнджер под скриптом дерева не проходят.
+    // Дерево целей не назначало: Келлер — последним делом; стоящий босс и рейнджер под скриптом дерева не проходят.
     if !patch.aimed {
         aim(v, s, &mut rng, &mut patch);
     }
@@ -1299,6 +1341,11 @@ fn finish_decision(
     {
         act = given;
         patch.absolute = absolute;
+    }
+    // Полёт, посадка и прыжок стоящему не выданы, а прежний приказ снят.
+    if s.speed <= 0.0 && matches!(act, Act::Set(g) if !matches!(g, Goal::Follow(..))) {
+        act = Act::Clear;
+        patch.absolute = false;
     }
 
     Outcome {
@@ -1419,6 +1466,16 @@ fn same_order(a: &Order, b: &Order) -> bool {
         }
 }
 
+/// Пополнить ракеты и торпеды по итогу суток: на стоянке — все, вдали от игрока — надетые; купленные сегодня (`fresh`) — со
+/// своим боезапасом.
+fn rearm_gear(s: &mut Ship, p: &Patch, fresh: &[u32]) {
+    for it in (s.gear.equipment.iter_mut()).filter(|i| !fresh.contains(&i.id)) {
+        if p.rearm || (p.rearm_worn && it.installed) {
+            stay::rearm(it);
+        }
+    }
+}
+
 fn apply_outcome_with(rules: &crate::balance::Balance, s: &mut Ship, o: &Outcome) -> Option<Order> {
     s.ai.rng = o.rng;
     // Разбор активности своих суток — раньше прогресса, дел и новой активности дня.
@@ -1494,11 +1551,7 @@ fn apply_outcome_with(rules: &crate::balance::Balance, s: &mut Ship, o: &Outcome
         t.fuel = u32::from(t.cap);
     }
     // Боезапас — следом за заправкой, тоже до покупки.
-    if o.patch.rearm {
-        for it in (s.gear.equipment.iter_mut()).filter(|i| !fresh.contains(&i.id)) {
-            stay::rearm(it);
-        }
-    }
+    rearm_gear(s, &o.patch, fresh);
     if let Some(p) = o.patch.prison {
         s.ai.prison = p;
     }
@@ -1640,8 +1693,8 @@ fn apply_outcome_with(rules: &crate::balance::Balance, s: &mut Ship, o: &Outcome
         {
             t.fuel = u32::from(t.cap);
         }
-        if p.equipment.is_some() && o.patch.rearm {
-            s.gear.equipment.iter_mut().for_each(stay::rearm);
+        if p.equipment.is_some() {
+            rearm_gear(s, &o.patch, &[]);
         }
     }
     if let Some(aims) = &o.patch.aims {
@@ -1710,6 +1763,30 @@ fn apply_keller_hyper(world: &mut World, x: Option<KellerTurn>) {
 fn boss_in_hyper(w: &World, id: ShipId) -> bool {
     dominator::boss_series(w, id).is_some()
         && (w.ships.get(&id)).is_some_and(|s| s.hyper && !s.human && s.player.is_none())
+}
+
+/// Здоровье капитанов кораблей `ids` в гипере — первым шагом общей
+/// части, раз в сутки. Там же рейнджерша-NPC предпочитает карьеру торговца.
+fn hyper_health(world: &mut World, ids: &[ShipId]) {
+    let day = i32::try_from(world.day).unwrap_or(i32::MAX);
+    for &id in ids {
+        let Some(s) = world.ships.get(&id).filter(|s| s.ai.last_day < day) else {
+            continue;
+        };
+        let mut rng = ShipRng(s.ai.rng);
+        let health = crate::health::npc_day(world, s, &mut rng);
+        let trader = s.look.label == LABEL_RANGER && crate::ship_talk::female(s);
+        if let Some(s) = world.ships.get_mut(&id) {
+            s.ai.rng = rng.0;
+            if let Some((progress, health)) = health {
+                s.gear.health = progress;
+                s.ai.health = health;
+            }
+            if trader {
+                s.ai.preference = 0;
+            }
+        }
+    }
 }
 
 /// Общая часть суток кораблей в гипере, что тянет из их генераторов: лечение дроидом — `U` проверки
@@ -2083,7 +2160,10 @@ fn with_given<R>(
 /// сутки заново); враг и давление набега вымогателя — уже из его решения. С игроком перемирие заключает вызывающий.
 fn extortion_paid(world: &mut World, x: &extort::Extortion) {
     let rates = &world.rules.balance.extortion_rates;
-    let points = match world.ships.get(&x.target).map(|t| t.look.label) {
+    // Игрок — рейнджер: метка его корабля другая.
+    let points = match (world.ships.get(&x.target))
+        .map(|t| t.player.map_or(t.look.label, |_| LABEL_RANGER))
+    {
         Some(LABEL_RANGER) => rates.ranger_points,
         Some(LABEL_TRANSPORT) => rates.trader_points,
         _ => 0,
@@ -2366,6 +2446,7 @@ impl AiBrain {
     fn hyper_boss_day(&mut self, world: &mut World, id: ShipId) {
         let day = i32::try_from(world.day).unwrap_or(i32::MAX);
         if world.ships[&id].ai.last_day < day {
+            hyper_health(world, &[id]);
             hyper_common(world, &[id]);
             world.ships.get_mut(&id).expect("есть").ai.last_day = day;
         }
@@ -2646,7 +2727,9 @@ impl AiBrain {
                 for &(x, sum, days) in &o.patch.recruits {
                     v.apply_recruit(id, x, sum, days);
                 }
-                v.hailed.extend(o.patch.hails.iter().map(|h| h.to));
+                // Выкуп оклика за сутки не занимает.
+                let calls = o.patch.hails.iter().filter(|h| h.resets_counter());
+                v.hailed.extend(calls.map(|h| h.to));
                 for h in &o.patch.hails {
                     v.apply_demand(h);
                 }
@@ -2694,10 +2777,13 @@ impl AiBrain {
                 if let Some(ord) = apply_outcome_with(&v.w.rules.balance, &mut n, &o) {
                     n.order = ord.keeping_point(&n.order);
                 }
+                if progress::decision_recalculates(&o.patch) {
+                    n.ai.measures = Some(v.measure(&n));
+                }
                 let serviced = o.patch.serviced
                     && dominator::boss_series(v.w, id)
                         .is_some_and(|series| dominator::service(v.w, &mut n, series));
-                if progress::decision_recalculates(&o.patch) || serviced {
+                if serviced {
                     n.ai.measures = Some(v.measure(&n));
                 }
                 v.put(n);
@@ -3017,6 +3103,7 @@ impl AiBrain {
                 .filter(|s| s.ai.last_day < day || dominator::boss_series(world, s.id).is_none())
                 .map(|s| s.id)
                 .collect();
+            hyper_health(world, &common);
             hyper_common(world, &common);
             #[allow(clippy::type_complexity)]
             let hyper: Vec<(
@@ -3043,13 +3130,23 @@ impl AiBrain {
             for (id, (own, enemy), r, pay, armed) in hyper {
                 if let Some(s) = world.ships.get_mut(&id) {
                     if armed {
-                        s.gear.equipment.iter_mut().for_each(stay::rearm);
+                        (s.gear.equipment.iter_mut())
+                            .filter(|i| i.installed)
+                            .for_each(stay::rearm);
                     }
                     s.ai.money = pay.unwrap_or(s.ai.money);
                     if let Some(r) = r {
                         r.apply(s);
                     }
                     (s.ai.smooth_speed, s.ai.enemy_speed) = (own, enemy);
+                }
+            }
+            // Дела карьеры рейнджера — и в гипере, после его общей части и страха.
+            for id in common {
+                if (world.ships.get(&id))
+                    .is_some_and(|s| s.look.label == LABEL_RANGER && s.ai.last_day < day)
+                {
+                    world.career_analysis(id);
                 }
             }
             for &id in world.ships.ids_in(star).iter() {

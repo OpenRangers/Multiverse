@@ -83,6 +83,8 @@ pub struct Compiled {
     pub third: Vec<Stmt>,
     /// Переменные, которые он присваивает, по порядку имён (`talk/view.rs`).
     pub entry: Vec<String>,
+    /// Счётчики ответов (`talk/view.rs`).
+    pub counters: std::collections::BTreeSet<String>,
     pub enter: Vec<Vec<Stmt>>,
     pub day: Vec<Vec<Stmt>>,
     /// Код диалогов и реплик; у ответов — код текста (`DAnswer`) и код выбора.
@@ -117,6 +119,14 @@ const MODAL_CALLS: [&str; 19] = [
     "RunFunctionFromScript",
 ];
 
+/// Ключи переменных кодов действий в [`mv_script::state::ScriptRec::block_vars`] рядом с номерами блоков: код состояния —
+/// номер состояния; код привязки — её номер (со сдвигом [`LINK_SHIFT`]) и свёртка текста: другой текст — другой код.
+/// [`DATA_VARS`] — код из данных: номер блока, переменные у него одни на всю галактику.
+const STATE_VARS: usize = 1 << 61;
+const LINK_VARS: usize = 1 << 62;
+const LINK_SHIFT: u32 = 32;
+const DATA_VARS: usize = 1 << 60;
+
 /// Скомпилировать файл; блок, который не компилируется, — пустой.
 pub fn compile_file(file: ScrFile) -> Compiled {
     let c = |s: &str| compile(s).unwrap_or_default();
@@ -126,6 +136,7 @@ pub fn compile_file(file: ScrFile) -> Compiled {
         turn: c(&file.turn),
         third: c(&file.third),
         entry: Vec::new(),
+        counters: Default::default(),
         enter: file.states.iter().map(|s| c(&s.enter)).collect(),
         day: file.states.iter().map(|s| c(&s.day)).collect(),
         dialogs: file.dialogs.iter().map(|d| c(&d.code)).collect(),
@@ -138,6 +149,10 @@ pub fn compile_file(file: ScrFile) -> Compiled {
     if !out.third.is_empty() {
         out.entry = crate::talk::view::entry_vars(&out.third, &out.init);
     }
+    let talks = (out.dialogs.iter())
+        .chain(&out.replies)
+        .chain(&out.answer_choose);
+    out.counters = crate::talk::view::counters(talks, &out.init);
     // Блоки копируются для вложенных вызовов. Номер однозначен даже
     // у двух состояний с одинаковым текстом.
     for (key, code) in std::iter::once(&mut out.third)
@@ -609,7 +624,8 @@ impl Host<'_> {
 }
 
 /// Функции, которые меняют снаряжение или груз корабля игрока, а показателей не пересчитывают; корпус кораблю без корпуса `AddItemToShip` считает сама.
-const QUIET_GEAR: [&str; 7] = [
+const QUIET_GEAR: [&str; 8] = [
+    "PlayerEqSet",
     "AddItemToShip",
     "GetItemFromShip",
     "GetArtFromShip",
@@ -681,17 +697,24 @@ impl ScriptHost for Host<'_> {
         self.w.script_names = names;
     }
 
-    fn block_vars(&mut self, key: usize) -> Option<&mut Vec<Var>> {
-        Some(
-            self.w
-                .ai
-                .scripts
-                .scripts
-                .get_mut(self.script)?
-                .block_vars
-                .entry(key)
-                .or_default(),
-        )
+    fn load_vars(&mut self, key: usize) -> Vec<Var> {
+        self.vars_slot(key).map(std::mem::take).unwrap_or_default()
+    }
+
+    fn store_vars(&mut self, key: usize, vars: Vec<Var>) {
+        if let Some(slot) = self.vars_slot(key) {
+            *slot = vars;
+        }
+    }
+
+    fn park_vars(&mut self, key: usize, vars: Vec<Var>) -> Result<(), Vec<Var>> {
+        let owner = self.vars_owner(key);
+        self.w.script_flow.live.push((owner, key, vars));
+        Ok(())
+    }
+
+    fn unpark_vars(&mut self) -> Vec<Var> {
+        self.w.script_flow.live.pop().map_or(Vec::new(), |l| l.2)
     }
 
     fn switch_ship(&mut self, ship: &Value) -> Value {
@@ -886,6 +909,92 @@ impl ScriptHost for Host<'_> {
     }
 }
 
+/// Функции, которые требуют ровно столько аргументов: у них и лишний — ошибка
+/// кода. Прочим лишнее не мешает, а недостачу каждая проверяет сама.
+fn exact_args(name: &str) -> Option<usize> {
+    Some(match name {
+        "AutoBattle"
+        | "BlazerLanding"
+        | "BlinkingWarning"
+        | "ConName"
+        | "ConStars"
+        | "DAdd"
+        | "DChange"
+        | "EtherDelete"
+        | "EtherIdAdd"
+        | "EtherIdDelete"
+        | "GCntRun"
+        | "GalaxyStar"
+        | "GameDateTxtByTurn"
+        | "GetGameOptions"
+        | "GetOwner"
+        | "GroupCount"
+        | "GroupToShip"
+        | "HaveProgramm"
+        | "Hitpoints"
+        | "HullDamage"
+        | "Id"
+        | "IdToItem"
+        | "IdToPlanet"
+        | "IsPlayer"
+        | "ItemExist"
+        | "Name"
+        | "NearCivilPlanet"
+        | "NewsAdd"
+        | "PlanetName"
+        | "RangerPlaceInRating"
+        | "ResourceExist"
+        | "ShipArmor"
+        | "ShipCntWeapon"
+        | "ShipDestroyType"
+        | "ShipDroidRepair"
+        | "ShipFind"
+        | "ShipFreeSpace"
+        | "ShipFuelLow"
+        | "ShipGroup"
+        | "ShipHookPower"
+        | "ShipHookRange"
+        | "ShipInCurScript"
+        | "ShipInGameEvent"
+        | "ShipInNormalSpace"
+        | "ShipIsTakeoff"
+        | "ShipJump"
+        | "ShipName"
+        | "ShipProtectability"
+        | "ShipRadarRange"
+        | "ShipRank"
+        | "ShipScanerPower"
+        | "ShipSpeed"
+        | "ShipStar"
+        | "ShipStrengthInAverageRanger"
+        | "ShipStrengthInBestRanger"
+        | "ShipWealth"
+        | "ShortName"
+        | "Sound"
+        | "StarMapBlinkingMessage"
+        | "StarName"
+        | "StarToCon"
+        | "Tips"
+        | "TipsState" => 1,
+        "ConStar" | "CountTurn" | "DecayGoods" | "DeleteEquipment" | "Dist2Star"
+        | "DropScriptItem" | "GetRelationPlanet" | "GoodsCost" | "GoodsCount"
+        | "GoodsRuinsForBuy" | "GroupIn" | "GroupSetBad" | "HoleCreate" | "ItemCount"
+        | "ItemIn" | "MsgAdd" | "SetName" | "ShipInPlanet" | "ShipInStar" | "ShipSetBad"
+        | "ShipWeapon" | "StarAngle" | "UpsurgeGoods" => 2,
+        "ConChangeRelationToRanger"
+        | "GlobalRelationsPlanets"
+        | "GoodsAdd"
+        | "PlanetSetGoods"
+        | "SetRelationGroup"
+        | "SetRelationPlanet"
+        | "ShipSetPartner" => 3,
+        "GlobalRelationsShips" => 4,
+        "ChangeGlobalRelationsPlanets" | "StarAngleBetween" => 5,
+        "ChangeGlobalRelationsShips" => 6,
+        _ => return None,
+    })
+}
+
 /// Аргумент номер `i` функции `name` — сама привязка предмета (её запись), а не предмет в ней.
 fn takes_binding(name: &str, i: usize) -> bool {
     match name {
@@ -907,6 +1016,36 @@ fn takes_binding(name: &str, i: usize) -> bool {
 }
 
 impl Host<'_> {
+    /// Чей ключ переменных: скрипт кода; у кода из данных — ничей.
+    fn vars_owner(&self, key: usize) -> usize {
+        if key & DATA_VARS != 0 {
+            usize::MAX
+        } else {
+            self.script
+        }
+    }
+
+    /// Где лежат переменные кода `key`: у идущего кода, который позвал мир, — в [`flow::ScriptFlow::live`], иначе — в
+    /// записи скрипта или, у кода из данных, галактики.
+    fn vars_slot(&mut self, key: usize) -> Option<&mut Vec<Var>> {
+        let owner = self.vars_owner(key);
+        let live = &mut self.w.script_flow.live;
+        if let Some(l) = (live.iter_mut().rev()).find(|l| (l.0, l.1) == (owner, key)) {
+            return Some(&mut l.2);
+        }
+        let all = &mut self.w.ai.scripts;
+        if key & DATA_VARS != 0 {
+            return Some(all.data_vars.entry(key).or_default());
+        }
+        let vars = &mut all.scripts.get_mut(owner)?.block_vars;
+        if key & LINK_VARS != 0 {
+            // Текст привязки сменился — переменные прежнего кода не нужны.
+            let link = key >> LINK_SHIFT;
+            vars.retain(|&k, _| k == key || k >> LINK_SHIFT != link);
+        }
+        Some(vars.entry(key).or_default())
+    }
+
     /// Имя предмета скрипта — привязка. Функции предметов берут её наравне с предметом: отдаём им сам
     /// предмет; пустая привязка остаётся собой.
     fn bound_items<'a>(&self, name: &str, args: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
@@ -1043,9 +1182,16 @@ impl Host<'_> {
     fn call_api_with(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         if (name == "EtherState" && args.is_empty())
             || (name == "Ether" && args.len() < 3)
-            || (matches!(name, "EtherIdAdd" | "EtherIdDelete") && args.len() != 1)
+            || (name == "RelationToRanger" && args.len() < 2)
         {
             self.log(format!("ОШИБКА Error.Script {name}"));
+            return None;
+        }
+        if let Some(n) = exact_args(name).filter(|&n| n != args.len()) {
+            self.log(format!(
+                "ОШИБКА Error.Script {name}: ровно {n} арг., а их {}",
+                args.len()
+            ));
             return None;
         }
         if name == STATE_ORDERS {
@@ -1273,9 +1419,9 @@ impl Host<'_> {
                 Value::Int(i32::from(w.ai.boss_turns.get(13).is_some_and(|d| *d != 0)))
             }
             "GalaxyTechLevel" => Value::Int(crate::shopdata::tech_level(w)),
-            "Id" => Value::Int(match a.first() {
-                Some(Value::Dword(x)) => (x & !REF_MASK) as i32,
-                Some(v) => v.as_i64() as i32,
+            "Id" => Value::Dword(match a.first() {
+                Some(Value::Dword(x)) => x & !REF_MASK,
+                Some(v) => v.as_i64() as u32,
                 None => 0,
             }),
             "IdToShip" => {
@@ -1891,6 +2037,18 @@ impl World {
         cur: u32,
         dialog: Option<DialogBuf>,
     ) -> Option<DialogBuf> {
+        self.run_block_keyed(script, code, cur, dialog, None)
+    }
+
+    /// То же с ключом переменных `key` ([`LINK_VARS`], [`STATE_VARS`]): код действия хранится текстом, один на многих.
+    fn run_block_keyed(
+        &mut self,
+        script: usize,
+        code: &[Stmt],
+        cur: u32,
+        dialog: Option<DialogBuf>,
+        key: Option<usize>,
+    ) -> Option<DialogBuf> {
         let file = self
             .ai
             .scripts
@@ -1906,6 +2064,7 @@ impl World {
         let mut locals = std::mem::take(&mut self.ai.scripts.scripts[script].init_vars);
         let shared = (!self.talk_views.is_empty() && self.script_flow.third_now.is_none())
             .then(|| crate::talk::view::plain(&locals, &compiled.entry));
+        let note = self.step_before(code, &compiled, &locals);
         let mut globals = std::mem::take(&mut self.ai.scripts.globals);
         if let Some(v) = locals.iter_mut().find(|v| v.name == "CurShip") {
             v.value = if cur == 0 {
@@ -1944,7 +2103,7 @@ impl World {
                 }
                 r
             } else {
-                ctx.run(code)
+                ctx.run_keyed(code, key)
             }
         };
         let dialog = host.dialog.take();
@@ -1979,9 +2138,9 @@ impl World {
             rec.init_vars = locals;
         }
         self.own_leave(own);
-        if self.talk_step.is_some() {
+        if let Some(note) = note {
             let third = self.script_flow.third_now.is_some();
-            self.step_note(&file, code, &compiled, third);
+            self.step_note(&file, &compiled.counters, note, third);
         }
         if let Some(k) = self.script_running.iter().rposition(|&s| s == script) {
             self.script_running.remove(k);
@@ -2143,6 +2302,28 @@ impl World {
         self.script_bound_to(id)
             && ((self.ships.get(&id)).is_some_and(|s| s.ai.script_absolute != 0)
                 || (self.script_state_order(id)).is_some_and(|o| o != StateOrder::Ai))
+    }
+
+    pub(crate) fn script_state_holds(&self, s: &Ship) -> bool {
+        if self.is_player_ship(s) {
+            return false;
+        }
+        if let Some(o) = self.script_state_order(s.id) {
+            return o != StateOrder::Ai;
+        }
+        (self.ai.script_ships.iter())
+            .find(|b| b.ship == s.id && b.state > 0)
+            .is_some_and(|b| crate::ai::ranger::script_kind(&b.script, b.state, s) != Some(None))
+    }
+
+    /// Корабль под управлением скрипта, причём одного замка приказов без привязки достаточно.
+    pub(crate) fn under_script(&self, s: &Ship) -> bool {
+        s.ai.script_absolute != 0 || self.script_state_holds(s)
+    }
+
+    /// Привязка и управление вместе, замок без привязки не считается.
+    pub(crate) fn script_led(&self, s: &Ship) -> bool {
+        self.script_state_holds(s) || (s.ai.script_absolute != 0 && self.script_bound(s))
     }
 
     /// Сутки скрипта корабля `id` в его собственных сутках. `aim` — цели орудиям: у «обычного ИИ» они ставятся до кода

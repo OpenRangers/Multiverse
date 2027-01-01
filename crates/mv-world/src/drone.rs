@@ -581,7 +581,9 @@ impl World {
                 .chain(r.block_vars.values().flatten()))
             .for_each(|v| named(&v.value, &mut out));
         }
-        (list.globals.iter()).for_each(|v| named(&v.value, &mut out));
+        (list.globals.iter())
+            .chain(list.data_vars.values().flatten())
+            .for_each(|v| named(&v.value, &mut out));
         out
     }
 
@@ -882,7 +884,7 @@ impl World {
         let planned = items.iter().filter(|it| list.contains(&it.id));
         let mut free = free_space(&s) - planned.map(|it| it.size).sum::<i32>();
         for it in &items {
-            // Именной предмет скрипта и помеченный «уничтожить» не берётся, как и у прочих NPC.
+            // Именной предмет скрипта, «пример астероида» и помеченный «уничтожить» не берётся, как и у прочих NPC.
             let ok = it.size <= power
                 && self
                     .ai
@@ -890,6 +892,7 @@ impl World {
                     .get(&it.id)
                     .is_none_or(|g| g.destroy <= 0)
                 && !crate::aim::named_script_item(self, it.id)
+                && !crate::aim::example_asteroid(self, s.star, it.id, it.kind)
                 && right_of(it.kind).is_some_and(|r| d.collect[r])
                 && !busy.contains(&it.id)
                 && !list.contains(&it.id)
@@ -1653,8 +1656,7 @@ impl World {
             .get(&t)
             .is_some_and(|x| x.star == star && open(x))
         {
-            let g = self.ship_greeting(me, k);
-            return self.talk_menu(me, k, g);
+            return self.greet_menu(me, k);
         }
         if let Some(d) = self.ships.get_mut(&k).and_then(|s| s.ai.drone.as_mut()) {
             d.follow = false;

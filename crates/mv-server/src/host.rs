@@ -238,6 +238,8 @@ pub fn world_new(p: &NewParams, game: &Path, lang: &str) -> anyhow::Result<World
 fn generated_world(text: &str, seed: u32) -> anyhow::Result<World> {
     let mut world = World::from_p0_json(text, seed)?;
     world.ai.loads = 0;
+    world.price_bounds_loaded = false;
+    world.ai.next_planet_id = world.planets.keys().max().map_or(0, |id| id + 2);
     Ok(world)
 }
 
@@ -295,8 +297,13 @@ pub fn world_new_staged(
     let balance = balance_with_shop(game, &shop)?;
     data.generation = balance.generation.clone();
     data.economy = balance.economy.clone();
-    let bounds =
-        mv_world::econ::bounds_with(&balance.economy, 0, i32::from(p.difficulty[1]), &goods);
+    let bounds = mv_world::econ::bounds_with(
+        &balance.economy,
+        0,
+        i32::from(p.difficulty[1]),
+        &goods,
+        false,
+    );
     let texts = mv_data::scr::lang_texts(&inst, &["PlanetQuest"])?;
     let vfs = mv_data::Vfs::open_install(&inst)?;
     let heads: Vec<QuestHead> = mv_tq::load::planet_quests(&vfs, &texts)

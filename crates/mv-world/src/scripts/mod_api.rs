@@ -458,7 +458,7 @@ impl Host<'_> {
                     return Ok(Empty);
                 };
                 let shot = mv_film::ScriptShot {
-                    kind: a[1].as_i64() as u8,
+                    kind: a[1].as_i64() as i32,
                     target: Self::obj(&a[2], REF_SHIP),
                     from,
                     damage: Self::arg_i(a, 4) as i32,

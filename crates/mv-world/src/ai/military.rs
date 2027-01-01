@@ -259,7 +259,7 @@ fn retreat_to(v: &View, s: &Ship, e: &Ship) -> Option<ShipId> {
         && v.armed_ready(e)
         && e.ai.enemy == s.id
         && e.order.obj == s.id
-        && e.speed > s.speed
+        && v.speed_of(e) > s.speed
         && relation(v, f, e) < v.w.rules.balance.military.enemy)
         .then_some(f.id)
 }
@@ -503,7 +503,7 @@ impl<'a> Judge<'a> {
         });
         let (att, def) = ad(s);
         let star = v.w.stars.get(&s.star);
-        let diam = star.map_or(4000.0, |st| v.w.map_diameter(st));
+        let diam = star.map_or(4000.0, |st| v.w.kept_diameter(st));
         // Узлы — если у флагмана годный захват.
         let hook_r = v.hook_range(s).map_or(0.0, f64::from);
         let power = v.hook(s).map(|_| super::items::hook_power(v, s));
@@ -985,7 +985,7 @@ fn decide_tree(
         super::afterburner::call_if_fleeing(v, s, &tree, patch);
         landing = tree.kind() == OrderKind::Land;
         if !landing {
-            let q = local_queue(v, here, |p| coalition(p.owner));
+            let q = local_queue(v, s, |p| coalition(p.owner));
             // Очередь пуста — ближайшая станция в положении «коалиция военное» или «активное», на которую можно сесть: посадка «абсолютно», форсаж пересчитывается. Тяг нет.
             let refuge = match nearest_in_queue(v, s, &q) {
                 Some(e) => Some(e.goal(here)),
@@ -1193,7 +1193,7 @@ fn decide_tree(
             }
         }
         if !done {
-            let q = local_queue(v, here, |p| coalition(p.owner));
+            let q = local_queue(v, s, |p| coalition(p.owner));
             if q.is_empty() {
                 tree.set(
                     Goal::Fly(box_point_with(&v.w.rules.balance.conduct, rng)),

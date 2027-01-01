@@ -296,6 +296,9 @@ impl World {
                 let second = s.gear.equipment[g.0].cell & SECOND_GROUP != 0;
                 m | (u8::from(second) << k)
             }),
+            places: (guns.iter())
+                .map(|g| s.gear.equipment[g.0].cell & !SECOND_GROUP)
+                .collect(),
             weapons: guns.iter().map(|g| g.1).collect(),
         })
     }
@@ -1038,7 +1041,8 @@ impl World {
         (self.players.values()).any(|p| p.ship == ship && p.dead.is_some())
     }
 
-    /// Прочность корпуса; погибшему в мире, пока шёл бой, она не пишется.
+    /// Прочность корпуса, новым весом корпуса не ограничена; погибшему в мире, пока шёл
+    /// бой, она не пишется.
     fn set_arcade_hp(&mut self, ship: ShipId, hp: i32) {
         if self.arcade_fallen(ship) {
             return;
@@ -1049,8 +1053,15 @@ impl World {
                 .iter_mut()
                 .find(|i| i.kind == crate::speed::HULL)
         }) {
-            h.hp = hp.clamp(0, h.size.max(0));
+            h.hp = hp.max(0);
         }
+    }
+
+    /// Экран корабля закрыт: прочность корпуса `ship` — снова боевая. Что с ней на экране
+    /// сделал код предмета или скрипта, пропадает.
+    pub fn arcade_hull_back(&mut self, ship: ShipId, hp: i32) {
+        self.set_arcade_hp(ship, hp);
+        self.refresh_ship_measures(ship);
     }
 
     pub fn arcade_partner_result(&mut self, ship: ShipId, hp: i32) {

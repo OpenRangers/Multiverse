@@ -233,21 +233,28 @@ pub(crate) fn drop_point(v: &View, t: &Ship, rng: &mut ShipRng) -> Pt {
 }
 
 /// Врага в этой звезде у цели `t` нет — им становится вымогатель.
+/// Сравнивается звезда, в которой враг числится: летящий сюда гипером — уже здесь.
 pub(crate) fn takes_enemy(v: &View, t: &Ship) -> bool {
     !v.ship(t.ai.enemy)
-        .is_some_and(|e| t.ai.enemy != 0 && e.star == t.star && !e.hyper)
+        .is_some_and(|e| t.ai.enemy != 0 && e.star == t.star)
+}
+
+/// Найденного врага `t` вымогают прямо при выборе: с ограничением цели 6 — нет, а
+/// в свой день разговора его не смотрят.
+pub(crate) fn at_pick(t: &Ship) -> bool {
+    t.ai.target_limit != 6
 }
 
 /// Попытка вымогательства `a → t`: тяга `U` вымогателя (крюк надет и свободное место больше 20), ответ цели.
 /// `None` — попытки нет (цель не того вида, не в космосе, связи нет); иначе итог, в том числе отказ (цель всё равно
-/// может получить врага и тягу `U`). `next_id` — следующий номер предмета галактики.
+/// может получить врага и тягу `U`). `next_id` — следующий номер предмета галактики. Ограничение цели 6 здесь не
+/// смотрится: оно мешает вымогать только при выборе врага ([`at_pick`]).
 pub fn attempt(v: &View, a: &Ship, t: &Ship, rng: &mut ShipRng, next_id: u32) -> Option<Extortion> {
     let rates = &v.w.rules.balance.extortion_rates;
     if !(1..=3).contains(&kind_of(t))
         || !v.in_space(t)
         || t.human
         || t.player.is_some()
-        || t.ai.target_limit == 6
         || t.star != a.star
         || a.ai.truce_with(t.id)
     {
@@ -362,11 +369,9 @@ pub fn attempt(v: &View, a: &Ship, t: &Ship, rng: &mut ShipRng, next_id: u32) ->
     Some(x)
 }
 
-/// Общие условия оклика-вымогательства: цель в космосе, не под запретом целей, в звезде
-/// вымогателя, связь есть.
+/// Общие условия оклика-вымогательства: цель в космосе, в звезде вымогателя, связь есть.
 pub(crate) fn reachable(v: &View, a: &Ship, t: &Ship) -> bool {
     v.in_space(t)
-        && t.ai.target_limit != 6
         && t.star == a.star
         && dist((a.x, a.y), (t.x, t.y)) <= v.radar_range(a)
         && !t.ai.no_talk
@@ -417,7 +422,8 @@ fn hail(
         target: 0,
         money: round_even(current_wealth(a) / rates.wealth_div) as u32,
         day: v.day(),
-        answer: None,
+        // Под маскировкой окно не открывается: сразу «нет».
+        answer: crate::cloak::hides_from_talk(v.w, t, a).then_some(false),
     })
 }
 
@@ -479,7 +485,7 @@ pub(crate) fn ransom(
     }
     let pirate = r.look.label == LABEL_PIRATE;
     let no_talk = r.ai.no_talk || e.ai.no_talk;
-    if pirate && ((r.look.pirate_kind != 0 && matches!(e.ai.standing, 2 | 3)) || no_talk) {
+    if pirate && ((super::pirate::is_clan(r) && matches!(e.ai.standing, 2 | 3)) || no_talk) {
         return None;
     }
     let d = dist((e.x, e.y), (r.x, r.y));
@@ -554,13 +560,17 @@ pub(crate) fn ransom(
     if pending.iter().any(|h| h.to == to.id && h.from == r.id) {
         return None;
     }
+    // Просьба или вымогательство этих же суток счётчик уже обнулили.
+    let spent =
+        v.hailed.contains(&to.id) || pending.iter().any(|h| h.to == to.id && h.resets_counter());
     let answer = if p.autopilot {
         Some(v.w.truce_agrees(r.id, to.id, sum))
-    } else if p.hail_days < v.w.rules.balance.voyage.hail {
+    } else if spent || p.hail_days < v.w.rules.balance.voyage.hail {
         parent?;
         Some(false)
     } else {
-        None
+        // Под маскировкой окно не открывается: сразу «нет».
+        crate::cloak::hides_from_talk(v.w, to, r).then_some(false)
     };
     Some(Ransom::Hail(crate::hail::Hail {
         kind: crate::hail::HailKind::Truce,

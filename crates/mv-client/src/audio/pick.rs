@@ -28,6 +28,8 @@ pub(super) enum Step {
     Fade(Option<String>),
     /// «Стоп сразу», затем эта.
     Cut(Option<String>),
+    /// Текущая затухает; эта звучит до границы 2 с и гаснет.
+    Brief(String),
 }
 
 /// Состояние выбора.
@@ -119,6 +121,21 @@ impl Choice {
         }
         self.mood = Mood::Silent;
         Step::Fade(None)
+    }
+
+    /// Экран загрузки закрылся: дорожка места `list` — на 3 с ([`Step::Brief`]). Под заслонкой нет
+    /// ни выбора, ни затухания.
+    pub fn loaded(&mut self, list: List, now: Now, rng: &mut Rng) -> Step {
+        self.list = list;
+        if self.lock.is_some() {
+            return Step::Keep;
+        }
+        let next = if has(&self.list, now) {
+            now.last.map(String::from)
+        } else {
+            self.fresh(&self.list, now.last, rng)
+        };
+        next.map_or(Step::Keep, Step::Brief)
     }
 
     /// Выбор музыки экрана.

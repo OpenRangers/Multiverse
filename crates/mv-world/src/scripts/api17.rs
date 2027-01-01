@@ -301,7 +301,8 @@ impl Host<'_> {
         let ok = ordinary(s);
         let ai = &mut s.ai;
         match name {
-            "GetShipPirateRank" => Ok(Value::Int(if ok { i32::from(ai.pirate_rank) } else { 0 })),
+            // Звание и очки — без знака.
+            "GetShipPirateRank" => Ok(Value::Dword(if ok { u32::from(ai.pirate_rank) } else { 0 })),
             "RaisePirateRank" => {
                 match a.get(1) {
                     Some(v) => ai.pirate_rank = v.as_i64().clamp(0, 255) as u8,
@@ -320,7 +321,7 @@ impl Host<'_> {
                 if let Some(v) = a.get(1) {
                     ai.pirate_points = v.as_i64().clamp(0, i64::from(u32::MAX)) as u32;
                 }
-                Ok(Value::Int(old.min(i32::MAX as u32) as i32))
+                Ok(Value::Dword(old))
             }
             _ => Ok(Value::Int(
                 self.w
@@ -476,7 +477,7 @@ impl Host<'_> {
             _ => Self::obj(v, REF_ITEM),
         };
         let Some(it) = id.and_then(|id| self.item_mut(id)) else {
-            return Ok(Value::Int(0));
+            return Ok(Value::Dword(0));
         };
         let old = it.price;
         if let Some(p) = new {

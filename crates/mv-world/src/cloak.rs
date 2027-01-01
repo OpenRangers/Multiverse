@@ -61,6 +61,12 @@ pub(crate) fn on_ordinary(w: &World, p: &Ship, s: &Ship) -> bool {
     on_ordinary_plain(w, p, s)
 }
 
+/// Корабль `k` не может открыть разговор с игроком `p`: маскировка игрока на него действует. Право
+/// окликнуть и под маскировкой — у привязанного к скрипту под его управлением ([`World::script_led`]).
+pub(crate) fn hides_from_talk(w: &World, p: &Ship, k: &Ship) -> bool {
+    on_ordinary(w, p, k) && !w.script_led(k)
+}
+
 /// Ответ «действует на не-доминатора» без событий скриптов.
 fn on_ordinary_plain(w: &World, p: &Ship, s: &Ship) -> bool {
     p.look.chameleon

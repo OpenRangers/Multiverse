@@ -190,9 +190,6 @@ impl Host<'_> {
         found
     }
 
-    /// `LinkItemToScript(предмет[, привязка])`: старая привязка предмета снимается; с привязкой — эта (своего
-    /// скрипта), без — первая безымянная пустая привязка текущего скрипта или новая («можно продать» — да, код действия
-    /// стирается). Вне скрипта без привязки — ошибка кода.
     fn link_item(&mut self, a: &[Value]) -> Res {
         let name = "LinkItemToScript";
         let item = a
@@ -200,11 +197,13 @@ impl Host<'_> {
             .and_then(|v| Self::obj(v, REF_ITEM))
             .ok_or_else(|| few(name))?;
         let slot = a.get(1).and_then(|v| Self::obj(v, REF_SITEM));
+        let mut script = self.script;
         if slot.is_none() && self.rec().is_none() {
-            return Err(format!("{name}: вне скрипта без привязки"));
+            script = (self.w.ai.scripts.scripts.len().checked_sub(1))
+                .ok_or_else(|| format!("{name}: вне скрипта без привязки"))?;
         }
         self.unlink_item(item);
-        let Some(rec) = self.w.ai.scripts.scripts.get_mut(self.script) else {
+        let Some(rec) = self.w.ai.scripts.scripts.get_mut(script) else {
             return Ok(Value::Empty);
         };
         let r = match slot {

@@ -8,7 +8,7 @@
 use crate::battle::{Battle, Kind, Multi, SoundEvent};
 use crate::sphere::Pos;
 
-/// Гнездо игрока: вид предмета, вторая группа, энергия, запас, цена выстрела, номер орудия 1…18.
+/// Орудие игрока: вид предмета, вторая группа, энергия, запас, цена выстрела, номер орудия 1…18, гнездо корпуса 0…4.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlotView {
     pub item: u8,
@@ -17,6 +17,21 @@ pub struct SlotView {
     pub store: i32,
     pub cost: i32,
     pub weapon: u8,
+    pub place: u8,
+}
+
+impl SlotView {
+    pub fn new(x: &crate::weapon::Slot) -> Self {
+        Self {
+            item: x.item,
+            group2: x.group2,
+            energy: x.energy,
+            store: x.store,
+            cost: x.cost,
+            weapon: x.item.saturating_sub(49),
+            place: x.place,
+        }
+    }
 }
 
 /// Значок бонуса игрока в столбике `PItem`: вид 0…7, сколько осталось и длительность (тактов), место снизу
@@ -32,7 +47,28 @@ pub struct PItemView {
     pub help: &'static str,
 }
 
-/// Игрок: гнёзда, текущее гнездо каждой группы, автопилот, значки бонусов.
+impl PItemView {
+    /// Столбик по счётчикам бонусов корабля.
+    pub fn column(bonus: &[u32; 8]) -> Vec<Self> {
+        (0..8u8)
+            .filter(|&k| bonus[usize::from(k)] > 0)
+            .enumerate()
+            .map(|(place, k)| {
+                let left = bonus[usize::from(k)];
+                PItemView {
+                    kind: k,
+                    left,
+                    duration: crate::bonus::DURATION[usize::from(k)],
+                    place,
+                    ring: crate::bonus::ring_frame(k, left),
+                    help: crate::bonus::HELP[usize::from(k)],
+                }
+            })
+            .collect()
+    }
+}
+
+/// Игрок: орудия по порядку гнёзд, место текущего орудия каждой группы в этом списке, автопилот, значки бонусов.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerView {
     pub id: u32,
@@ -168,35 +204,10 @@ pub(crate) fn view_with(
         let s = o.ship()?;
         Some(PlayerView {
             id: o.id,
-            slots: s
-                .slots
-                .iter()
-                .map(|x| SlotView {
-                    item: x.item,
-                    group2: x.group2,
-                    energy: x.energy,
-                    store: x.store,
-                    cost: x.cost,
-                    weapon: x.item.saturating_sub(49),
-                })
-                .collect(),
+            slots: s.slots.iter().map(SlotView::new).collect(),
             current: s.cur,
             autopilot,
-            items: (0..8u8)
-                .filter(|&k| s.bonus[usize::from(k)] > 0)
-                .enumerate()
-                .map(|(place, k)| {
-                    let left = s.bonus[usize::from(k)];
-                    PItemView {
-                        kind: k,
-                        left,
-                        duration: crate::bonus::DURATION[usize::from(k)],
-                        place,
-                        ring: crate::bonus::ring_frame(k, left),
-                        help: crate::bonus::HELP[usize::from(k)],
-                    }
-                })
-                .collect(),
+            items: PItemView::column(&s.bonus),
         })
     });
     let ships = b.objs.iter().filter_map(|o| ship_view(b, o)).collect();
@@ -222,11 +233,17 @@ pub(crate) fn view_with(
                         (s.kind == 13).then_some(o.pos.course),
                     ),
                 };
+                // Взрыв виден там, где случился; сам снаряд летит дальше.
+                let at = if s.blast_until.is_some() {
+                    s.blast_pos
+                } else {
+                    o.pos
+                };
                 shots.push(Sprite {
-                    pos: o.pos,
+                    pos: at,
                     image,
                     frame,
-                    front: front(o.pos),
+                    front: front(at),
                     shift: (0.0, 0.0),
                     rot,
                     fixed: None,

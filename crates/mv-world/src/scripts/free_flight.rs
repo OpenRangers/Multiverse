@@ -62,6 +62,7 @@ fn pick(v: &View, s: &Ship, rng: &mut ShipRng, tree: &mut Tree, patch: &mut Patc
             // Ранний выход упрощённой ветви независимого пирата — без вымогательства.
             if !quick
                 && let Some(t) = patch.enemy.and_then(|id| v.ship(id))
+                && extort::at_pick(t)
                 && let Some(x) = extort::attempt(v, s, t, rng, extort::next_id(v, patch))
             {
                 if x.paid {

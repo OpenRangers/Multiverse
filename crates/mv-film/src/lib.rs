@@ -525,13 +525,15 @@ pub struct ScriptFx {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScriptShot {
-    pub kind: u8,
+    /// Номер палитры блока, у ауры и волны — серия; рисунок задаёт только имя эффекта.
+    pub kind: i32,
     pub target: Option<u32>,
     pub from: Option<(f32, f32)>,
     pub damage: i32,
     pub death: i32,
     pub sound: bool,
     pub rgb: Option<[u8; 3]>,
+    /// Набор вспышки попадания: −1 — по обычному правилу, 0 — нет, иначе — именно этот.
     pub variant: i32,
 }
 

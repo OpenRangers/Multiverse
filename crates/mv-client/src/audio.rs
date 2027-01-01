@@ -28,6 +28,34 @@ static SFX_PM: AtomicU32 = AtomicU32::new(1000);
 /// «Звуки» и «Музыка» вкл/выкл — как при запуске.
 static ON_AT_START: AtomicU32 = AtomicU32::new(3);
 
+/// Окно игры неактивно: звук глушится, но идёт дальше; [`AWAY_FULL`] — игра в полном экране.
+static AWAY: AtomicU32 = AtomicU32::new(0);
+const AWAY_FULL: u32 = 2;
+
+fn away(on: bool, full: bool) -> u32 {
+    match (on, full) {
+        (true, _) => 0,
+        (false, false) => 1,
+        (false, true) => AWAY_FULL,
+    }
+}
+
+/// Окно игры стало активным или нет; `full` — полный экран (`Window=False`).
+pub fn active(on: bool, full: bool) {
+    let state = away(on, full);
+    if AWAY.swap(state, Ordering::Relaxed) != state {
+        eprintln!(
+            "звук: окно {}, t {}",
+            if on {
+                "активно"
+            } else {
+                "неактивно — тишина"
+            },
+            unix_ms()
+        );
+    }
+}
+
 /// Настройки звука: `start` — при запуске (вкл/выкл запоминаются), иначе — после «Применить» (только громкость).
 pub fn settings(l: &crate::screens::settings::Live, start: bool) {
     if start {
@@ -83,6 +111,8 @@ enum Msg {
     Mood(Mood),
     /// Затихнуть, если нет заслонки скрипта (экран загрузки).
     Hush,
+    /// Экран загрузки сейва закрылся: дорожка категории места на 3 с.
+    Loaded(Vec<(u32, String)>),
     /// Категория на одну дорожку (бой в плёнке суток), потом — снова категория места.
     Once(Vec<(u32, String)>),
     /// Музыка события текстового квеста: звучащая дорожка гаснет всегда, затем одна дорожка категории.
@@ -325,14 +355,16 @@ impl Audio {
                         s.set_volume(loop_volume(quiet, sfx, *vol));
                     }
                 }
+                let brief = queue.brief().map(String::from);
                 let now = pick::Now {
-                    last: current.as_deref(),
-                    sounds: queue.playing() && !music_sink.empty(),
+                    last: brief.as_deref().or(current.as_deref()),
+                    sounds: brief.is_some() || queue.playing() && !music_sink.empty(),
                 };
                 match msg {
                     Ok(Msg::Mood(m)) => step = choice.mood(m, now, &mut rng),
                     Ok(Msg::Hush) => step = choice.hush(),
                     Ok(Msg::Menu(l)) => step = choice.place(l, now, &mut rng),
+                    Ok(Msg::Loaded(l)) => step = choice.loaded(l, now, &mut rng),
                     Ok(Msg::Once(_)) if queue.scripted() => {}
                     Ok(Msg::Once(l)) => step = choice.once(&l, now, &mut rng),
                     Ok(Msg::Event(l)) => step = choice.event(&l, now, &mut rng),
@@ -431,7 +463,10 @@ impl Audio {
                     step = battle_step(was_quiet);
                 }
                 // Музыки нет и ничего не ждёт — выбор музыки места.
-                if !quiet && step == pick::Step::Keep && !queue.busy() && (tick || unfixed) {
+                // В полном экране неактивная игра новой дорожки не выбирает.
+                let held = AWAY.load(Ordering::Relaxed) == AWAY_FULL;
+                if !quiet && !held && step == pick::Step::Keep && !queue.busy() && (tick || unfixed)
+                {
                     let silence = pick::Now {
                         last: current.as_deref(),
                         sounds: false,
@@ -443,6 +478,7 @@ impl Audio {
                     pick::Step::Fade(next) => queue.change(&vfs, next, now, false),
                     // `StartMusic`: «стоп сразу», потом дорожка скрипта.
                     pick::Step::Cut(next) => queue.change(&vfs, next, now, true),
+                    pick::Step::Brief(next) => queue.change_brief(&vfs, next, now),
                 }
                 let vol = queue.poll(&music_sink, &mut current, now);
                 music_sink.set_volume(music * music_gain(volume, vol));
@@ -517,6 +553,13 @@ impl Audio {
     pub fn hush(&self) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::Hush);
+        }
+    }
+
+    /// Экран загрузки сейва закрылся: дорожка из `list` — на 3 с, потом выбирает экран.
+    pub fn loaded(&self, list: Vec<(u32, String)>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Loaded(list));
         }
     }
 

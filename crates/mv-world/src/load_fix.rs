@@ -140,6 +140,7 @@ impl World {
         self.load_fixes();
         self.own_heal();
         self.own_bind();
+        self.heal_hyperlinks();
         self.restart_station_talks();
         if self.merge_stored_goods() {
             self.compact_storage_cells();
@@ -149,7 +150,64 @@ impl World {
         self.forget_lost_stations();
         self.drop_lost_drones();
         self.heal_terron_berth();
+        self.recount_sector_tiers();
         self.save_loaded_event();
+    }
+
+    fn heal_hyperlinks(&mut self) {
+        use crate::scripts::REF_ITEM;
+        use mv_script::{Value, Var};
+        const FIRST: &str = "HyperlinkFirstPart";
+        const WHOLE: &str = "ItemCost(s, ItemCost(f) * 2); ItemSize(s, ItemSize(f) * 2); \
+             EquipmentImageName(s, 'Hyperlink'); SetName(s, CT('UselessItems.Hyperlink.Name')); \
+             UselessItemText(s, CT('UselessItems.Hyperlink.Text')); UselessItemData(s, 1, Id(f)); \
+             LinkItemToScript(s); CanSellItem(s, 1); AddItemToShip(p, s);";
+        const HALF: &str = "ItemCost(s, ItemCost(f)); ItemSize(s, ItemSize(f)); \
+             UselessItemData(s, 1, Id(f)); UselessItemData(f, 1, Id(s)); \
+             LinkItemToScript(s); CanSellItem(s, 0); AddItemToShip(p, s);";
+        let lone = |i: &GearItem, name: &str| i.name == name && i.data[0] == 0;
+        let lost: Vec<u32> = (self.ai.script_items.values())
+            .filter(|i| lone(i, "HyperlinkSecondPart"))
+            .map(|i| i.id)
+            .collect();
+        let Some(host) = crate::scripts::default_script_player(self)
+            .filter(|_| self.ai.scripts_on && !lost.is_empty())
+        else {
+            return;
+        };
+        let mut first: Vec<(u32, ShipId, &str)> = Vec::new();
+        for (_, i) in self.ai.vault.iter().filter(|x| lone(&x.1, FIRST)) {
+            first.push((i.id, host, WHOLE));
+        }
+        for x in self.stored_items.iter().filter(|x| lone(&x.item, FIRST)) {
+            first.push((x.item.id, x.ship, HALF));
+        }
+        for s in self
+            .players
+            .values()
+            .filter_map(|p| self.ships.get(&p.ship))
+        {
+            let mine = s.gear.equipment.iter().filter(|i| lone(i, FIRST));
+            first.extend(mine.map(|i| (i.id, s.id, HALF)));
+        }
+        for (s, (f, ship, code)) in lost.into_iter().zip(first) {
+            let Ok(code) = mv_script::lang::compile(code) else {
+                continue;
+            };
+            let item = |id| Value::Dword(REF_ITEM | id);
+            let ship = Value::Dword(crate::scripts::REF_SHIP | ship);
+            let mut vars = [("s", item(s)), ("f", item(f)), ("p", ship)]
+                .map(|(n, value)| Var {
+                    name: n.into(),
+                    value,
+                })
+                .to_vec();
+            let (_, err) = self.run_loose(&code, &mut vars);
+            self.script_log.push(match err {
+                None => format!("загрузка: потерянная половина гиперлинка {s} возвращена"),
+                Some(e) => format!("загрузка: половина гиперлинка {s} не вернулась: {e}"),
+            });
+        }
     }
 
     fn restart_station_talks(&mut self) {

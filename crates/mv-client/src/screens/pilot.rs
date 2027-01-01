@@ -291,10 +291,12 @@ pub fn fill_ship(
             n.size.1 = diff;
             n.active = diff > 0;
         }
+        // Картинка добавки — полный цветной столбик на своём обычном месте, окошко `Skill<i>c` вырезает из него кусок.
         for (s, on) in [("p", e > b), ("n", e < b)] {
             if let Some(id) = f.find(&format!("Skill{i}{s}")) {
                 let n = &mut f.nodes[id];
-                n.size.1 = diff;
+                n.pos.1 = -STEP * (6 - b.max(e)) - 1;
+                n.p.insert("KindY".into(), "Top".into());
                 n.active = on;
             }
         }
@@ -409,6 +411,18 @@ pub fn card_src_at(f: &Form) -> Option<(CardSrc, Rect)> {
         }
     }
     None
+}
+
+/// Описание пиратского звания на сканере: всегда с новой строки
+/// «сколько очков до следующего» — у высшего звания и у набравшего очки 0.
+fn scan_pirate_text(p: &PilotInfo, lang: &dyn Fn(&str) -> Option<String>) -> String {
+    let get = |k: &str| lang(k).unwrap_or_default();
+    let key = PIRATE_RANK_KEYS[usize::from(p.pirate_rank.min(7))];
+    let next = get("RankPirate.NextRankText").replace(
+        "<WarPoints>",
+        &format!("<color=255,240,100>{}</color>", p.pirate_need),
+    );
+    format!("{}\n{next}", get(&format!("RankPirate.{key}.Text")))
 }
 
 /// Картинка, заголовок и описание карточки; подстановки — цветом 255,240,100. Звание: `Rank.<ключ>.NameBig`,
@@ -532,11 +546,12 @@ pub fn info_ref(p: &PilotInfo, src: CardSrc) -> Option<u32> {
 /// Карточка `RankWnd` по источнику `src` (`None` — спрятать): заголовок 57,239,255 в 60,10 шириной `ш − 72`,
 /// описание в 16,65 на `ш − 28`, картинка по центру места 12,10 43×43 без масштаба; размер — правило карточки `2Simple`
 /// ([`super::infoship::std_size`]); правый край — `680 + ΔW div 2`, верх — `max(10, верх − высота div 3 − 60)`.
-/// `measure(текст, ширина)` — (строк, высота строки) `Font.2Small`.
+/// `measure(текст, ширина)` — (строк, высота строки) `Font.2Small`. `scan` — экран сканера.
 pub fn fill_card(
     f: &mut Form,
     src: Option<(CardSrc, Rect)>,
     p: &PilotInfo,
+    scan: bool,
     lang: &dyn Fn(&str) -> Option<String>,
     frame: &super::shop_form::Frame<'_>,
     measure: &super::shop_form::Measure<'_>,
@@ -545,7 +560,13 @@ pub fn fill_card(
         return;
     };
     f.clear_added_of(win);
-    let card = src.and_then(|(s, r)| card_text(s, p, lang).map(|t| (t, r)));
+    let card = src.and_then(|(s, r)| {
+        let mut t = card_text(s, p, lang)?;
+        if scan && p.pirate && matches!(s, CardSrc::Rank) {
+            t.2 = scan_pirate_text(p, lang);
+        }
+        Some((t, r))
+    });
     let Some(((img, name, text), r)) = card else {
         f.nodes[win].active = false;
         f.relayout();

@@ -171,7 +171,7 @@ impl Game {
     /// Открыт ли экран системы — звезда и запись повтора — и стоит ли он под окном. Плёнка суток и разговор идут на нём
     /// самом; торговля с кораблём, экран кода мода, карта через `RunChildForm`, журнал, рейтинг и окна-сообщения его не
     /// закрывают, но под ними он не работает; экран корабля, планета, карта галактики, меню и прочие — закрывают. Правило — то же, что у событий 24 и 25 ([`system_open`]).
-    fn system_shown(&self) -> (Option<(u32, Option<usize>)>, bool) {
+    pub(in crate::game) fn system_shown(&self) -> (Option<(u32, Option<usize>)>, bool) {
         let ui = self.planet_ui.as_ref();
         let child_map = ui.is_some_and(|u| u.child_galaxy());
         let kept = self.ship_trade_open() || ui.is_some_and(|u| u.space_script());
@@ -245,7 +245,7 @@ impl Game {
             Some(r) => r.live.1.as_ref(),
             None => self.star.as_ref(),
         }?;
-        let r = crate::game::system_radius(&star.planets);
+        let r = crate::game::system_radius(star);
         Some((star.id, star.bg, r))
     }
 

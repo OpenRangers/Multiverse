@@ -58,7 +58,8 @@ impl Host<'_> {
                 };
                 let old = (f64::from(s.ai.bank.rate) * 100.0).round_ties_even() as i32;
                 if let Some(v) = a.first() {
-                    s.ai.bank.rate = (v.as_f64() / 100.0) as f32;
+                    // Процент — целый: дробная часть отбрасывается до деления.
+                    s.ai.bank.rate = (f64::from(i32_of(v)) / 100.0) as f32;
                 }
                 Ok(Value::Int(old))
             }
@@ -83,8 +84,8 @@ impl Host<'_> {
                 ))
             }
             // Наборы снаряжения игрока скриптов: без аргумента — номер
-            // выбранного 1…10; с набором — 2 выбран, 1 сохранён, 0 пуст (после действия: 2 — надеть и выбрать, 1 —
-            // сохранить текущее снаряжение и выбрать).
+            // выбранного 1…10; с набором — 2 выбран, 1 сохранён, 0 пуст — до действия: 2 — надеть и выбрать, 1 —
+            // сохранить текущее снаряжение и выбрать. Правила — свои, не кнопок экрана.
             "PlayerEqSet" => {
                 let Some(sid) = script_player(self.w) else {
                     return Some(Ok(Value::Int(0)));
@@ -100,10 +101,21 @@ impl Host<'_> {
                 let Some(k) = usize::try_from(n.as_i64() - 1).ok().filter(|&k| k < 10) else {
                     return Some(Ok(Value::Int(0)));
                 };
+                let Some(s) = self.w.ships.get(&sid) else {
+                    return Some(Ok(Value::Int(0)));
+                };
+                let saved =
+                    s.ai.configs
+                        .get(k)
+                        .is_some_and(|(e, r)| e.iter().chain(r).any(|i| *i != 0));
+                let was = if usize::from(s.ai.config_sel) == k {
+                    2
+                } else {
+                    i32::from(saved)
+                };
                 match a.get(1).map(Value::as_i64) {
                     Some(2) => {
-                        let _ = self.w.config_pick(sid, k, true);
-                        self.w.refresh(sid);
+                        let _ = self.w.config_script_pick(sid, k);
                     }
                     Some(1) => {
                         if self.w.config_save(sid, k).is_ok()
@@ -114,18 +126,7 @@ impl Host<'_> {
                     }
                     _ => {}
                 }
-                let Some(s) = self.w.ships.get(&sid) else {
-                    return Some(Ok(Value::Int(0)));
-                };
-                let saved =
-                    s.ai.configs
-                        .get(k)
-                        .is_some_and(|(e, r)| e.iter().chain(r).any(|i| *i != 0));
-                Ok(Value::Int(if usize::from(s.ai.config_sel) == k {
-                    2
-                } else {
-                    i32::from(saved)
-                }))
+                Ok(Value::Int(was))
             }
             "ShipJump" | "ShipProtectability" => {
                 let [s] = a else {

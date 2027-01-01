@@ -410,9 +410,13 @@ impl World {
     }
 
     /// Место услуг: станция, к которой корабль пристыкован
-    /// (вид места 1), или обитаемая планета с рынком, на которой он стоит (вид 0).
+    /// (вид места 1), или обитаемая планета с рынком, на которой он стоит (вид 0). На мостике флагмана услуг нет, где бы
+    /// его ни открыли: игрок там — у станции-двойника.
     pub(crate) fn service_place(&self, sid: ShipId) -> Result<Place, Reject> {
         let s = self.ship_free(sid)?;
+        if self.bridge_mode(sid) > 0 && self.bridge_shown(sid) {
+            return Err(Reject::NotLanded);
+        }
         if let Some(st) = s
             .docked
             .filter(|d| self.ships.get(d).is_some_and(Ship::is_station))

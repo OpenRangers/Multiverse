@@ -304,7 +304,7 @@ impl World {
             ("kArtefactScanerEx", 10.0),
         );
         let power =
-            (f64::from(sc.scanner) + f64::from(self.ship_bonus(s, "bonScan")) + art).max(0.0);
+            (f64::from(sc.scan_level()) + f64::from(self.ship_bonus(s, "bonScan")) + art).max(0.0);
         let extra = if crate::health::full(s, 21) {
             self.rules.balance.judgement.scanner_boost
         } else {

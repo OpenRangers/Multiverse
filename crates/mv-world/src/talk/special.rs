@@ -69,15 +69,6 @@ impl Met {
     }
 }
 
-/// Корабль под скриптом: абсолютный приказ скрипта или запись в списке кораблей скрипта.
-pub(super) fn under_script(w: &World, s: &Ship) -> bool {
-    s.ai.script_absolute != 0
-        || w.ai
-            .script_ships
-            .iter()
-            .any(|b| b.ship == s.id && b.state > 0)
-}
-
 impl World {
     /// Действует ли особая услуга у станции `st`.
     pub fn special_active(&self, st: ShipId) -> bool {
@@ -334,7 +325,7 @@ impl World {
                 matches!(s.look.label, LABEL_RANGER | LABEL_TRANSPORT | LABEL_PIRATE)
                     && (0..=4).contains(&s.owner)
                     && s.id != sid
-                    && !under_script(self, s)
+                    && !self.script_led(s)
             })
             .map(|s| s.id)
             .collect();
@@ -409,8 +400,9 @@ impl World {
                     busy[k] = true;
                     continue;
                 }
-                // Станция с переопределённым ключом вида (`ShipType(к, ключ)`) — не кандидат.
-                if under_script(self, s)
+                // Станция с переопределённым ключом вида (`ShipType(к, ключ)`) — не кандидат; привязанная к
+                // скрипту — тоже, при любом состоянии.
+                if self.script_bound(s)
                     || s.hyper
                     || s.planet.is_some()
                     || !s.ai.type_key.is_empty()

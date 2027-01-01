@@ -143,7 +143,11 @@ impl World {
             return Err("Error.Script CreatePlanet - no planet templates".into());
         }
         // 1. Номер и зерно (Г, одна тяга).
-        let id = self.planets.keys().max().map_or(1, |m| m + 1);
+        let mut id = self.planets.keys().max().map_or(1, |m| m + 1);
+        // Партия без загрузок: один номер занял источник доминаторов.
+        if self.ai.loads == 0 {
+            id = id.max(self.ai.next_planet_id);
+        }
         let seed = self.draw_seed() as i32;
         let mut p = ShipRng(seed as u32);
         // 3. Шаблон: тяга С; шаблон «Солнца» (`Style = 1`) и обрубок без радиуса — новая тяга.
@@ -279,6 +283,7 @@ impl World {
             econ,
             shop: Vec::new(),
         };
+        self.keep_diameter(star);
         self.planets.insert(id, planet);
         // Находки — тягами генератора планеты, он же «положить».
         self.lay_new_finds(id);

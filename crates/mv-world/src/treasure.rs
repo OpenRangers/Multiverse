@@ -170,19 +170,13 @@ impl World {
 
 impl crate::combat::Fight<'_> {
     /// Карта сокровищ с погибшего `v`, убитого кораблём игрока `player`: пират подвида 0, не напарник игрока,
-    /// не под сценарием, без запрета выпадения, `Si[1, 100](зерно) ≤ 15`, есть планета клада. Номер — из счётчика
+    /// не привязан к скрипту, без запрета выпадения, `Si[1, 100](зерно) ≤ 15`, есть планета клада. Номер — из счётчика
     /// предметов; тяг нет.
     pub(crate) fn treasure_map(&mut self, v: &Ship, player: ShipId) -> Option<GearItem> {
         if v.look.label != LABEL_PIRATE
             || v.look.pirate_kind != 0
             || v.ai.partner == player
-            || v.ai.script_absolute != 0
-            || self
-                .w
-                .ai
-                .script_ships
-                .iter()
-                .any(|b| b.ship == v.id && b.state > 0)
+            || self.w.script_bound(v)
             || v.ai.no_drop
             || si(1, 100, i64::from(v.seed)) > i64::from(self.w.rules.balance.debris.map)
         {

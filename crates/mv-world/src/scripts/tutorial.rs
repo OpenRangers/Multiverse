@@ -573,6 +573,7 @@ impl World {
     }
 
     pub(crate) fn set_planet_pos(&mut self, id: PlanetId, x: f64, y: f64) {
+        self.keep_diameter_of(id);
         if let Some(p) = self.planets.get_mut(&id) {
             p.orbit_r = x.hypot(y);
             p.orbit_angle = x.atan2(y);
@@ -623,7 +624,7 @@ impl World {
             .map(|s| s.star)
             .or_else(|| rec.stars.first().map(|s| s.star))?;
         let st = self.stars.get(&star);
-        let r = st.map_or(0.0, |s| self.map_diameter(s)) / 2.0 * f64::from(p.scale);
+        let r = st.map_or(0.0, |s| self.kept_diameter(s)) / 2.0 * f64::from(p.scale);
         let dir = |deg: f64| {
             let a = deg.to_radians();
             (a.sin(), -a.cos())

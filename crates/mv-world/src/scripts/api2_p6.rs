@@ -393,7 +393,7 @@ impl Host<'_> {
             // может быть не первым игроком в партии.
             "FormCurShip" if self.w.item_in_use.is_some() => {
                 // Корабль экрана: свой, станции, транклюкатора или показанный скриптом.
-                let sid = self.w.script_speaker.unwrap_or(0);
+                let sid = script_player(self.w).unwrap_or(0);
                 Ok(super::ship_ref(self.w.station_screen(sid).unwrap_or(sid)))
             }
             // Заряд маяка (вид 23), прямая ссылка на предмет; прочее — 0 без записи.
@@ -415,7 +415,8 @@ impl Host<'_> {
             }
             "FormCurShip" => self.ui_ask(name, a).map(|v| {
                 let id = text(Some(&v)).parse::<u32>().unwrap_or(0);
-                if self.w.form_ship_seen(self.w.script_speaker, id) {
+                // У партии на одного `script_speaker` в событиях пуст: спрашивает игрок скриптов.
+                if self.w.form_ship_seen(script_player(self.w), id) {
                     super::ship_ref(id)
                 } else {
                     Value::Dword(0)

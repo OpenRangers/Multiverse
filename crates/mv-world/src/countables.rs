@@ -26,6 +26,16 @@ pub fn is_stack(kind: u8) -> bool {
 }
 
 impl GearItem {
+    /// Дальность прыжка двигателя: байт предмета — со знаком.
+    pub fn jump_range(&self) -> i32 {
+        i32::from(self.jump as i8)
+    }
+
+    /// Мощность сканера: байт предмета — со знаком.
+    pub fn scan_level(&self) -> i32 {
+        i32::from(self.scanner as i8)
+    }
+
     /// Запрет выброса числом: 0 — нет, 1 — обычный, больше — со своим текстом окна.
     pub fn drop_ban(&self) -> u8 {
         if self.no_drop {

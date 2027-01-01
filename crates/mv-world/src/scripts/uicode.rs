@@ -256,8 +256,10 @@ impl Host<'_> {
             "ListBox" => self.list_box(a),
             "UICheckElement" if own && txt(a.first()).is_empty() => self.own_check(a),
             "ButtonClick" if own && txt(a.first()).is_empty() => self.button_code(a, None),
-            "ButtonClick" if !txt(a.first()).is_empty() && txt(a.get(2)) == "ScriptCode" => {
-                self.button_code(a, Some(&txt(a.first())))
+            // Третий аргумент: `ScriptCode` — код нажатия из описания, `AllCode` — действие
+            // кнопки и он же, другая строка — ничего; не строка — как без него.
+            "ButtonClick" if a.len() > 2 && matches!(a.get(2), Some(Value::Str(_))) => {
+                self.button_click_code(a)
             }
             _ => return None,
         })
@@ -459,8 +461,19 @@ impl Host<'_> {
         if a.len() < 2 {
             return Err("Error.Script SetFocus".into());
         }
-        if !txt(a.first()).is_empty() {
-            return Ok(Value::Empty);
+        // Штатный экран по имени, открыт он или нет: нет
+        // экрана или элемента — исключение; каретку своих полей держит клиент.
+        let form = txt(a.first());
+        if !form.is_empty() {
+            if self.w.cfg_main.is_empty() {
+                return Ok(Value::Empty);
+            }
+            let tree = FormTree::build(&self.w.cfg_main, &self.w.cfg_lang, &form)
+                .ok_or("Error.Script SetFocus - ML not found")?;
+            return match tree.find(&txt(a.get(1))) {
+                Some(_) => Ok(Value::Empty),
+                None => Err("Error.Script SetFocus - Object not found".into()),
+            };
         }
         let Some(f) = self.w.ui_forms.last_mut() else {
             return Ok(Value::Empty);
@@ -560,6 +573,46 @@ impl Host<'_> {
         }
     }
 
+    /// Действие кнопки штатного экрана — у клиента; центр карты посреди суток — событием (мод AutoBot).
+    pub(super) fn button_press(&mut self, a: &[Value]) -> Res {
+        if self.w.modal.in_day()
+            && (txt(a.first()), txt(a.get(1))) == ("StarMap".into(), "CenterShip".into())
+        {
+            self.ui_event(ScriptUi::CenterShip);
+            return Ok(Value::Empty);
+        }
+        self.ui_ask("ButtonClick", a)
+    }
+
+    /// `ButtonClick` с третьим аргументом-строкой на штатном экране: пустая форма — верхний экран.
+    fn button_click_code(&mut self, a: &[Value]) -> Res {
+        let what = txt(a.get(2));
+        if !matches!(what.as_str(), "ScriptCode" | "AllCode") {
+            return Ok(Value::Empty);
+        }
+        let form = match txt(a.first()) {
+            s if s.is_empty() => txt(Some(&self.current_form()?)),
+            s => s,
+        };
+        if what == "ScriptCode" {
+            return self.button_code(a, Some(&form));
+        }
+        // Действие закрыло экран с прерыванием кода — код нажатия не исполняется.
+        self.button_press(a)?;
+        if self.w.script_flow.stop {
+            return Ok(Value::Empty);
+        }
+        // Кнопки, которой в описании экрана нет (её собрал клиент), кода не имеет.
+        let coded = FormTree::build(&self.w.cfg_main, &self.w.cfg_lang, &form).is_some_and(|t| {
+            (t.find_dotted(&txt(a.get(1)))).is_some_and(|id| t.nodes[id].is_button())
+        });
+        if coded {
+            self.button_code(a, Some(&form))
+        } else {
+            Ok(Value::Empty)
+        }
+    }
+
     /// ScriptCode вызывает код из описания кнопки даже на другой форме. Сама форма не открывается.
     fn button_code(&mut self, a: &[Value], form: Option<&str>) -> Res {
         let named;
@@ -577,7 +630,10 @@ impl Host<'_> {
         if !n.is_button() {
             return Err("Error.Script ButtonClick - Object not a button".into());
         }
-        if matches!(txt(a.get(2)).as_str(), "ScriptCode" | "AllCode") {
+        // Экран, который код элементов не исполняет, не исполнит и этот.
+        if matches!(txt(a.get(2)).as_str(), "ScriptCode" | "AllCode")
+            && form.is_none_or(ml::runs_code)
+        {
             if self.w.ui_click_depth >= FORM_DEPTH {
                 return Err("Error.Script ButtonClick - recursion".into());
             }

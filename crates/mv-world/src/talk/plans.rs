@@ -337,8 +337,15 @@ impl World {
         best
     }
 
-    /// Свободные клановые пираты звезды базы (засада): пираты владельца 7, не в гипере, без напарника, не под скриптом.
-    fn free_clan_pirates(&self, star: StarId) -> usize {
+    /// Корабль нельзя позвать в набег или засаду: привязан к скрипту при любом состоянии
+    /// — и «обычный ИИ», и номер 0 или −1 — или под замком приказов.
+    fn script_keeps(&self, x: &Ship) -> bool {
+        x.ai.script_absolute != 0 || self.script_bound(x)
+    }
+
+    /// Свободные клановые пираты звезды базы (засада): пираты владельца 7, не в гипере, без напарника, не заняты скриптом
+    /// ([`World::script_keeps`]).
+    pub(crate) fn free_clan_pirates(&self, star: StarId) -> usize {
         self.ships
             .values()
             .filter(|x| {
@@ -347,7 +354,7 @@ impl World {
                     && x.look.label == LABEL_PIRATE
                     && x.owner == OWNER_PIRATES
                     && x.ai.partner == 0
-                    && !super::special::under_script(self, x)
+                    && !self.script_keeps(x)
             })
             .count()
     }
@@ -362,7 +369,8 @@ impl World {
         if x.look.label != LABEL_PIRATE || x.owner != OWNER_PIRATES || x.ai.partner != 0 {
             return (false, false);
         }
-        let reach = f64::from(tank.cap.min(engine.jump)) + self.rules.balance.operations.reach;
+        let reach = f64::from(i32::from(tank.cap).min(engine.jump_range()))
+            + self.rules.balance.operations.reach;
         if self.star_dist(x.star, target).is_none_or(|d| d > reach) {
             return (false, false);
         }
@@ -370,7 +378,7 @@ impl World {
             && !x.hyper
             && x.planet.is_none()
             && x.docked.is_none()
-            && !super::special::under_script(self, x);
+            && !self.script_keeps(x);
         (true, free)
     }
 
@@ -743,7 +751,7 @@ impl World {
                 let base = self.ships.get(&st)?;
                 let other = base.ai.station_fly_to.0 != 0
                     || base.order.kind == OrderKind::Teleport
-                    || super::special::under_script(self, base);
+                    || self.under_script(base);
                 let (age, home) = (base.ai.station_age, base.star);
                 let refuse = if let Some(t) = self.cb_credit(
                     sid,

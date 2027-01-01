@@ -8,7 +8,7 @@ use mv_film::Film;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PROTOCOL: u32 = 193;
+pub const PROTOCOL: u32 = 194;
 
 /// Игроков в партии по умолчанию: настройка «Игроков в партии» хоста.
 pub const MAX_PLAYERS_DEFAULT: u32 = 32;
@@ -1907,9 +1907,9 @@ pub struct ArcadeInput {
     pub right: bool,
     pub fire1: bool,
     pub fire2: bool,
-    /// `1…5` — выбор орудия.
+    /// `1…5` — выбор орудия гнезда корпуса с этим номером.
     pub select: Option<u8>,
-    /// `Shift+1…5` — перенос орудия между группами.
+    /// `Shift+1…5` — перенос орудия этого гнезда между группами.
     pub swap_group: Option<u8>,
     /// Автопилот вкл./выкл.
     pub autopilot: bool,
@@ -1956,6 +1956,8 @@ pub struct ArcadeArms {
     pub hold: Option<[i32; 2]>,
     /// Вторая группа огня — биты гнёзд.
     pub second: u8,
+    /// Гнёзда корпуса 0…4 этих орудий.
+    pub places: [u8; 5],
 }
 
 impl ArcadeArms {
@@ -1988,11 +1990,20 @@ impl ArcadeArms {
         }
     }
 
-    /// Из списка аркадных видов (лишние сверх пяти отбрасываются).
+    /// Те же орудия, но в гнёздах корпуса `places`.
+    pub fn at(mut self, places: &[u8]) -> Self {
+        for (to, &p) in self.places.iter_mut().zip(places) {
+            *to = p;
+        }
+        self
+    }
+
+    /// Из списка аркадных видов (лишние сверх пяти отбрасываются), гнёзда — подряд.
     pub fn of(kinds: &[u8]) -> Self {
         let mut a = Self::default();
         for (i, k) in kinds.iter().take(5).enumerate() {
             a.kinds[i] = *k;
+            a.places[i] = i as u8;
             a.count = i as u8 + 1;
         }
         a
@@ -2051,6 +2062,9 @@ pub struct ArcadeShip {
     /// Корабль игрока из прошлого боя того же перелёта; `None` — аркада только открыта.
     #[serde(default)]
     pub carry: Option<ArcadeCarry>,
+    /// Гнёзда корпуса 0…4 орудий [`ArcadeShip::weapons`]; пусто — подряд.
+    #[serde(default)]
+    pub places: Vec<u8>,
 }
 
 /// Описание боя аркады — всё, чтобы клиент собрал тот же бой без мира (`mv_arcade::battle::Battle::party`): арена
@@ -2308,7 +2322,8 @@ pub struct StarInfo {
     /// Зерно звезды: значок карты галактики `Data.GalaxyStar` = зерно mod число записей. С версии 18.
     #[serde(default)]
     pub seed: i32,
-    /// Созвездие и видно ли оно: на карте — только звёзды видимых созвездий. С версии 18.
+    /// Созвездие и видна ли звезда на карте: звёзды открытых созвездий и та, где стоит игрок. С версии
+    /// 18.
     #[serde(default)]
     pub constellation: u32,
     #[serde(default)]
@@ -2345,7 +2360,7 @@ pub struct StarInfo {
     /// версии 59.
     #[serde(default)]
     pub summary: String,
-    /// Половина диаметра карты для масштаба числа комет.
+    /// Половина запомненного диаметра карты — для образов фона и масштаба числа комет.
     /// С версии 156. Радиус самой звезды к этому размеру не относится.
     #[serde(default)]
     pub map_radius: f32,
@@ -2531,6 +2546,12 @@ pub struct ShipInfo {
     /// Раса пилота игрока на начало плёнки. У остальных кораблей — None.
     #[serde(default)]
     pub pilot_race: Option<i32>,
+    /// Облик задал скрипт (`Chameleon` с именем): «графика доминаторов» его не меняет.
+    #[serde(default)]
+    pub script_look: bool,
+    /// В начале суток корабля в звезде не было: на их плёнке карточки у него нет.
+    #[serde(default)]
+    pub newcomer: bool,
 }
 
 /// Показания артефакта-сканера для карточки корабля.
@@ -4220,8 +4241,11 @@ pub struct FilmRecord {
 }
 
 impl ShipInfo {
-    /// Карточка: на плёнке суток (`film`) — со сведениями на их начало.
+    /// Карточка: на плёнке суток (`film`) — со сведениями на их начало; кого тогда не было, у того её нет.
     pub fn card_at(&self, film: bool) -> Option<&ShipCard> {
+        if film && self.newcomer {
+            return None;
+        }
         self.film_card
             .as_ref()
             .filter(|_| film)
@@ -4785,14 +4809,25 @@ pub enum ServerMsg {
     },
     /// Чьего боя ждёт заявка на планетарный бой. None — ожидание кончилось.
     RobotQueued(Option<PlayerId>),
+    /// Панель оружия на карте перелёта сменилась: выбор, группы, экран корабля.
+    TransitPanel(Box<TransitPanel>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TransitAction {
-    Play { once: bool },
+    Play {
+        once: bool,
+    },
     Pause,
-    Node { node: u32, append: bool, once: bool },
+    Node {
+        node: u32,
+        append: bool,
+        once: bool,
+    },
     Fight,
+    /// `1…5` — выбор орудия гнезда корпуса, `Shift+1…5` и щелчок по `F<n>` — перенос его между группами огня.
+    Select(u8),
+    Swap(u8),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -4822,6 +4857,29 @@ pub struct TransitMap {
     pub bg: String,
     pub nodes: Vec<TransitNode>,
     pub state: TransitStep,
+    /// Панель оружия хозяина прыжка.
+    #[serde(default)]
+    pub panel: Option<TransitPanel>,
+}
+
+/// Орудие на карте перелёта: аркадный вид 0…17, гнездо корпуса 0…4, заряд, вторая группа.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitGun {
+    pub kind: u8,
+    pub place: u8,
+    pub energy: i32,
+    pub second: bool,
+}
+
+/// Панель оружия и бонусы на карте перелёта: какими остались после боя. `cur` — места текущих орудий
+/// групп в `guns`, `tick` — такт, на котором кончился бой (по нему стоит мигалка «нет энергии»).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitPanel {
+    pub trip: u32,
+    pub guns: Vec<TransitGun>,
+    pub cur: [Option<u8>; 2],
+    pub bonus: [u32; 8],
+    pub tick: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

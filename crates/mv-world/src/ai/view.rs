@@ -184,7 +184,7 @@ pub struct View<'w> {
     /// Боссы считают вторжения в свой ход: полный проход суток звезды.
     pub(crate) invasions: bool,
     pub buy_bind: BTreeMap<(ShipId, u32), u32>,
-    /// Корабли игроков, окликнутые решениями этого дня (`hail.rs`).
+    /// Корабли игроков, которых решения этого дня уже звали на помощь или обирали (`hail.rs`); выкуп не в счёт.
     pub hailed: Vec<ShipId>,
     /// Корабли, вышедшие из групп освобождения в решениях этого дня: в списках групп мира они ещё есть.
     pub left_group: Vec<ShipId>,
@@ -260,7 +260,7 @@ impl<'w> View<'w> {
         };
         p.ai.measures = Some(self.measure(&p));
         self.put(p);
-        if let Some((avg, max, _)) = self.w.strength_by(|id| self.ship(id)) {
+        if let Some((avg, max, ..)) = self.w.strength_by(|id| self.ship(id)) {
             (self.avg_strength, self.max_strength) = (avg, max);
         }
     }
@@ -422,6 +422,21 @@ impl<'w> View<'w> {
             return;
         }
         let gain = cfg.truce_gain + self.w.charm_gain(&r, cfg.truce_gain);
+        if let Some(x) = t.ai.relations.get_mut(i) {
+            *x = (i32::from(*x) + gain).clamp(0, 100) as u8;
+        }
+    }
+
+    /// Перемирие, которое `t` заключил с рейнджером `r`, поднимает отношение `t` к нему на 30 — это видит уже пересчёт страха сразу после выкупа. В мир то же пишет `World::truce_relations`.
+    pub(super) fn grateful(&self, t: &mut Ship, r: &Ship) {
+        let Some(i) = self.ranger_index(r.id) else {
+            return;
+        };
+        if r.ship_type != 1 || t.look.label == LABEL_MILITARY {
+            return;
+        }
+        let back = self.w.rules.balance.bargaining.truce_return;
+        let gain = back + self.w.charm_gain(r, back);
         if let Some(x) = t.ai.relations.get_mut(i) {
             *x = (i32::from(*x) + gain).clamp(0, 100) as u8;
         }
@@ -663,6 +678,26 @@ impl<'w> View<'w> {
             .map_or(i64::MAX, |d| round_even(d) as i64)
     }
 
+    /// Звезда `z` в радиусе прыжка корабля по точному расстоянию: `Rпр² ≥ Δx² + Δy²`, сумма квадратов — в `f32`.
+    pub fn jump_reaches(&self, s: &Ship, z: StarId) -> bool {
+        let r = self.jump_radius(s);
+        (self.w.star_dist2(s.star, z)).is_some_and(|d2| (r * r) as f64 >= f64::from(d2 as f32))
+    }
+
+    /// `топливо div 2 ≥` точного расстояния до звезды `z` (там же).
+    pub fn half_tank_reaches(&self, s: &Ship, z: StarId) -> bool {
+        let half = self.w.rules.balance.ranger.fuel_div;
+        (self.tank(s).zip(self.w.star_dist(s.star, z)))
+            .is_some_and(|((fuel, _), d)| f64::from(fuel / half) >= d)
+    }
+
+    /// Скорость чужого корабля `x` сейчас: сегодня ещё не ходил — вчерашний последний расчёт; сходил, разогнан или управляется игроком — расчётная.
+    pub fn speed_of(&self, x: &Ship) -> f64 {
+        let today = i32::try_from(self.w.day).unwrap_or(i32::MAX);
+        let waits = !x.human && x.player.is_none() && x.ai.last_day < today && !x.afterburner;
+        if waits { x.speed } else { self.w.day_speed(x) }
+    }
+
     /// Все звёзды по возрастанию округлённого расстояния от `from` (индекс 0 — сама звезда) — «список расстояний»
     /// звезды. Игра строит его обменной сортировкой от порядка списка звёзд, со строгим
     /// сравнением ключей: сортировка неустойчивая, и порядок звёзд с равным округлённым расстоянием — итог обменов, а
@@ -846,6 +881,12 @@ impl<'w> View<'w> {
     /// Корабль вне планеты, станции и гипера (виден в космосе звезды).
     pub fn in_space(&self, s: &Ship) -> bool {
         !s.hyper && s.planet.is_none() && s.docked.is_none()
+    }
+
+    /// Коалиция не разгромлена: день её поражения — 0. Без единой звезды она
+    /// жива, пока поражение не записано.
+    pub fn coalition_lives(&self) -> bool {
+        self.w.ai.boss_turns.get(13).is_none_or(|d| *d == 0)
     }
 
     /// Звезда под доминаторами: сторона контроля — доминаторы.

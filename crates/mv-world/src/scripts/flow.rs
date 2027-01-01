@@ -50,6 +50,10 @@ pub(crate) struct ScriptFlow {
     /// Прервать код молча: вызов хоста вернёт [`mv_script::STOP`].
     #[serde(skip)]
     pub stop: bool,
+    /// Переменные идущих кодов, которые сейчас зовут мир, — стопкой: скрипт, ключ, таблица. Вложенный запуск того же кода
+    /// берёт их отсюда и сюда возвращает.
+    #[serde(skip)]
+    pub live: Vec<(usize, usize, Vec<mv_script::Var>)>,
 }
 
 impl ScriptFlow {

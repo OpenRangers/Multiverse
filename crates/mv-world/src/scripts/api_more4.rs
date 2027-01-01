@@ -121,7 +121,9 @@ impl Host<'_> {
                 }
                 let p = Self::obj(&a[0], REF_PLANET).unwrap_or(0);
                 let s = Self::obj(&a[1], REF_SHIP).unwrap_or(0);
-                Ok(Value::Int(self.w.planet_relation_to(p, s).unwrap_or(0)))
+                // Без знака, как и вес ниже.
+                let relation = self.w.planet_relation_to(p, s).unwrap_or(0);
+                Ok(Value::Dword(relation as u32))
             }
             "ItemSize" => Ok(self.item_size(a)),
             _ => return None,
@@ -528,11 +530,12 @@ impl Host<'_> {
                     && let Some(id) = a.first().and_then(|v| Self::obj(v, REF_ITEM))
                     && let Some(i) = self.space_goods(id)
                 {
-                    return Value::Int(if is_count(a.get(1)) && i.count != 0 {
+                    let n = if is_count(a.get(1)) && i.count != 0 {
                         i.count
                     } else {
                         i.size
-                    });
+                    };
+                    return Value::Dword(n as u32);
                 }
                 return Value::Empty;
             }
@@ -560,7 +563,7 @@ impl Host<'_> {
             it.size
         };
         let Some(v) = a.get(1).filter(|v| !matches!(v, Value::Str(_))) else {
-            return Value::Int(old);
+            return Value::Dword(old as u32);
         };
         let v = v.as_i64() as i32;
         let scale =
@@ -572,7 +575,7 @@ impl Host<'_> {
             if nodes {
                 it.count = 0;
             }
-            return Value::Int(old);
+            return Value::Dword(old as u32);
         }
         if stack {
             it.price = scale(it.price, it.size);
@@ -582,7 +585,7 @@ impl Host<'_> {
             } else if nodes {
                 it.count = i32::from(v < 1);
             }
-            return Value::Int(old);
+            return Value::Dword(old as u32);
         }
         if goods {
             it.price = scale(it.price, it.size);
@@ -590,7 +593,7 @@ impl Host<'_> {
             it.count = v;
         }
         it.size = v;
-        Value::Int(old)
+        Value::Dword(old as u32)
     }
 }
 

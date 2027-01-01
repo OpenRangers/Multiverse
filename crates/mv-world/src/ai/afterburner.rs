@@ -61,9 +61,12 @@ pub(crate) fn days_now(v: &View, s: &Ship, o: &Order) -> f64 {
     days(v, s, o, s.afterburner)
 }
 
-/// Сутки пути до цели приказа с нынешней скоростью корабля — отсчёт «запасной цели» рейнджера.
+/// Сутки пути до цели приказа с нынешней скоростью корабля — отсчёт «запасной цели» рейнджера и путь лидера. У
+/// решающего корабля в `speed` уже расчётная скорость этого момента.
 pub fn order_days(v: &View, s: &Ship, o: &Order) -> i64 {
-    target(v, s, o).map_or(1000, |p| super::queue::turns(dist((s.x, s.y), p), s.speed))
+    target(v, s, o).map_or(1000, |p| {
+        super::queue::turns(dist((s.x, s.y), p), v.speed_of(s))
+    })
 }
 
 pub(super) fn available(v: &View, s: &Ship) -> bool {

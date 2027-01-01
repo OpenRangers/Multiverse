@@ -115,6 +115,8 @@ struct HullIn {
     start: i32,
     world: i32,
     drift: i32,
+    /// Сутки мира при последней записи.
+    day: u32,
 }
 
 /// Куча минералов узла — как предмет мира.
@@ -148,6 +150,7 @@ fn ship_desc(f: &Foe) -> ArcadeShip {
         hook: 0,
         second: f.second,
         carry: f.carry.as_ref().map(carry_out),
+        places: f.places.clone(),
     }
 }
 
@@ -169,7 +172,61 @@ fn carry_out(c: &Carry) -> ArcadeCarry {
 /// Корабль `ship` при открытии аркады: полная энергия — один раз, у орудий, что стоят сейчас.
 pub fn carry_open(w: &World, ship: mv_world::ShipId) -> Option<ArcadeCarry> {
     let g = w.arcade_ship(ship)?;
-    Some(carry_out(&Carry::open(&g.weapons, g.second)))
+    Some(carry_out(&Carry::open(&g.weapons, g.second, &g.places)))
+}
+
+/// Орудия корабля `ship` на карте перелёта: заряд и выбор — из `c`, группы и гнёзда корпуса — из самих орудий.
+fn carry_now(w: &World, ship: mv_world::ShipId, c: &ArcadeCarry) -> Carry {
+    let mut own = carry_in(c);
+    if let Some(g) = w.arcade_ship(ship) {
+        let world = Slot::series(&g.weapons, g.second, &g.places);
+        for (s, now) in own.slots.iter_mut().zip(world) {
+            (s.group2, s.place) = (now.group2, now.place);
+        }
+    }
+    own
+}
+
+/// Выбор и перенос орудия на карте перелёта: действуют в следующем бою, группа пишется в само
+/// орудие, как в бою.
+pub fn carry_choose(
+    w: &mut World,
+    ship: mv_world::ShipId,
+    c: &mut ArcadeCarry,
+    select: Option<u8>,
+    swap: Option<u8>,
+) {
+    let mut own = carry_now(w, ship, c);
+    own.choose(select, swap);
+    if swap.is_some() {
+        w.arcade_groups(ship, own.groups());
+    }
+    *c = carry_out(&own);
+}
+
+/// Панель оружия и бонусы карты перелёта.
+pub fn carry_panel(
+    w: &World,
+    ship: mv_world::ShipId,
+    c: &ArcadeCarry,
+    trip: u32,
+    tick: u32,
+) -> mv_proto::TransitPanel {
+    let own = carry_now(w, ship, c);
+    mv_proto::TransitPanel {
+        trip,
+        guns: (own.slots.iter())
+            .map(|s| mv_proto::TransitGun {
+                kind: s.kind,
+                place: s.place,
+                energy: s.energy,
+                second: s.group2,
+            })
+            .collect(),
+        cur: c.cur,
+        bonus: c.bonus,
+        tick,
+    }
 }
 
 /// Экран корабля на карте перелёта закрыт: орудия заново — у нового орудия энергия 0.
@@ -177,7 +234,7 @@ pub fn carry_rearm(w: &World, ship: mv_world::ShipId, c: &mut ArcadeCarry) {
     if let Some(g) = w.arcade_ship(ship) {
         let mut own = carry_in(c);
         // В описании групп нет: они в самих орудиях, а гнёзда всё равно собираются заново.
-        own.rearm(&g.weapons, g.second);
+        own.rearm(&g.weapons, g.second, &g.places);
         *c = carry_out(&own);
     }
 }
@@ -218,6 +275,7 @@ pub fn foe_of(s: &ArcadeShip) -> Foe {
         droids: s.droids,
         object_seed: s.object_seed,
         second: s.second,
+        places: s.places.clone(),
         carry: s.carry.as_ref().map(carry_in),
     }
 }
@@ -244,7 +302,10 @@ pub fn input_of(i: &ArcadeInput) -> Input {
         autopilot: i.autopilot,
         pause: i.pause,
         keller: i.keller,
-        rearm: (i.rearm.filter(ArcadeArms::has_guns)).map(|a| (a.count, a.kinds, a.second)),
+        rearm: (i.rearm.filter(ArcadeArms::has_guns)).map(|a| {
+            let count = a.count.min(5);
+            (count, a.kinds, a.second, a.places)
+        }),
         hold: i
             .rearm
             .and_then(|a| a.hold)
@@ -310,6 +371,7 @@ fn player_ship(w: &World, id: mv_world::ShipId) -> ArcadeShip {
         turn: 0.0,
         weapons: ship.weapons,
         second: ship.second,
+        places: ship.places,
         // Отладочный множитель урона партии: урон корабля игрока ×K, у клиентов тот же — бой не
         // расходится.
         damage: f64::from(w.dev_damage.max(1)),
@@ -569,6 +631,7 @@ impl Live {
                     start: s.hp,
                     world: s.hp,
                     drift: 0,
+                    day: w.day,
                 };
                 self.hull_in.insert(p, hull);
             }
@@ -594,12 +657,48 @@ impl Live {
                 start: now,
                 world: now,
                 drift: 0,
+                day: w.day,
             };
         }
         let hp = (hp + h.drift).max(1);
-        let size = ship.and_then(|s| w.arcade_ship(s)).map_or(hp, |g| g.max_hp);
-        h.world = hp.min(size);
+        (h.world, h.day) = (hp, w.day);
         hp
+    }
+
+    /// Экран корабля участника `p` закрыт: прочность корпуса — снова боевая, что бы с ней на
+    /// экране ни сделал код предмета или скрипта, и у нового корпуса. Прошли сутки мира — изменилась она в них, и такое
+    /// остаётся ([`Live::world_hp`]). `true` — код разбил корпус: корабль гибнет.
+    pub(crate) fn screen_closed(&mut self, w: &mut World, p: PlayerId) -> bool {
+        let Some(ship) = w
+            .players
+            .get(&p)
+            .filter(|v| v.dead.is_none())
+            .map(|v| v.ship)
+        else {
+            return false;
+        };
+        let Some((id, now)) = w.arcade_hull(ship) else {
+            return false;
+        };
+        if now <= 0 {
+            return true;
+        }
+        self.keep_hull(w, ship);
+        let Some(h) = self.hull_in.get_mut(&p).filter(|h| h.day == w.day) else {
+            return false;
+        };
+        if h.id != id {
+            (h.id, h.start) = (id, now);
+        }
+        w.arcade_hull_back(ship, h.world);
+        false
+    }
+
+    /// Корпус участника `p` разбит на экране корабля: корабль гибнет в ближайшем такте, у всех копий боя в одном.
+    pub(crate) fn wreck(&mut self, p: PlayerId) {
+        let last = merge(self.last.get(&p).copied().unwrap_or_default(), &[]);
+        let input = ArcadeInput { quit: true, ..last };
+        self.push(p, self.step, input);
     }
 
     /// Предпросмотр награды дыры участникам с работающим анализатором — кому и что изменилось. Показывается

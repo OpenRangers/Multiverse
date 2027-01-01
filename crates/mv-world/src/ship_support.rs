@@ -112,7 +112,7 @@ impl World {
                 Some(r) => {
                     let text =
                         self.support_refusal_text(&self.ships[&me], &self.ships[&k], &key(r));
-                    self.talk_menu(me, k, text)
+                    self.answer_menu(me, k, text)
                 }
                 None => {
                     let (i, s) = (&self.ships[&me], &self.ships[&k]);

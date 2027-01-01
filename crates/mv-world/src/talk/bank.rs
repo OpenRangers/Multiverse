@@ -635,7 +635,7 @@ impl World {
             .filter(|s| {
                 s.look.label == crate::ai::view::LABEL_PIRATE
                     && !s.ai.relations.is_empty()
-                    && !super::special::under_script(self, s)
+                    && !self.script_led(s)
             })
             .map(|s| s.id)
             .collect();

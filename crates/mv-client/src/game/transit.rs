@@ -25,7 +25,16 @@ pub(super) struct MapView {
     ship_gfx: Option<crate::assets::ShipGfx>,
     ship_anim: Option<super::anim::ShipAnim>,
     clots: Vec<(String, u64)>,
-    guns: Option<arcade::TransitWeapons>,
+    /// Свой корпус — для панели оружия; у зрителя его нет.
+    hull: Option<arcade::HullGuns>,
+    /// Панель оружия и бонусы — по [`TransitMap::panel`] и корпусу.
+    guns: arcade::AbView,
+    /// Мышь в крайней точке экрана.
+    edge: bool,
+    /// След двигателя: частицы от места корабля на экране.
+    trail: super::tails::TickTrail,
+    trail_ms: u64,
+    rng: mv_arcade::rng::SysRng,
     pressed: Option<Option<usize>>,
     pub ship_req: bool,
     /// Вопрос о выходе из партии и ответ на него — забирает игра.
@@ -197,20 +206,38 @@ fn sprite(
     })
 }
 
+/// Гнездо `1…5` по знаку клавиши.
+fn gun_number(d: &str) -> Option<u8> {
+    d.parse().ok().filter(|k| (1..=5).contains(k))
+}
+
+/// Гнездо кнопки `F<n>` панели оружия.
+fn gun_button(name: &str) -> Option<u8> {
+    name.strip_prefix('F').and_then(gun_number)
+}
+
+/// Расстояние `d` следа на карте: место корабля, сдвинутое на 4 точки по прямой «узел `a` → узел `b`», и следующая
+/// точка пути. На прямой — почти 0.
+fn trail_gap(st: &mv_proto::TransitStep, a: Point, b: Point) -> f32 {
+    let (x, y) = (b.0 - a.0, b.1 - a.1);
+    let len = x.hypot(y).max(1.);
+    let ahead = (st.x + 4. * x / len, st.y + 4. * y / len);
+    let mut next = Course {
+        x: f64::from(st.x),
+        y: f64::from(st.y),
+        heading: f64::from(st.heading),
+    };
+    next.advance((f64::from(b.0), f64::from(b.1)));
+    (next.x as f32 - ahead.0).hypot(next.y as f32 - ahead.1)
+}
+
 impl MapView {
     fn new(map: Box<TransitMap>, res: &Res, size: (i32, i32), mouse: Point) -> Option<Self> {
         let mut form = arcade::open(res, size)?;
         for key in ["LInfo", "FPS", "InfoPanel", "InfoStar"] {
             form.set_active(key, false);
         }
-        // ButShip лежит в PanelWeapon. Оставляем панель, прячем гнёзда и индикаторы боя.
         form.set_active("PanelWeapon", true);
-        for i in 1..=5 {
-            form.set_disabled(&format!("F{i}"), true);
-            for suffix in ["I", "C", "P", "P2"] {
-                form.set_active(&format!("W{i}{suffix}"), false);
-            }
-        }
         form.set_active("ButShip", true);
         form.set_active("PRight", true);
         // В данных у даты два Name. Одно из них совпадает с отдельным LInfo вне PRight.
@@ -233,6 +260,7 @@ impl MapView {
             .map_or(1, |dt| dt.subsec_nanos());
         let mut rng = mv_arcade::rng::SysRng(seed);
         let clots = map.nodes.iter().map(|node| clot(node, &mut rng)).collect();
+        let panel = map.panel.clone();
         Some(Self {
             map,
             clots,
@@ -248,7 +276,12 @@ impl MapView {
             ship,
             ship_gfx,
             ship_anim: None,
-            guns: None,
+            guns: arcade::map_view(panel.as_ref(), None),
+            hull: None,
+            edge: false,
+            trail: Default::default(),
+            trail_ms: 0,
+            rng,
             pressed: None,
             ship_req: false,
             msg: None,
@@ -279,8 +312,88 @@ impl MapView {
                 && (r.y..r.y + r.h).contains(&(self.mouse.1 as i32))
         })
     }
+    /// Мышь над кнопкой или панелью: узел под ними не берётся, и вид с них не тянут.
+    fn over_panel(&self) -> bool {
+        let (x, y) = (self.mouse.0 as i32, self.mouse.1 as i32);
+        let on = |n: &str| {
+            let id = self.form.find(n);
+            id.is_some_and(|id| self.form.nodes[id].active && self.form.nodes[id].rect.has(x, y))
+        };
+        self.form.hover.is_some() || on("PanelWeapon") || on("PRight")
+    }
+    /// Вид прокручивают: тянут правой кнопкой или мышь у края экрана — только пока корабль стоит. Узел под курсором тогда
+    /// не ищется, окно сведений остаётся каким было, курсор — `Scroll`.
+    fn scrolling(&self) -> bool {
+        !self.map.state.moving && self.msg.is_none() && (self.drag.is_some() || self.edge)
+    }
+    /// Курсор карты.
+    pub(super) fn cursor(&self) -> &'static str {
+        if self.scrolling() { "Scroll" } else { "Main" }
+    }
+    /// Новое положение корабля: тронулся — таскание прекращается.
+    pub(super) fn set_state(&mut self, state: mv_proto::TransitStep) {
+        self.map.state = state;
+        if self.map.state.moving {
+            self.drag = None;
+            self.trail_step();
+        }
+    }
+    /// Панель оружия от сервера.
+    pub(super) fn set_panel(&mut self, panel: mv_proto::TransitPanel) {
+        self.map.panel = Some(panel);
+        self.arm();
+    }
+    /// Свой корпус (значки, пустые и сломанные гнёзда).
+    fn set_hull(&mut self, hull: Option<arcade::HullGuns>) {
+        if self.hull != hull {
+            self.hull = hull;
+            self.arm();
+        }
+    }
+    fn arm(&mut self) {
+        self.guns = arcade::map_view(self.map.panel.as_ref(), self.hull.clone());
+        arcade::refresh(&mut self.form);
+    }
+    /// Сторона квадрата корабля.
+    fn ship_side(&self) -> f32 {
+        if self.map.ship_size > 0 {
+            self.map.ship_size as f32
+        } else {
+            46.
+        }
+    }
+    /// След за такт хода: частицы отходят назад на `d / 2,5 + 0,3 · (0 или 1)`, `d` — от места
+    /// корабля, сдвинутого на 4 точки от пройденного узла к следующему, до следующей точки пути; заметно на дугах.
+    fn trail_step(&mut self) {
+        let st = &self.map.state;
+        let node = |k: u32| self.map.nodes.get(k as usize);
+        let next = st.path.first().copied().and_then(node);
+        let (Some(art), Some(a), Some(b)) = (&self.ship_gfx, node(st.at), next) else {
+            return;
+        };
+        if crate::screens::settings::live().ship_tail == 0 {
+            self.trail = Default::default();
+            return;
+        }
+        let d = trail_gap(st, (a.x, a.y), (b.x, b.y));
+        let rot = st.heading + std::f32::consts::FRAC_PI_2;
+        let side = self.ship_side();
+        let (sn, cs) = rot.sin_cos();
+        let points: Vec<Point> = (art.tails.iter())
+            .map(|p| {
+                let x = (p.0 - art.sme.0) * side / art.size.0.max(1.);
+                let y = (p.1 - art.sme.1) * side / art.size.1.max(1.);
+                (cs * x - sn * y, sn * x + cs * y)
+            })
+            .collect();
+        let back = super::tails::back(rot, d / 2.5 + 0.3 * self.rng.below(2) as f32);
+        self.trail.step(back, true, &points);
+    }
     fn nearest(&self) -> Option<usize> {
-        if self.map.state.moving || self.drag.is_some() || self.msg.is_some() || self.button() {
+        if self.scrolling() {
+            return self.hover;
+        }
+        if self.map.state.moving || self.msg.is_some() || self.over_panel() {
             return None;
         }
         self.map
@@ -336,7 +449,8 @@ impl MapView {
         self.form.mouse_move(p.0 as i32, p.1 as i32);
     }
     pub fn right(&mut self, down: bool) {
-        self.drag = (down && self.msg.is_none()).then_some(self.mouse);
+        let free = self.msg.is_none() && !self.map.state.moving && !self.over_panel();
+        self.drag = (down && free).then_some(self.mouse);
     }
     pub fn down(&mut self) {
         if let Some(m) = &mut self.msg {
@@ -368,10 +482,15 @@ impl MapView {
         ) {
             self.switch_auto();
         }
+        // Щелчок по `F<n>` переносит орудие гнезда в другую группу.
+        let swap = self.form.events.iter().find_map(|e| match e {
+            crate::forms::Event::Click(n) => gun_button(n),
+            _ => None,
+        });
         self.form.events.clear();
-        if self.ship_req {
+        if self.ship_req || swap.is_some() {
             self.pressed = None;
-            return None;
+            return swap.map(Action::Swap);
         }
         match self.pressed.take()? {
             Some(i) if self.nearest() == Some(i) => Some(Action::Node {
@@ -410,6 +529,13 @@ impl MapView {
             }
             _ => {}
         }
+        if down && let Some(k) = code.strip_prefix("Digit").and_then(gun_number) {
+            return Some(if shift {
+                Action::Swap(k)
+            } else {
+                Action::Select(k)
+            });
+        }
         match code {
             "Space" if down => return Some(self.toggle(shift)),
             "Enter" | "NumpadEnter" if down => return Some(Action::Fight),
@@ -430,6 +556,11 @@ impl MapView {
         let time = u64::from(settings.scroll_time.max(1));
         let count = now.saturating_sub(self.scroll) / time;
         self.scroll += count * time;
+        let (x, y) = (self.mouse.0 as i32, self.mouse.1 as i32);
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        self.edge = inside && (x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1);
+        // На ходу вид — место корабля, его не прокручивают.
+        self.follow |= self.map.state.moving;
         let edge = if inside {
             scroll_edge(self.mouse, size)
         } else {
@@ -440,7 +571,7 @@ impl MapView {
                 .clamp(-1., 1.)
         };
         let (dx, dy) = (axis(0, 1, edge.0), axis(2, 3, edge.1));
-        if (dx, dy) != (0., 0.) && self.drag.is_none() {
+        if (dx, dy) != (0., 0.) && self.drag.is_none() && !self.map.state.moving {
             self.follow = false;
             let d = settings.scroll_step as f32 * count.min(10) as f32;
             self.camera.0 += dx * d;
@@ -473,10 +604,12 @@ impl MapView {
         stars.iter().find(|s| s.id == id)
     }
     fn info(&mut self, res: &Res, stars: &[StarInfo]) {
+        if self.scrolling() {
+            return;
+        }
         let pick = self.nearest();
         self.form.set_active("InfoStar", false);
         self.form.set_active("InfoPanel", false);
-        self.form.set_text("LHelp", "");
         let changed = self.hover != pick;
         self.hover = pick;
         let Some(i) = pick else { return };
@@ -505,7 +638,6 @@ impl MapView {
                 &n.foes
                     .map_or_else(|| lang("FormAB.Unknow"), |v| v.to_string()),
             );
-            self.form.set_text("LHelp", &lang("Help.ABSphere"));
         }
         if let Some(id) = self.form.find(win) {
             let (w, h) = self.form.nodes[id].size;
@@ -581,11 +713,39 @@ impl MapView {
                 }
             });
         }
-        let side = if self.map.ship_size > 0 {
-            self.map.ship_size as f32
-        } else {
-            46.
-        };
+        let side = self.ship_side();
+        // Тяги нет — новых частиц нет, живые доживают.
+        if !st.moving {
+            let ticks = (now.saturating_sub(self.trail_ms) / 20).min(10);
+            for _ in 0..ticks {
+                self.trail.step((0., 0.), false, &[]);
+            }
+            self.trail_ms += ticks * 20;
+        }
+        if st.moving || now.saturating_sub(self.trail_ms) >= 200 {
+            self.trail_ms = now;
+        }
+        if let Some(key) = self.ship_gfx.as_ref().map(|a| &a.tail_keys[0])
+            && !self.trail.particles.is_empty()
+            && let Some(pic) = res.pic(key)
+            && let Some(sh) = &pic.sheet
+        {
+            out.extend(self.trail.particles.iter().map(|&(_, frame, (x, y))| Draw {
+                tex: pic.tex,
+                pipe: Pipe::Sprite,
+                inst: Inst {
+                    center: [
+                        (ship.0 + x).round_ties_even() + 0.5,
+                        (ship.1 + y).round_ties_even() + 0.5,
+                    ],
+                    half: [3.5; 2],
+                    rot: 0.,
+                    color: [1.; 4],
+                    extra: [0.; 4],
+                    uv: sh.uv(frame.min(sh.n.saturating_sub(1))),
+                },
+            }));
+        }
         let (art, anim) = (&self.ship_gfx, &mut self.ship_anim);
         let frame = |n: u32| {
             let Some((states, step)) = art
@@ -601,6 +761,7 @@ impl MapView {
             d.inst.rot = st.heading + std::f32::consts::FRAC_PI_2;
             out.push(d);
         }
+        let help = arcade::fill_map(&mut self.form, res, &self.guns);
         self.form.set_active("ButAuto", self.auto.1);
         self.form.set_active("ButManual", !self.auto.1);
         self.form.set_active("ButPlay", !st.playing);
@@ -608,6 +769,14 @@ impl MapView {
         self.form
             .set_text("Turn", &space_hud::date(res, date(&self.map)));
         self.info(res, stars);
+        // Подсказка кнопки или бонуса, а без неё — узла.
+        let sphere = self.hover.is_some_and(|i| self.star(i, stars).is_none());
+        let help = if help.is_empty() && sphere {
+            build::lang(&res.cfg, "Help.ABSphere").unwrap_or_default()
+        } else {
+            help
+        };
+        self.form.set_text("LHelp", &help);
         self.form.relayout();
         out.extend(self.form.draw(res, gfx, now));
         if let Some(i) = self.hover {
@@ -772,16 +941,8 @@ impl Game {
         };
         // Данные снаряжения приходят и после смены оружия через экран корабля.
         // У зрителя нет доступа к снаряжению другого игрока.
-        let guns = self
-            .me
-            .as_ref()
-            .filter(|m| m.player == v.map.owner)
-            .map(arcade::TransitWeapons::new)
-            .unwrap_or_default();
-        if v.guns.as_ref() != Some(&guns) {
-            arcade::transit_weapons(&mut v.form, &guns);
-            v.guns = Some(guns);
-        }
+        let own = self.me.as_ref().filter(|m| m.player == v.map.owner);
+        v.set_hull(own.map(arcade::HullGuns::new));
         self.transit_auto = v.auto;
         let mut out = v.draw(
             ui.transit_resources(),

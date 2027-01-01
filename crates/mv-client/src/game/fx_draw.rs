@@ -6,7 +6,8 @@
 use super::fx::{Boom, By, Fx, Hidden, KAMIKAZE, Shot};
 use super::fx_clock::{DayClock, FlashEntry, FlashLife, FxClock, Lead, Past};
 use super::fx_dots::{self, AnimAt, Ctx, Dot};
-use super::scene::byte_angle;
+use super::scene::{Layer, byte_angle};
+use super::stage::Pile;
 use super::{Game, rgba};
 use crate::gfx::{Draw, Gfx, Inst, Pipe};
 use crate::weapon_gfx::{HitSet, WeaponLook};
@@ -62,14 +63,50 @@ fn block_name(look: ShotEffect) -> String {
     }
 }
 
-/// У ShowEffect имя графики задано отдельно от способа показа.
-/// У Weapon.NoGraph (например, спасательная капсула ExpTC) есть только число.
-fn script_effect(name: &str, kind: u8) -> ShotEffect {
-    if name.trim_start_matches("Weapon.") == "NoGraph" {
-        ShotEffect::NoGraph
-    } else {
-        ShotEffect::Block(kind)
+fn script_block(name: &str) -> &str {
+    name.strip_prefix("Weapon.").unwrap_or(name)
+}
+
+/// Рисунок `ShowEffect` задаёт только имя: особые блоки — свои, прочие — по числу в имени. У
+/// `Weapon.NoGraph` (например, спасательная капсула ExpTC), жара и тарана — только число урона; взрыв ракеты и астероида,
+/// волну «Бертора» и сам таран ставит [`Game::show_script_shot`].
+fn script_effect(name: &str) -> ShotEffect {
+    let block = script_block(name);
+    match block {
+        "Nine" => ShotEffect::Nine,
+        "Shock" => ShotEffect::Shock,
+        "PDTurret" => ShotEffect::PdTurret,
+        "AuraEffect" => ShotEffect::Aura,
+        "MissileHit" | "Asteroid" => ShotEffect::MissileHit,
+        _ => {
+            let n: String = block.chars().filter(char::is_ascii_digit).collect();
+            n.parse().map_or(ShotEffect::NoGraph, ShotEffect::Block)
+        }
     }
+}
+
+/// Палитра `ShowEffect` — его второй аргумент.
+fn script_palette(kind: i32) -> u16 {
+    kind.clamp(0, 0xFFFF) as u16
+}
+
+/// Набор вспышки `ShowEffect` (11-й аргумент): −1 — обычное правило, 0 — нет, `N` — именно он, но только со снарядом.
+fn script_flash(look: ShotEffect, set: i32, seed: u32) -> Option<u8> {
+    match set {
+        ..0 => super::fx::has_flash(look).then_some(1 + (seed % super::fx::HIT_SETS) as u8),
+        0 => None,
+        n => super::fx::has_projectile(look).then_some(n.min(255) as u8),
+    }
+}
+
+fn script_stuck(name: &str, set: i32, killed: bool) -> bool {
+    set > 0
+        && !killed
+        && script_block(name) != "RadialEffect"
+        && matches!(
+            script_effect(name),
+            ShotEffect::NoGraph | ShotEffect::MissileHit | ShotEffect::Block(13)
+        )
 }
 
 impl Game {
@@ -111,12 +148,16 @@ impl Game {
     /// `film` — поставлен плёнкой суток, иначе скриптом вне её.
     pub(super) fn show_script_shot(&mut self, e: mv_film::ScriptFx, film: bool) {
         let Some(p) = &e.shot else { return };
-        let look = self.named_look(
-            e.name.trim_start_matches("Weapon.").to_owned(),
-            p.variant.clamp(0, 0xFFFF) as u16,
-        );
+        let look = script_effect(&e.name);
+        let block = script_block(&e.name).to_owned();
+        let palette = script_palette(p.kind);
+        let blank = look == ShotEffect::MissileHit;
+        let art = self.named_look(block.clone(), palette);
+        // «Звук» глушит только выстрел; он есть, если у эффекта снаряд или анимация у источника и источник на экране.
         if p.sound
-            && let Some(s) = &look.shot
+            && (super::fx::has_projectile(look) || look == ShotEffect::Block(13) || blank)
+            && self.heard_at(p.from.unwrap_or((e.x, e.y)))
+            && let Some(s) = &art.shot
         {
             self.audio.play(s);
         }
@@ -124,9 +165,33 @@ impl Game {
             born: self.fx_tick(),
             own: !film,
         };
+        let now = by.born;
+        // Волна — от источника, с точкой, где он сейчас. Число урона живёт столько же.
+        let mut life = None;
+        if block == "RadialEffect" {
+            let series = u8::try_from(palette).unwrap_or(0);
+            let look = self.named_look(block.clone(), series.into());
+            life = Some(super::bertor::wave_life(look.radius));
+            (self.fx.waves).push((now as i32, p.from.unwrap_or((e.x, e.y)), series));
+        }
+        // Взрыв ракеты и астероида: звуки этого такта уже проиграны — со следующего, как [`script_ram`].
+        if blank {
+            self.fx.blasts.push(super::fx::Blast {
+                start: now.saturating_add(1),
+                at: (e.x, e.y),
+                missile: block == "MissileHit",
+                palette,
+                clip: art.frames,
+                projectile: false,
+                takt: 3,
+                by,
+                script: true,
+                lead: Lead::default(),
+            });
+        }
         if p.death != 0 {
-            let now = by.born;
-            let at = now.saturating_add(super::fx::duration(script_effect(&e.name, p.kind)));
+            // У взрыва ракеты гибель цели — сразу.
+            let at = now.saturating_add(if blank { 1 } else { super::fx::duration(look) });
             let method = u8::try_from(p.death.saturating_sub(1)).unwrap_or(0);
             if matches!(method, 1..=3) {
                 self.fx.item_effect(
@@ -134,7 +199,7 @@ impl Game {
                     (e.x, e.y),
                     at,
                     method,
-                    super::fx::has_projectile(script_effect(&e.name, p.kind)),
+                    super::fx::has_projectile(look),
                     by,
                 );
             } else if let Some(id) = p.target {
@@ -177,6 +242,8 @@ impl Game {
                                 let mut rng = mv_core::Rng::new(self.fx_seed ^ id);
                                 self.fx.booms.push(Boom {
                                     by,
+                                    sound: !blank,
+                                    block: Some((block, palette)),
                                     ..Boom::new(id, at, big, &mut rng)
                                 });
                             }
@@ -190,8 +257,22 @@ impl Game {
             by,
             lead: Lead::default(),
             seed: self.now_ms as u32,
+            clip: art.frames,
+            life,
             e,
         });
+    }
+
+    /// Слышен ли звук боя в точке мира: «Звук в космосе» включён, экран системы открыт, точка в видимой части карты.
+    fn heard_at(&self, at: (f32, f32)) -> bool {
+        let (w, h) = self.frame_px;
+        let seen = |v: f32, cam: f32, size: f32| {
+            (0.0..=size).contains(&((v.trunc() - cam) * self.zoom + (size / 2.0).floor()))
+        };
+        crate::screens::settings::live().sound_space
+            && self.sky.is_shown()
+            && seen(at.0, self.camera.x, w)
+            && seen(at.1, self.camera.y, h)
     }
 
     /// Такт эффектов скрипта `s` при такте суток `today`, без прожитого на паузе.
@@ -225,7 +306,7 @@ impl Game {
         self.script_shots = shots;
     }
 
-    fn draw_script_shots(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>) {
+    fn draw_script_shots(&mut self, gfx: &mut Gfx, pile: &mut Pile, numbers: &mut Vec<Number>) {
         let today = self.fx_tick();
         for s in std::mem::take(&mut self.script_shots) {
             let e = &s.e;
@@ -235,39 +316,33 @@ impl Game {
             let t = self.script_tick(&s, today);
             let clock = self.fx_clock(&s.past);
             let shot = s.shot();
-            if t >= shot.end(&clock) {
+            let over = t >= s.end(&clock);
+            if over && !script_stuck(&e.name, p.variant, p.death != 0) {
                 continue;
             }
-            let look = self.named_look(
-                e.name.trim_start_matches("Weapon.").to_owned(),
-                shot.palette,
-            );
+            let age = i64::from(t) - i64::from(s.by.born);
+            let look = match shot.look {
+                ShotEffect::Nine => self.look_of(shot.look, shot.palette),
+                _ => self.named_look(script_block(&e.name).to_owned(), shot.palette),
+            };
+            pile.part(age);
             if let Some(age) = shot.proj_age(t) {
-                self.draw_projectile(gfx, out, &shot, &look, age, (a, b), &clock);
+                self.draw_projectile(gfx, &mut pile.draws, &shot, &look, age, (a, b), &clock);
             }
-            self.draw_flash(gfx, out, &shot, t, (a, b), &clock);
-            if let Some(shift) = shot.number_shift(t, &clock) {
-                if let Some([r, g, blue]) = p.rgb.or_else(|| p.target.is_none().then_some([0; 3])) {
-                    let color = rgba(
-                        f32::from(r) / 255.,
-                        f32::from(g) / 255.,
-                        f32::from(blue) / 255.,
-                        1.,
-                    );
-                    let (x, y) = self.to_screen(gfx, b.0, b.1);
-                    self.label(
-                        gfx,
-                        out,
-                        &shot.number_text(),
-                        13,
-                        x + shift,
-                        y + shift,
-                        color,
-                        false,
-                    )
-                } else {
-                    self.draw_number(gfx, out, &shot, b, shift)
-                }
+            self.draw_flash(gfx, &mut pile.draws, &shot, t, (a, b), &clock);
+            let shift = if over || s.life.is_some() {
+                (shot.damage != 0).then(|| -30.0 - (age + i64::from(s.lead.n())) as f32)
+            } else {
+                shot.number_shift(t, &clock)
+            };
+            if let Some(shift) = shift {
+                numbers.push(Number {
+                    age,
+                    rgb: p.rgb.or_else(|| p.target.is_none().then_some([0; 3])),
+                    shot,
+                    at: b,
+                    shift,
+                });
             }
             self.script_shots.push(s);
         }
@@ -750,25 +825,43 @@ impl Game {
         }
     }
 
-    /// Всё, что показывает бой на этом кадре: эффекты, вспышки, взрывы, числа урона; звуки — при постановке.
-    pub(super) fn draw_fx(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>) {
+    /// Слой `Weapon` и всё, что показывает бой на этом кадре: рой перехватчиков, эффекты, вспышки, взрывы, числа урона;
+    /// звуки — при постановке. Сверху — то, что поставлено раньше, и у чисел так же.
+    pub(super) fn draw_fx(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>, ships: &[mv_film::Pose]) {
         self.flash_ready();
         let t = self.fx_tick();
         self.fx_view(t);
-        self.draw_tail(gfx, out, t);
-        if self.fx.shots.is_empty()
+        let mut pile = Pile::default();
+        let mut numbers = Vec::new();
+        // Рой стоит на сцене с начала суток — раньше всех нынешних выстрелов.
+        pile.part(i64::from(t) + 1);
+        self.draw_stations(gfx, &mut pile.draws, ships, Layer::OverShips);
+        self.draw_auras(gfx, &mut pile, ships);
+        self.draw_tail(gfx, &mut pile, &mut numbers, t);
+        self.draw_script_shots(gfx, &mut pile, &mut numbers);
+        if !(self.fx.shots.is_empty()
             && self.fx.booms.is_empty()
             && self.fx.blasts.is_empty()
             && self.fx.cues.is_empty()
             && self.fx.launches.is_empty()
-            && self.fx_tail.is_empty()
+            && self.fx_tail.is_empty())
         {
-            return;
+            self.draw_day_fx(gfx, &mut pile, &mut numbers, t);
         }
+        pile.lay(out);
+        let mut order: Vec<_> = numbers.iter().enumerate().collect();
+        order.sort_by_key(|(k, n)| (n.age, std::cmp::Reverse(*k)));
+        for (_, n) in order {
+            self.draw_number(gfx, out, n);
+        }
+    }
+
+    /// Эффекты плёнки этих суток.
+    fn draw_day_fx(&mut self, gfx: &mut Gfx, pile: &mut Pile, numbers: &mut Vec<Number>, t: u32) {
+        let age = |born: u32| i64::from(t) - i64::from(born);
         let frame = (t.min(u32::from(FRAMES - 1))) as u16;
         self.fx_sounds(gfx, t, frame);
         let shots = std::mem::take(&mut self.fx.shots);
-        let mut numbers = Vec::new();
         self.traces.advance(t);
         let clock = self.fx_clock(&Past::default());
         for (index, s) in shots.iter().enumerate() {
@@ -778,20 +871,30 @@ impl Game {
             let Some((a, b)) = self.shot_ends(s, frame) else {
                 continue;
             };
-            self.shot_picture(gfx, out, s, t, (a, b), (TraceSource::Today(index), &clock));
+            pile.part(age(s.start));
+            let trace = (TraceSource::Today(index), &clock);
+            self.shot_picture(gfx, &mut pile.draws, s, t, (a, b), trace);
             if let Some(shift) = s.number_shift(self.fx_t(s.start, t), &clock) {
-                numbers.push((s.clone(), b, shift));
+                numbers.push(Number {
+                    age: age(s.start),
+                    shot: s.clone(),
+                    at: b,
+                    shift,
+                    rgb: None,
+                });
             }
         }
         self.fx.shots = shots;
         let booms = std::mem::take(&mut self.fx.booms);
         for bm in &booms {
-            self.draw_boom(gfx, out, bm, t);
+            pile.part(age(bm.by.born));
+            self.draw_boom(gfx, &mut pile.draws, bm, t);
         }
         self.fx.booms = booms;
-        self.draw_blasts(gfx, out, t);
-        for (s, at, shift) in numbers {
-            self.draw_number(gfx, out, &s, at, shift);
+        // Взрывы в точке разрушения. Такт зависит от вида цели и причины гибели.
+        for b in &self.fx.blasts {
+            pile.part(age(b.by.born));
+            self.blast_at(gfx, &mut pile.draws, b, self.fx_t(b.start, t));
         }
     }
 
@@ -1042,7 +1145,6 @@ impl Game {
     /// Статичные эффекты — `ShowStaticEffect`, телепорт, похищение: кадры
     /// последовательности `Effect.<имя>` поровну на тактах сцены ([`super::fx::StaticAnim`]); кончилась — снимается.
     pub(super) fn draw_static_fx(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>) {
-        self.draw_script_shots(gfx, out);
         let list = std::mem::take(&mut self.static_fx);
         let speed = crate::screens::settings::live().film_speed.clamp(0, 2) as usize;
         let q = [18.0, 14.0, 10.0][speed];
@@ -1082,13 +1184,6 @@ impl Game {
         self.static_fx = keep;
     }
 
-    /// Взрывы в точке разрушения. Такт зависит от вида цели и причины гибели.
-    fn draw_blasts(&mut self, gfx: &Gfx, out: &mut Vec<Draw>, t: u32) {
-        for b in &self.fx.blasts {
-            self.blast_at(gfx, out, b, self.fx_t(b.start, t));
-        }
-    }
-
     fn blast_at(&self, gfx: &Gfx, out: &mut Vec<Draw>, b: &super::fx::Blast, t: u32) {
         let Some(f) = b.frame(t) else { return };
         let img = if b.missile {
@@ -1111,7 +1206,7 @@ impl Game {
 
     /// Ракеты и торпеды в полёте: картинка `Missile.w<вид − 49>` — `DATA\Missile\
     /// 0N.hai` (53 — 00, 64 — 01, 67 — 02), квадрат 32×32 с центром поворота (16, 16), повёрнутый по курсу; анимация
-    /// по кругу, кадр раз в 3 тика. Следа нет.
+    /// по кругу, кадр раз в 3 тика. Следа нет. Первая по списку — сверху.
     pub(super) fn draw_missiles(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>) {
         let Some(film) = self.film.as_ref() else {
             return;
@@ -1121,6 +1216,7 @@ impl Game {
         let poses: Vec<_> = film
             .missiles
             .iter()
+            .rev()
             .filter_map(|m| {
                 match ff {
                     Some(f) => super::flow_film::missile_at(m, f),
@@ -1165,30 +1261,25 @@ impl Game {
         }
     }
 
-    fn draw_number(
-        &mut self,
-        gfx: &mut Gfx,
-        out: &mut Vec<Draw>,
-        s: &Shot,
-        at: (f32, f32),
-        shift: f32,
-    ) {
+    fn draw_number(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>, n: &Number) {
+        let (s, shift) = (&n.shot, n.shift);
         let side = (s.side).unwrap_or(if s.damage < 0 { s.from } else { s.to });
-        let color = match self.scene.ships.get(&side) {
+        let hull = self.scene.ships.get(&side);
+        let color = match n
+            .rgb
+            .or_else(|| hull.map(|(i, _)| super::fx::number_color(i)))
+        {
             _ if s.red => rgba(1.0, 0.0, 0.0, 1.0),
             _ if s.heat => rgba(1.0, 1.0, 1.0, 1.0),
-            Some((i, _)) => {
-                let [r, g, b] = super::fx::number_color(i);
-                rgba(
-                    f32::from(r) / 255.0,
-                    f32::from(g) / 255.0,
-                    f32::from(b) / 255.0,
-                    1.0,
-                )
-            }
+            Some([r, g, b]) => rgba(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                1.0,
+            ),
             None => rgba(1.0, 0.0, 1.0, 1.0),
         };
-        let (x, y) = self.to_screen(gfx, at.0, at.1);
+        let (x, y) = self.to_screen(gfx, n.at.0, n.at.1);
         let text = s.number_text();
         self.label(gfx, out, &text, 13, x + shift, y + shift, color, false);
     }
@@ -1254,7 +1345,7 @@ impl Game {
                 play.push(snd);
             }
         }
-        let booms: Vec<(u32, bool)> = self
+        let booms: Vec<_> = self
             .fx
             .booms
             .iter()
@@ -1265,12 +1356,16 @@ impl Game {
                         .pose_any(b.ship, frame)
                         .is_some_and(|p| in_view(self, (p.x, p.y)))
             })
-            .map(|b| (b.ship, b.expl == KAMIKAZE))
+            .map(|b| (b.ship, b.expl == KAMIKAZE, b.block.clone()))
             .collect();
-        for (ship, rammed) in booms {
+        for (ship, rammed, block) in booms {
             if rammed {
                 // Таран: `SoundExpl` блока `Kamikaze`.
                 play.extend(self.named_look("Kamikaze".into(), 0).expl.clone());
+                continue;
+            }
+            if let Some((name, pal)) = block {
+                play.extend(self.named_look(name, pal).expl.clone());
                 continue;
             }
             let killer = self.fx.shots.iter().find(|s| s.to == ship && s.killed);
@@ -1291,25 +1386,33 @@ impl Game {
                     && w.boom.lead.rings(w.boom.start, from, t)
                     && in_view(self, (w.pose.x, w.pose.y))
                 {
-                    pending.push((w.boom.expl != KAMIKAZE).then_some(w.weapon));
+                    let own = w.boom.block.clone();
+                    pending.push(if w.boom.expl == KAMIKAZE {
+                        ("Kamikaze".into(), 0)
+                    } else {
+                        own.unwrap_or_else(|| (block_name(w.weapon.0), w.weapon.1))
+                    });
                 }
             }
             for b in &a.blasts {
                 if b.lead.rings(b.start, from, t) && in_view(self, b.at) {
-                    blasts.push((b.sound_block(), b.palette));
+                    blasts.push((b.sound_block(), b.palette, !b.script));
                 }
             }
         }
-        for weapon in pending {
-            play.extend(match weapon {
-                Some((look, pal)) => self.sounds_of(look, pal).1,
-                None => self.named_look("Kamikaze".into(), 0).expl.clone(),
-            });
+        for (block, pal) in pending {
+            play.extend(self.named_look(block, pal).expl.clone());
         }
         blasts.extend(self.fx.blast_sounds((from, t), |at| in_view(self, at)));
-        for (block, pal) in blasts {
+        for (block, pal, shot) in blasts {
             let l = self.named_look(block.into(), pal);
-            play.extend(l.shot.clone().into_iter().chain(l.expl.clone()));
+            play.extend(
+                l.shot
+                    .clone()
+                    .filter(|_| shot)
+                    .into_iter()
+                    .chain(l.expl.clone()),
+            );
         }
         // Пуск ракеты: звук выстрела блока 3 / 14 / 17 на каждой ракете залпа, если она на экране.
         let launches: Vec<_> = self
@@ -1392,31 +1495,51 @@ pub(super) struct Tail {
     traces: super::fx_particles::Traces,
 }
 
-/// Выстрел `ShowEffect` на карте системы: прожитое до нынешних суток, такт постановки и число эффекта.
+/// Число урона кадра: сколько тактов назад поставлен его эффект, выстрел, точка цели, сдвиг и свой цвет.
+struct Number {
+    age: i64,
+    shot: Shot,
+    at: Point,
+    shift: f32,
+    rgb: Option<[u8; 3]>,
+}
+
+/// Выстрел `ShowEffect` на карте системы: прожитое до нынешних суток, такт постановки, число эффекта, кадров в анимации
+/// его палитры и сколько тактов живёт волна.
 pub(super) struct ScriptShot {
     past: Past,
     by: By,
     lead: Lead,
     seed: u32,
+    clip: u32,
+    life: Option<u32>,
     e: mv_film::ScriptFx,
 }
 
 impl ScriptShot {
+    /// Тик, с которого эффекта и его числа нет.
+    pub(super) fn end(&self, c: &FxClock) -> u32 {
+        self.life.map_or_else(
+            || self.shot().end(c),
+            |n| (self.by.born + n).saturating_sub(self.lead.n()),
+        )
+    }
+
     fn shot(&self) -> Shot {
         let p = self.e.shot.clone().unwrap_or_default();
-        let look = script_effect(&self.e.name, p.kind);
+        let look = script_effect(&self.e.name);
         Shot {
             start: self.by.born,
             from: 0,
             to: p.target.unwrap_or_default(),
             look,
-            palette: p.variant.clamp(0, 0xFFFF) as u16,
-            clip: 0,
+            palette: script_palette(p.kind),
+            clip: self.clip,
             damage: p.damage,
             killed: p.death != 0,
             sound: p.sound,
             seed: self.seed,
-            hit: super::fx::has_flash(look).then_some(1),
+            hit: script_flash(look, p.variant, self.seed),
             to_kind: mv_film::TO_SHIP,
             heat: false,
             red: false,
@@ -1550,7 +1673,7 @@ impl Game {
         let day = self.day_clock().1;
         let t = self.fx_tick().max(u32::from(FRAMES - 1));
         for mut s in std::mem::take(&mut self.script_shots) {
-            if s.shot().end(&self.fx_clock(&s.past)) > s.past.elapsed().saturating_add(t) {
+            if s.end(&self.fx_clock(&s.past)) > s.past.elapsed().saturating_add(t) {
                 s.past.add(&day, t);
                 c.shots.push(s);
             }
@@ -1631,7 +1754,7 @@ impl Game {
         old
     }
 
-    fn draw_tail(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>, today: u32) {
+    fn draw_tail(&mut self, gfx: &mut Gfx, pile: &mut Pile, numbers: &mut Vec<Number>, today: u32) {
         if self.fx_tail.is_empty() {
             return;
         }
@@ -1643,28 +1766,30 @@ impl Game {
                 return false;
             }
             a.traces.advance(t);
+            let age = |born: u32| i64::from(t) - i64::from(born);
             for (i, s, ends) in &a.shots {
-                self.shot_picture(
-                    gfx,
-                    out,
-                    s,
-                    t,
-                    *ends,
-                    (TraceSource::Old(&a.traces, *i), &clock),
-                );
+                pile.part(age(s.start));
+                let trace = (TraceSource::Old(&a.traces, *i), &clock);
+                self.shot_picture(gfx, &mut pile.draws, s, t, *ends, trace);
+                if let Some(shift) = s.number_shift(t, &clock) {
+                    numbers.push(Number {
+                        age: age(s.start),
+                        shot: s.clone(),
+                        at: ends.1,
+                        shift,
+                        rgb: None,
+                    });
+                }
             }
             for w in &a.booms {
                 if let Some(f) = w.boom.frame(t) {
-                    self.boom_at(gfx, out, &w.boom, f, w.at);
+                    pile.part(age(w.boom.by.born));
+                    self.boom_at(gfx, &mut pile.draws, &w.boom, f, w.at);
                 }
             }
             for b in &a.blasts {
-                self.blast_at(gfx, out, b, t);
-            }
-            for (_, s, (_, pos)) in &a.shots {
-                if let Some(shift) = s.number_shift(t, &clock) {
-                    self.draw_number(gfx, out, s, *pos, shift);
-                }
+                pile.part(age(b.by.born));
+                self.blast_at(gfx, &mut pile.draws, b, t);
             }
             true
         });

@@ -168,6 +168,8 @@ struct StationOffers {
     infos: Vec<crate::scripts::infos::CustomInfo>,
     probe: Option<u32>,
     bounty: [i64; 2],
+    /// Снаряжение станции: номер, вес, цена, броня. Корпус и орудия базы улучшают моды (`ExpHullsBases`).
+    gear: Vec<(u32, i32, i32, i32)>,
 }
 
 /// Начало окна, когда предложение станции перехватил другой игрок.
@@ -342,6 +344,9 @@ impl World {
             infos: s.ai.infos.clone(),
             probe: s.ai.probe_offer.as_ref().map(|p| p.id),
             bounty: self.party_bounty(),
+            gear: (s.gear.equipment.iter())
+                .map(|i| (i.id, i.size, i.price, i.armor))
+                .collect(),
         })
     }
 
@@ -391,6 +396,7 @@ impl World {
 
     pub(crate) fn set_talk(&mut self, player: PlayerId, mut talk: StationTalk) {
         self.talk_stale.remove(&player);
+        self.talk_dirty.remove(&player);
         // Реплики скриптов на двойнике мостика — на фоне мостика.
         if talk.background.is_none()
             && let Some(sid) = self.players.get(&player).map(|p| p.ship)
@@ -959,7 +965,9 @@ impl World {
         let st = talk.station;
         let planet = talk.planet;
         if (self.talk_stale.remove(&player)
-            || (planet.is_none() && self.mod_offer_changed(sid, st, &line.act)))
+            || (planet.is_none()
+                && (self.mod_offer_changed(sid, st, &line.act)
+                    || self.talk_outdated(player, &line.act))))
             && matches!(
                 line.act,
                 Act::Section(Sec::ProbeYes)

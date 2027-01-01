@@ -306,6 +306,13 @@ pub fn price(it: &ItemInfo, money: u64, hull_sell: Option<u32>) -> u32 {
     }
 }
 
+/// Остаточная цена предмета с долей навыка торговли `percent`: действия — одинарной точности, как
+/// у мира (`residual_with`).
+pub fn residual(price: u32, repair: u32, percent: f64) -> u32 {
+    let base = f64::from((f64::from(price.saturating_sub(repair)) * 0.01) as f32);
+    (f64::from((base * percent) as f32).round_ties_even() as u32).max(1)
+}
+
 /// «Не по карману»: денег меньше цены (у корпуса — всегда с зачётом своего) или, если не корпус, места
 /// меньше веса.
 pub fn unaffordable(it: &ItemInfo, money: u64, free: i64, hull_sell: Option<u32>) -> bool {

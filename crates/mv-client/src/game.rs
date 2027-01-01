@@ -4,7 +4,7 @@
 //! проигрывается своим темпом ([`Film::sample`] по номеру кадра), приказы уходят серверу.
 
 mod ambience;
-mod anim;
+pub(crate) mod anim;
 
 mod bertor;
 mod camera;
@@ -16,6 +16,7 @@ mod fx_dots;
 mod fx_draw;
 mod fx_particles;
 mod hologram;
+mod hover;
 mod moons;
 mod new_hole;
 mod paths;
@@ -24,6 +25,7 @@ mod transit;
 use planet::ReturnScreen;
 mod scene;
 mod sky;
+mod stage;
 mod star_card;
 pub(crate) mod tails;
 mod terron;
@@ -92,8 +94,17 @@ pub fn outside_pointer(window: &winit::window::Window) -> Option<(f32, f32)> {
 }
 /// Группа звука петли экрана товаров `Sound.GoodsLoop`.
 const GOODS_LOOP_GROUP: u32 = 900_001;
+/// То же — петля экрана корабля `Sound.ShipLoop`.
+const SHIP_LOOP_GROUP: u32 = 900_002;
 /// Группы петель сигнала зондов `Sound.ProbeSignal<n>`: своя у каждого `n`.
 const PROBE_LOOP_GROUP: u32 = 900_100;
+
+/// Сведения звезды на начало суток `day` — карточки планет и предметов на их плёнке.
+struct Morning {
+    day: u32,
+    info: mv_proto::StarInfo,
+    items: Vec<mv_proto::SpaceItemInfo>,
+}
 
 /// Повтор плёнки `ML.Film`: запись истории, живая плёнка на время повтора, пауза.
 struct Replay {
@@ -624,7 +635,7 @@ pub struct Game {
     /// Сохранённые фоновые образы галактики.
     space_imgs: Vec<scene::SpaceArt>,
     /// Звёздные точки текущей звезды.
-    field: Option<(u32, Vec<FieldPoint>)>,
+    field: Option<((u32, u32), Vec<FieldPoint>)>,
     /// Образы глубокого космоса текущей звезды.
     nebulae: Vec<Nebula>,
     sky: sky::Sky,
@@ -785,6 +796,8 @@ pub struct Game {
     rings: Vec<(f32, f32, i64, i64)>,
     /// Игрок был на планете или станции в прошлом кадре: взлёт — открытие экрана системы, кольца снимаются.
     rings_landed: bool,
+    /// Где кольца стоят: уход с этого места снимает их все ([`Game::rings_watch`]).
+    ring_place: RingPlace,
     /// Числа «+р» ремонта корпуса кораблём поддержки: ждут конца разговора
     /// (`repair_wait`), потом живут 50 тиков по 18 мс над своим кораблём — `(р, часы начала)`.
     repair_wait: Vec<i32>,
@@ -793,6 +806,11 @@ pub struct Game {
     msg_go: paths::Shown,
     /// Петля экрана товаров `Sound.GoodsLoop`: `None` — снята, `Some(true)` — звучит, `Some(false)` — приглушена.
     goods_loop: Option<bool>,
+    /// Петля экрана корабля `Sound.ShipLoop` звучит.
+    ship_loop: bool,
+    /// Кто над кем в слоях экрана системы и где стоят планеты-шары.
+    stage: stage::Stage,
+    spots: stage::Spots,
     /// Петля помех превью сейва звучит.
     save_loop: bool,
     /// Петли сигнала зондов: звучащая и затухающая — `(n, громкость)`, время прошлого шага, мс.
@@ -888,8 +906,10 @@ pub struct Game {
     cam_moving: bool,
     status: String,
     mouse: (f32, f32),
-    /// Корабль под курсором и точка курсора, где его искали.
-    hover_seen: Option<((f32, f32), Option<mv_proto::ShipId>)>,
+    /// Объект под курсором.
+    hover: hover::Hover,
+    /// Звезда показанных суток, какой она была до их расчёта: последние плёнки.
+    mornings: VecDeque<Morning>,
     /// Мышь экрана системы не на карте ([`Game::off_map`]) — по последнему движению.
     map_off: bool,
     /// Точка мыши, при которой объект под курсором снова стал «новым»: пока мышь в ней, события
@@ -1188,6 +1208,23 @@ fn star_field(star: u32, r: f32) -> Vec<FieldPoint> {
     out
 }
 
+/// Где стоят кольца `Bm.SI.2Ring`: не на экране системы, под окном разговора, в режиме
+/// приказов, на плёнке суток.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingPlace {
+    Away,
+    Talk,
+    Orders,
+    Film,
+}
+
+impl RingPlace {
+    /// Остаются ли кольца при переходе на `next`: только с плёнки в режим приказов.
+    fn keeps(self, next: Self) -> bool {
+        self == next || (self, next) == (Self::Film, Self::Orders)
+    }
+}
+
 /// Образ глубокого космоса (`SpaceImg`): файл, место в системе, глубина параллакса, сдвиг анимации.
 struct Nebula {
     path: String,
@@ -1197,9 +1234,10 @@ struct Nebula {
     phase_ms: u64,
 }
 
-fn system_radius(planets: &[mv_proto::PlanetInfo]) -> f32 {
-    match planets.last() {
-        Some(p) => (p.r + p.draw_r() as f32 + 800.0).round_ties_even(),
+fn system_radius(star: &StarView) -> f32 {
+    match star.planets.last() {
+        Some(p) => (p.r + p.size as f32 + 800.0).round_ties_even(),
+        None if star.radius > 0.0 => star.radius + 800.0,
         None => 1000.0,
     }
 }
@@ -1208,12 +1246,14 @@ fn remap_r(r: f32, a: f32, b: f32) -> f32 {
     a + (r.clamp(2500.0, 4000.0) - 2500.0) / 1500.0 * (b - a)
 }
 
-fn nebulae(star: u32, r: f32, kinds: &[Vec<(u32, String)>]) -> Vec<Nebula> {
+fn nebulae(star: u32, home: u32, r: f32, kinds: &[Vec<(u32, String)>]) -> Vec<Nebula> {
     let mut out: Vec<Nebula> = Vec::new();
     if kinds.is_empty() {
         return out;
     }
-    let mut rng = Rng::new(0x0E3B_0000 ^ star.wrapping_mul(2_246_822_519));
+    let seeded = |star: u32| Rng::new(0x0E3B_0000 ^ star.wrapping_mul(2_246_822_519));
+    let mut rng = seeded(star);
+    let mut away = (home != star).then(|| seeded(home));
     let scale = 1.0 + (r.clamp(2500.0, 4500.0) - 2500.0) / 2000.0;
     let n = scale.clamp(1.0, 2.0).round() as usize;
     let d_sys = 2.0 * r;
@@ -1248,13 +1288,17 @@ fn nebulae(star: u32, r: f32, kinds: &[Vec<(u32, String)>]) -> Vec<Nebula> {
             }
         }
         let Some((x, y)) = spot else { break };
-        let d = (5.5 + rng.unit() as f32 * 0.5) * 1.1 + remap_r(r, 0.0, 3.0);
+        // Свои тяги делаются и в повторе: места следующих образов от них не сдвигаются.
+        let look = |g: &mut Rng| (g.unit() as f32, u64::from(g.below(100_000)));
+        let own = look(&mut rng);
+        let (depth, phase_ms) = away.as_mut().map_or(own, look);
+        let d = (5.5 + depth * 0.5) * 1.1 + remap_r(r, 0.0, 3.0);
         out.push(Nebula {
             path,
             x,
             y,
             d,
-            phase_ms: u64::from(rng.below(100_000)),
+            phase_ms,
         });
     }
     out
@@ -1437,16 +1481,17 @@ impl Game {
         k
     }
 
+    /// Ракета на этом кадре.
+    fn missile_pose(&self, m: &mv_film::MissileTrack) -> Option<Pose> {
+        match self.frame_f() {
+            Some(f) => flow_film::missile_at(m, f),
+            None => m.at(self.frame()),
+        }
+    }
+
     fn missile_under(&self, wx: f32, wy: f32) -> Option<(&mv_film::MissileTrack, Pose)> {
-        let film = self.film.as_ref()?;
-        let frame = self.frame();
-        let ff = self.frame_f();
-        for m in &film.missiles {
-            let p = match ff {
-                Some(f) => flow_film::missile_at(m, f),
-                None => m.at(frame),
-            };
-            let Some(p) = p else {
+        for m in &self.film.as_ref()?.missiles {
+            let Some(p) = self.missile_pose(m) else {
                 continue;
             };
             let code = m.graph_code();
@@ -1765,10 +1810,14 @@ impl Game {
             known_pos: HashMap::new(),
             rings: Vec::new(),
             rings_landed: false,
+            ring_place: RingPlace::Away,
             repair_wait: Vec::new(),
             repair_numbers: Vec::new(),
             msg_go: None,
             goods_loop: None,
+            ship_loop: false,
+            stage: Default::default(),
+            spots: Default::default(),
             save_loop: false,
             probe_loop: None,
             probe_fade: None,
@@ -1823,7 +1872,8 @@ impl Game {
             cam_moving: false,
             status: "Подключение…".into(),
             mouse: (0.0, 0.0),
-            hover_seen: None,
+            hover: Default::default(),
+            mornings: VecDeque::new(),
             map_off: false,
             card_hold: None,
             mods: Default::default(),
@@ -3609,6 +3659,14 @@ impl Game {
         (self.playing() || self.dying()) && !self.flow.on
     }
 
+    /// Плёнка для мыши и колец — и в те кадры перелёта, когда её сутки кончились, а следующие ещё не пришли.
+    fn film_now(&mut self) -> bool {
+        let plays = self.film_locks() || self.replay.is_some();
+        let flies = self.in_flight() && !self.flow.on;
+        let now = self.clock().max(0) as u64;
+        self.hover.filming(plays, flies, now)
+    }
+
     /// Плёнка своей гибели кончилась, экран системы ещё держится ([`Game::death_watch`]).
     fn dying(&self) -> bool {
         let dead = self.me.as_ref().and_then(|m| m.dead);
@@ -3929,6 +3987,9 @@ impl Game {
             && !self.cheat_over()
         {
             return if v.take_cursor() { "Take" } else { "Main" }.into();
+        }
+        if let Some(t) = self.transit.as_ref().filter(|_| self.transit_front()) {
+            return t.cursor().into();
         }
         if self.game_menu_shown() || self.journal_shown() || self.rating_shown() {
             return "Main".into();
@@ -4440,6 +4501,7 @@ impl Game {
                 }
                 // Владельцы и отношения планет на карте — на конец дня (протокол 24).
                 if let Some(ui)=self.planet_ui.as_mut(){ui.galaxy_stars_changed();}
+                self.morning_push(film.star, film.day);
                 self.stars = stars;
                 let h = film.playback_hash();
                 let flight = me_flight(&players, me.ship);
@@ -4524,6 +4586,7 @@ impl Game {
                     self.remaining_fx(&film)
                 };
                 let launches = fx::Fx::launches_today(self.film.as_ref(), &film);
+                let fresh = fx::Fx::missiles_today(self.film.as_ref(), &film);
                 self.terron_day(&star, &film);
                 // Стоянка и сутки посреди гипера в историю не идут.
                 if kept {
@@ -4616,7 +4679,7 @@ impl Game {
                 }
                 self.preload(opened);
                 self.build_fx();
-                self.fx.launches = launches;
+                (self.fx.launches, self.fx.fresh) = (launches, fresh);
                 self.restore_fx(remaining);
                 self.gates_day(true);
                 let talked = std::mem::take(&mut self.hail_broke);
@@ -4942,6 +5005,7 @@ impl Game {
                 let now = me.docked;
                 if let Some(v) = &mut self.arcade {
                     v.set_scanner(&me.artifacts);
+                    v.set_hull(&me);
                 }
                 self.me = Some(crate::screens::messages::ether_to_player(*me));
                 crate::screens::shop::set_dom_look(self.me.as_ref());
@@ -5000,7 +5064,18 @@ impl Game {
                 } else if let Some(v) = &mut self.transit
                     && v.map.state.trip == state.trip
                 {
-                    v.map.state = state;
+                    v.set_state(state);
+                }
+            }
+            ServerMsg::TransitPanel(panel) => {
+                if let Some(m) = &mut self.transit_next
+                    && m.state.trip == panel.trip
+                {
+                    m.panel = Some(*panel);
+                } else if let Some(v) = &mut self.transit
+                    && v.map.state.trip == panel.trip
+                {
+                    v.set_panel(*panel);
                 }
             }
             ServerMsg::ArcadeStart(s) => self.arcade_start(*s),
@@ -5041,7 +5116,7 @@ impl Game {
             // Сканер: экран `ML.Scaner` — между сутками, на виде системы; звук
             // `Sound.Scan`.
             ServerMsg::Scan(v) => {
-                // Из ангара планеты или станции: поверх него, вид системы ни при чём.
+                // Из ангара планеты или станции: вместо него, вид системы ни при чём.
                 if self.me.as_ref().is_some_and(|m| m.landed_on.is_some() || m.docked.is_some()) {
                     let ship = v.ship;
                     self.log_line(&format!("скан в ангаре: {}", v.name));
@@ -5051,6 +5126,13 @@ impl Game {
                         self.play_key("Sound.Scan");
                     } else {
                         self.send(Cmd::ScanClose { ship });
+                        // 25 ангара мир уже разослал, а он на экране.
+                        if self.planet_ui.as_ref().is_some_and(|ui| ui.screen_name() == "Hangar") {
+                            self.send(Cmd::Form {
+                                form: mv_proto::form::HANGAR,
+                                open: true,
+                            });
+                        }
                     }
                     return;
                 }
@@ -5269,13 +5351,6 @@ impl Game {
                             .unwrap_or_default()
                     }
                 };
-                // Assistant вызывает ButtonClick подряд. Обычные Click дождались бы
-                // мыши и переключили готовность несколько раз в одни сутки.
-                if func == "ButtonClick" && out.is_empty() && self.solo_planet()
-                    && self.planet_ui.as_mut().is_some_and(|u| u.take_script_turn())
-                {
-                    self.script_turns = self.script_turns.saturating_add(1);
-                }
                 // Скрипт открыл карту галактики; в гипере её нет — сразу закрыта.
                 if let Some(mode) = (self.planet_ui.as_mut()).and_then(|ui| ui.take_galaxy_ask()) {
                     if self.galaxy_shown() {
@@ -5298,6 +5373,9 @@ impl Game {
                 } else {
                     self.log_line(&format!("← функция скрипта {func}{args:?} → {out:?}"));
                     self.send_script_answer(id, mv_proto::ScriptAnswer::Text(out));
+                    if func == "ButtonClick" {
+                        self.script_clicked();
+                    }
                 }
             }
             ServerMsg::ScriptUi { ev } => self.script_ui_event(ev),
@@ -5852,6 +5930,18 @@ impl Game {
         }
     }
 
+    /// Экран загрузки сейва закрылся: дорожка места звучит около 3 с и гаснет, дальше выбирает
+    /// открытый экран. «Музыку на планетах и базах» этот выбор не спрашивает.
+    fn load_music(&self) {
+        if self.quest.is_some() {
+            return;
+        }
+        if let (Some(ui), Some(Some(c))) = (self.planet_ui.as_ref(), self.place_music_of(true)) {
+            self.audio.all(ui.music_of("All"));
+            self.audio.loaded(ui.music_of(&c));
+        }
+    }
+
     /// Где игрок для выбора музыки: в гипере и перелёте со станцией — нигде.
     fn music_spot(&self) -> Option<MusicSpot> {
         let m = self.me.as_ref()?;
@@ -5917,6 +6007,12 @@ impl Game {
             ScreenMusic::Fade if matches!(self.place_category(), Some(None)) => {
                 self.audio.mood(crate::audio::Mood::Silent);
             }
+            // Сканер при выключенной «Музыке в космосе»: дорожка доигрывает, дальше тишина.
+            ScreenMusic::Play
+                if self.music_seen == "Scaner" && matches!(self.place_category(), Some(None)) =>
+            {
+                self.audio.after_quest(None);
+            }
             // Погасла, а место само не молчит: следующую дорожку оно выберет в тишине.
             ScreenMusic::Fade => {
                 self.audio.stop_file();
@@ -5940,6 +6036,11 @@ impl Game {
 
     /// Категория музыки места: `None` — музыка не меняется, `Some(None)` — затихнуть (настройка места).
     fn place_category(&self) -> Option<Option<String>> {
+        self.place_music_of(crate::screens::settings::live().music_planet)
+    }
+
+    /// То же при «Музыке на планетах и базах» `on_planet`.
+    fn place_music_of(&self, on_planet: bool) -> Option<Option<String>> {
         let ui = self.planet_ui.as_ref()?;
         // Гиперпространство и перелёт с базой: открыт только экран перелёта — его выбор пуст, музыка не меняется.
         if self
@@ -5952,10 +6053,14 @@ impl Game {
         let live = crate::screens::settings::live();
         let landed = self.me.as_ref().and_then(|m| m.landed_on);
         let docked = self.me.as_ref().is_some_and(|m| m.docked.is_some());
-        Some(if let Some(id) = landed {
-            live.music_planet.then(|| self.planet_music(id))
+        // Сканер, и открытый из ангара, — всегда космос.
+        let scan = ui.is_scan() && ui.music_cover().is_none();
+        Some(if scan {
+            live.music_space.then(|| "StarMap".to_string())
+        } else if let Some(id) = landed {
+            on_planet.then(|| self.planet_music(id))
         } else if docked {
-            if live.music_planet {
+            if on_planet {
                 // У вида станции без своей категории (`UB`) музыка не меняется.
                 Some(ui.station_music()?)
             } else {
@@ -6506,6 +6611,21 @@ impl Game {
         self.audio.loop_set(GOODS_LOOP_GROUP, path, vol);
     }
 
+    /// Фоновый звук экрана корабля: `Sound.ShipLoop` по кругу, пока экран открыт, откуда бы ни открыли;
+    /// перестройка экрана его не прерывает, на время ролика `StartVideo` он снят, потом — с начала.
+    fn ship_loop_tick(&mut self) {
+        let want = (self.planet_ui.as_ref())
+            .is_some_and(|u| u.is_open() && u.screen_name() == "Ship" && !u.ship_film_playing());
+        if want == self.ship_loop {
+            return;
+        }
+        self.ship_loop = want;
+        let path = want
+            .then(|| self.planet_ui.as_ref()?.res().path("Sound.ShipLoop"))
+            .flatten();
+        self.audio.loop_set(SHIP_LOOP_GROUP, path, 1.0);
+    }
+
     /// Петля сигнала зондов экрана необитаемой планеты: пока на орбитах `n` зондов (панель
     /// исследования открыта) — `Sound.ProbeSignal<n>` по кругу; при смене `n` старая затихает на 0,02 за 20 мс, новая
     /// нарастает так же.
@@ -6764,6 +6884,7 @@ impl Game {
                 .map(|(_, film, _)| film)
                 .filter(|film| film.day.checked_add(1) == Some(today.day));
             self.fx.launches = fx::Fx::launches_today(previous, today);
+            self.fx.fresh = fx::Fx::missiles_today(previous, today);
         }
         // Эффекты скриптов и телепорты записи — с начала, и у последних суток тоже.
         (self.film_fx_at, self.tele_at) = Default::default();
@@ -6968,6 +7089,7 @@ impl Game {
 
     /// Кольца `Bm.SI.2Ring` в точке мира с задержками нулевого кадра `delays`, мс.
     fn rings_at(&mut self, x: f32, y: f32, count: i64) {
+        self.rings_watch();
         let path = self.db.as_ref().and_then(|d| d.key_path("Bm.SI.2Ring"));
         if let Some(p) = &path {
             self.want("fx:Bm.SI.2Ring", vec![p.clone()]);
@@ -7026,6 +7148,26 @@ impl Game {
         }
     }
 
+    /// Кольца снимаются разом при выходе из режима приказов (конец хода, другой экран) и при открытии экрана системы или
+    /// окна разговора; поставленные на плёнке доигрывают и после неё. Между сутками перелёта
+    /// режима приказов нет.
+    fn rings_watch(&mut self) {
+        let film = self.film_now();
+        let place =
+            if self.system_shown().0.is_none() || self.replay.is_some() || self.planet_active() {
+                RingPlace::Away
+            } else if self.hail_open() {
+                RingPlace::Talk
+            } else if film {
+                RingPlace::Film
+            } else {
+                RingPlace::Orders
+            };
+        if !std::mem::replace(&mut self.ring_place, place).keeps(place) {
+            self.rings.clear();
+        }
+    }
+
     fn draw_rings(&mut self, gfx: &Gfx, out: &mut Vec<Draw>) {
         if self.rings.is_empty() {
             return;
@@ -7035,6 +7177,13 @@ impl Game {
         let n = img.as_ref().map_or(32, |i| i.1.n);
         self.rings
             .retain(|r| camera::ring_frame(now - r.2, (r.3 - 1) * 200, n).is_some() || now < r.2);
+        // Последнее кольцо повторяет движение мыши: подсказка под окном разговора ищется сама.
+        if self.rings.is_empty()
+            && self.hail_open()
+            && let Some(ui) = self.planet_ui.as_mut()
+        {
+            ui.hail_rings_over();
+        }
         if let Some(img) = img {
             for r in &self.rings {
                 let sp = self.to_screen(gfx, r.0, r.1);
@@ -7190,6 +7339,7 @@ impl Game {
         self.sky.next_frame();
         self.death_watch();
         self.sky_watch();
+        self.rings_watch();
         if let Some(ui) = &mut self.planet_ui {
             ui.begin_frame(self.now_ms);
         }
@@ -7411,7 +7561,7 @@ impl Game {
             .as_mut()
             .is_some_and(|ui| ui.game_load_tick(now, world, sent))
         {
-            self.place_music();
+            self.load_music();
             self.log_line("загрузка сейва: экран снят");
         }
         self.takeoff_screen(gfx, now);
@@ -7419,6 +7569,7 @@ impl Game {
         self.jump_screen(gfx, now);
         self.script_video_screen(now);
         self.goods_loop_tick();
+        self.ship_loop_tick();
         self.ping_tick();
         // Небо звезды за военной базой (`station::star_backdrop`): номер неба текущей звезды. Идёт ли плёнка — `IsFilm`
         // кода своего окна мода (W173).
@@ -8142,6 +8293,7 @@ impl Game {
             Ok(mut v) => {
                 if let Some(player) = &self.me {
                     v.set_scanner(&player.artifacts);
+                    v.set_hull(player);
                 }
                 if mine && self.autoplay.is_some() {
                     v.net_autoplay();
@@ -8161,9 +8313,11 @@ impl Game {
         if self.arcade_ship && !self.space_ship {
             self.arcade_ship_close();
         }
+        let pale = self.live_blind();
         let Some(v) = self.arcade.as_mut() else {
             return Vec::new();
         };
+        v.pale_ships = pale;
         let mut out = v.draw(gfx);
         if std::mem::take(&mut self.arcade_loading)
             && let Some(battle) = v.net_battle()
@@ -9251,15 +9405,22 @@ impl Game {
         }
         self.ship_frozen = false;
         self.script_frozen = false;
+        // Карту поверх корабля открывает и код мода (`RunChildForm('Galaxy')`): корабль под ней остаётся, после карты код
+        // сам его закрывает или игрок возвращается к нему.
+        let map_over_ship = self.screen == Screen::Map
+            && self.space_ship
+            && self.planet_ui.as_ref().is_some_and(|u| u.child_galaxy());
         let map_over_planet = self.screen == Screen::Map
             && self.galaxy_shown()
             && !self.space_ship
             && self.scan.is_none()
             && self.planet_here();
-        self.space_ship = false;
-        self.scan = None;
-        if !map_over_planet {
-            self.leave_planet();
+        if !map_over_ship {
+            self.space_ship = false;
+            self.scan = None;
+            if !map_over_planet {
+                self.leave_planet();
+            }
         }
         let mut out = Vec::new();
         // Плёнка суток ухода — ещё вид системы (уход, ворота, звук); карта перелёта — после неё.
@@ -9274,6 +9435,10 @@ impl Game {
                 } else {
                     self.draw_system(gfx, &mut out);
                     self.draw_hud_under(gfx, &mut out);
+                    if map_over_ship {
+                        self.ship_backdrop(gfx, &mut out);
+                        out.extend(self.draw_planet(gfx));
+                    }
                 }
             }
             freeze_background(
@@ -9572,14 +9737,17 @@ impl Game {
         self.scene_clock();
         self.update_camera(gfx);
         let (camx, camy) = self.cam();
-        let r_sys = system_radius(&star.planets);
+        let r_sys = system_radius(star);
+        // Повтор суток другой звезды: размер системы в фоне — от звезды, где игрок сейчас.
+        let live_star = self.replay.as_ref().and_then(|r| r.live.1.as_ref());
+        let (home, r_bg) = live_star.map_or((star.id, r_sys), |s| (s.id, system_radius(s)));
         let bg_key = format!("bg:{}", star.bg);
         let bg_path = format!("DATA/BGObj/bg{:02}.gai", star.bg);
         let live = crate::screens::settings::live();
         if !live.bg_image {
             Self::rect(gfx, out, 0.0, 0.0, w, h, [0.0, 0.0, 0.0, 1.0]);
         } else if let Some(t) = self.image(gfx, &bg_key, vec![bg_path]) {
-            let s = 2.0 * r_sys * 3.0 / 2000.0;
+            let s = 2.0 * r_bg * 3.0 / 2000.0;
             let (center, half) = system_backdrop(
                 (w, h),
                 gfx.tex_size(t),
@@ -9601,14 +9769,14 @@ impl Game {
                 },
             });
         }
-        if self.field.as_ref().map(|f| f.0) != Some(star.id) {
-            self.field = Some((star.id, star_field(star.id, r_sys)));
+        if self.field.as_ref().map(|f| f.0) != Some((star.id, home)) {
+            self.field = Some(((star.id, home), star_field(star.id, r_bg)));
             let kinds = self
                 .db
                 .as_ref()
                 .map(|d| d.nebulae(star.bg))
                 .unwrap_or_default();
-            self.nebulae = nebulae(star.id, r_sys, &kinds);
+            self.nebulae = nebulae(star.id, home, r_bg, &kinds);
             let paths: Vec<String> = self.nebulae.iter().map(|n| n.path.clone()).collect();
             for p in paths {
                 self.want(&format!("neb:{p}"), vec![p.clone()]);
@@ -9651,6 +9819,7 @@ impl Game {
         let tt = gfx.measure();
         self.draw_wind(gfx, out, live.wind, true);
         self.sky_step();
+        self.stage_step(star, &mut ships);
         if let Some(limit) = live.space_image_limit() {
             self.draw_space_images(gfx, out, limit);
         }
@@ -9693,23 +9862,35 @@ impl Game {
         }
         // Ворота гиперперехода: глубина 98 — перед звездой, за планетами и кораблями.
         self.draw_gates(gfx, out, star.id);
-        // Планеты.
+        // Планеты: первая по списку — сверху.
         let frame = f32::from(self.frame()) / f32::from(FRAMES - 1);
-        for p in &star.planets {
+        let restart = self.sky.pace.restart;
+        let mut like_stations = Vec::new();
+        for p in star.planets.iter().rev() {
             let Some(pose) = planets.iter().find(|q| q.id == p.id) else {
                 continue;
             };
-            let (sx, sy) = self.to_screen(gfx, pose.x, pose.y);
+            let spot = self.spots.place(pose, restart);
             if live.sputnik_show {
-                self.draw_moons(gfx, out, p, (pose.x, pose.y), false);
+                self.draw_moons(gfx, out, p, spot.center, false);
             }
-            // У планеты с графикой Ruins.* видна анимация станции.
-            if self.draw_planet_station(gfx, out, p.id, (sx, sy)) {
+            // У планеты с графикой Ruins.* — анимация станции в слое станций, в усечённой точке.
+            if (self.scene.planet_stations.get(&p.id))
+                .is_some_and(|a| self.art_tex(&a.key).is_some() || self.pending.contains(&a.key))
+            {
                 if live.sputnik_show {
-                    self.draw_moons(gfx, out, p, (pose.x, pose.y), true);
+                    self.draw_moons(gfx, out, p, spot.center, true);
                 }
+                like_stations.push((p.id, self.to_screen(gfx, pose.x, pose.y)));
                 continue;
             }
+            // Повтор ставит планету раньше, чем показывает, — у него точка всегда усечена.
+            let ball = if self.replay.is_some() {
+                (pose.x, pose.y)
+            } else {
+                spot.ball()
+            };
+            let (sx, sy) = self.to_screen(gfx, ball.0, ball.1);
             let key = format!("planet:{}:{}", p.graph, p.draw_r());
             let r = (p.draw_r() as f32 * self.zoom).max(3.0);
             // Планета HD: картинка собирается в потоке планет при повороте и смене света.
@@ -9815,7 +9996,7 @@ impl Game {
                 });
             }
             if live.sputnik_show {
-                self.draw_moons(gfx, out, p, (pose.x, pose.y), true);
+                self.draw_moons(gfx, out, p, spot.center, true);
             }
         }
         // Объекты системы сзади вперёд по глубинам `Main.dat`: станции (30), астероиды (25),
@@ -9825,11 +10006,14 @@ impl Game {
         self.ship_frames.clear();
         self.rock_frames.clear();
         self.draw_stations(gfx, out, &ships, scene::Layer::Far);
+        // Планеты встают на сцену раньше станций.
+        for (id, at) in like_stations {
+            self.draw_planet_station(gfx, out, id, at);
+        }
         self.draw_terron(gfx, out);
         self.draw_comets(gfx, out, star, r_sys, live.comet, &planets);
         self.draw_asteroids(gfx, out);
         self.draw_items(gfx, out);
-        self.draw_waves(gfx, out);
         // Пути — над предметами; ракеты (14) — под хвостами (13) и кораблями.
         self.draw_paths(gfx, out, star);
         self.draw_missiles(gfx, out);
@@ -9839,11 +10023,9 @@ impl Game {
         let layout = gfx.measure();
         self.draw_ships(gfx, out, &ships);
         gfx.layout_time(layout, false);
-        self.draw_stations(gfx, out, &ships, scene::Layer::OverShips);
         self.draw_pickup(gfx, out, &ships);
-        self.draw_auras(gfx, out, &ships);
-        // Бой: эффекты, вспышки и взрывы перед кораблями, числа урона перед взрывами.
-        self.draw_fx(gfx, out);
+        // Бой: рой, эффекты, вспышки и взрывы перед кораблями, числа урона перед взрывами.
+        self.draw_fx(gfx, out, &ships);
         self.film_script_fx(gfx);
         self.film_tele_fx();
         self.draw_transitions(gfx, out);
@@ -9853,6 +10035,32 @@ impl Game {
             self.draw_rings(gfx, out);
         }
         // Карточки «Вы на планете …» посредине космоса больше нет — экран планеты открывается сам после плёнки посадки.
+    }
+
+    /// Очередь появления на сцене: экран открыт — по списку звезды, прибывшие — под стоящими; `ships`
+    /// ставятся по ней.
+    fn stage_step(&mut self, star: &StarView, ships: &mut [Pose]) {
+        if self.sky.pace.opened {
+            self.stage = Default::default();
+        }
+        let here: std::collections::HashSet<u32> = ships.iter().map(|p| p.id).collect();
+        let now = star.ships.iter().map(|s| s.id);
+        let mut now: Vec<u32> = now.filter(|id| here.contains(id)).collect();
+        // Погибший в прошлые сутки, чей взрыв ещё идёт, со сцены не ушёл.
+        let tick = self.fx_tick();
+        for (p, _) in self.fx_tail.iter().flat_map(|t| t.victims(tick)) {
+            if !now.contains(&p.id) {
+                now.push(p.id);
+            }
+        }
+        self.stage.ships.step(&now);
+        self.stage.ships.sort(ships, |p| p.id);
+        let items = self.scene.items.iter();
+        let items: Vec<u32> = items
+            .filter(|i| self.item_spot(i).is_some())
+            .map(|i| i.id)
+            .collect();
+        self.stage.items.step(&items);
     }
 
     fn map_xf(&self, gfx: &Gfx) -> impl Fn(f32, f32) -> (f32, f32) + use<> {
@@ -9973,6 +10181,26 @@ impl Game {
         }
         let auto = self.in_flight() || self.me.as_ref().is_some_and(|m| m.hyper_to.is_some());
         (self.ready_sent && !self.playing() && self.replay.is_none()) || auto
+    }
+
+    /// Дело кнопки, нажатой кодом мода (`ButtonClick`), — сразу после ответа: ни щелчка, ни кадра оно не ждёт.
+    fn script_clicked(&mut self) {
+        let Some(ui) = self.planet_ui.as_mut() else {
+            return;
+        };
+        let (mut cmds, turn) = (ui.take_out(), ui.take_script_turn());
+        // «Конец хода»: Assistant у единственного игрока жмёт его подряд — столько же суток. Иначе — «готов» один раз:
+        // второе нажатие у нас сняло бы готовность.
+        let mut free = !self.ready_sent && !self.turn_held();
+        cmds.retain(|c| {
+            !matches!(c, crate::screens::planet_ui::UiCmd::Ready) || std::mem::take(&mut free)
+        });
+        self.run_ui(cmds);
+        if turn && self.solo_planet() {
+            self.script_turns = self.script_turns.saturating_add(1);
+        } else if turn && free {
+            self.act(Action::Ready);
+        }
     }
 
     fn solo_planet(&self) -> bool {
@@ -11246,6 +11474,11 @@ impl Game {
             self.menu_req = true;
             return;
         }
+        // Непрерывные ходы: пробел — пауза и пуск и на экране перелёта.
+        if matches!(k, Key::Named(NamedKey::Space)) && self.flow.on && self.jump_only() {
+            self.act(Action::Ready);
+            return;
+        }
         if coded && self.game_menu_shown() && !script {
             return;
         }
@@ -11483,6 +11716,9 @@ impl Game {
                 if self.screen == Screen::System
                     && self.me.is_some()
                     && !self.hail_open()
+                    && !self.ship_trade_open()
+                    && self.replay.is_none()
+                    && !self.info_by_script()
                     && !locked =>
             {
                 self.journal_req = true
@@ -11587,9 +11823,7 @@ impl Game {
                 }
                 "t" | "е" if self.planet_ui.is_none() => self.act(Action::TakeOff),
                 // Форсаж — в режиме приказов в обычном космосе; иначе — слежение камеры.
-                "f" | "а" if self.orders_mode() && self.in_open_space() => {
-                    self.afterburner_key(true)
-                }
+                "f" | "а" if self.orders_mode() && self.in_open_space() => self.afterburner_key(),
                 "f" | "а" => self.act(Action::Follow),
                 // Повтор плёнки.
                 "h" | "р" if self.screen == Screen::System => self.film_open(),
@@ -11897,6 +12131,20 @@ impl Game {
             self.camera.x - (x - mx) / self.zoom,
             self.camera.y - (y - my) / self.zoom,
         );
+        self.talk_shifted(false);
+    }
+
+    /// Карту под окном разговора сдвинули: оно открывается заново, прежние кольца сняты. `again` — и на
+    /// том же месте карты.
+    fn talk_shifted(&mut self, again: bool) {
+        if !self.hail_open() {
+            return;
+        }
+        self.rings.clear();
+        if again {
+            self.talk_view = None;
+            self.talk_moved = true;
+        }
     }
 
     /// Мышь на радаре экрана системы: центр камеры — в точку под мышью, слежение выключено. `false` — мышь не на радаре.
@@ -11918,6 +12166,7 @@ impl Game {
         };
         self.follow = false;
         self.camera.set(p.0, p.1);
+        self.talk_shifted(false);
         true
     }
 
@@ -12113,7 +12362,7 @@ impl Game {
         if self.film_locks() || self.replay.is_some() {
             return;
         }
-        self.hover_seen = None;
+        self.hover.again();
         if self.right_ship(gfx)
             && let Some(ui) = self.planet_ui.as_mut()
         {
@@ -12214,8 +12463,7 @@ impl Game {
                 if let Some(text) = self.planet_ui.as_mut().and_then(|u| u.hail_note()) {
                     self.send(Cmd::UserNote { text, goods: 0 });
                     if self.me.as_ref().is_some_and(|m| m.hyper_to.is_none()) {
-                        self.talk_view = None;
-                        self.talk_moved = true;
+                        self.talk_shifted(true);
                     }
                 }
             }
@@ -12224,8 +12472,7 @@ impl Game {
                 let (planets, _) = self.poses();
                 if let Some(p) = planets.iter().find(|p| p.id == id).copied() {
                     let (x, y) = (p.x.trunc(), p.y.trunc());
-                    self.talk_view = None;
-                    self.talk_moved = true;
+                    self.talk_shifted(true);
                     self.follow = false;
                     self.camera.set(x, y);
                     self.ring_burst(x, y);
@@ -12247,8 +12494,7 @@ impl Game {
         let (x, y) = (p.x.trunc(), p.y.trunc());
         self.follow = false;
         self.camera.set(x, y);
-        self.talk_view = None;
-        self.talk_moved = true;
+        self.talk_shifted(true);
         self.ring_burst(x, y);
         self.log_line(&format!("окно разговора: камера на {id} ({x}, {y})"));
     }
@@ -12268,6 +12514,7 @@ impl Game {
             // бы камеру с окликнувшего.
             self.follow_from = Some(i32::from(self.frame()));
             self.cam_moving = false;
+            self.rings.clear();
             self.ring_burst(x, y);
             self.log_line(&format!(
                 "окно разговора открыто: камера на {id} ({x}, {y})"
@@ -12581,13 +12828,18 @@ impl Game {
             .is_some_and(|m| m.landed_on.is_none() && m.docked.is_none() && m.hyper_to.is_none())
     }
 
-    /// `F`: переключить признак, звук и большая подсказка. С местом форсажа,
-    /// годным двигателем и в обычном космосе; на экране корабля (`map` — нет) выключить можно всегда. Иначе ничего.
-    fn afterburner_key(&mut self, map: bool) {
+    /// Инфоцентр, открытый кодом мода поверх другого экрана.
+    fn info_by_script(&self) -> bool {
+        (self.planet_ui.as_ref()).is_some_and(|u| u.child_waiting() && u.top_screen() == "Info")
+    }
+
+    /// `F`: переключить признак, звук и большая подсказка. Включить — с местом
+    /// форсажа, годным двигателем и в обычном космосе, иначе ничего; выключить — всегда.
+    fn afterburner_key(&mut self) {
         let Some(me) = self.me.as_ref() else {
             return;
         };
-        if !crate::screens::ship::view(me).burn_key(map) {
+        if !crate::screens::ship::view(me).burn_key() {
             return;
         }
         let on = !me.afterburner;
@@ -12719,13 +12971,14 @@ impl Game {
     /// `Help.TalkOutRange`; иначе — `Cmd::ShipTalk`, отказы сервера — кодом. Звезда, у которой стоит Террон, — разговор с
     /// ним, если он не дальше радара, без запретов; `Help.TalkImpossible` — и после разговора, и вместо него.
     /// `true` — разговор запрошен.
-    fn talk_at(&mut self, gfx: &Gfx) -> bool {
+    /// `right` — правой кнопкой: у отключённого программой доминатора порядок другой ([`talk_click`]).
+    fn talk_at(&mut self, gfx: &Gfx, right: bool) -> bool {
         let range = self.radar_range();
         let hit = self.ship_at_mouse(gfx, true);
         self.talk_star = StarTalk::default();
         if hit.is_none()
             && self.item_under(gfx).is_none()
-            && self.asteroid_under(gfx).is_none()
+            && self.asteroid_under().is_none()
             && matches!(
                 self.hover_space(gfx),
                 Some(crate::screens::planet_ui::SpaceCard::Star { .. })
@@ -12749,28 +13002,37 @@ impl Game {
                     .clicks()
                     .is_some_and(|c| c.talk_closed || c.no_talk.contains(id))
         };
-        let help = match (hit, self.my_point()) {
-            (None, _) => Some("Help.TalkImpossible"),
-            (Some((id, ..)), _) if banned(&id) => Some("Help.TalkImpossible"),
-            (Some((id, name, at)), _) if self.is_ruins(id) => {
-                self.dock_click(gfx, id, &name, at, true);
-                Some("Help.TalkImpossible")
-            }
-            (Some((id, name, at)), Some(m)) if self.aim_distance(m, (1, id), at) <= range => {
-                self.play_key("Sound.Talk");
-                self.talk_asked = Some(id);
-                self.send(Cmd::ShipTalk { ship: id });
-                self.status = format!("Разговор: {name}.");
-                None
-            }
-            (Some(_), _) => Some("Help.TalkOutRange"),
+        // Доминатор под программой «отключение» — его карточка несёт номер программы.
+        let off = |id: u32| {
+            let ship = self.star.as_ref()?.ships.iter().find(|s| s.id == id)?;
+            Some(ship.card_at(false)?.program == Some(11))
         };
-        if let Some(k) = help
+        let help = match hit {
+            None => Err(Some("Help.TalkImpossible")),
+            Some((id, name, at)) if !banned(&id) && self.is_ruins(id) => {
+                self.dock_click(gfx, id, &name, at, true);
+                Err(Some("Help.TalkImpossible"))
+            }
+            Some((id, name, at)) => {
+                let near = self
+                    .my_point()
+                    .is_some_and(|m| self.aim_distance(m, (1, id), at) <= range);
+                let click = talk_click(right, off(id).unwrap_or(false), banned(&id), near);
+                if click.is_ok() {
+                    self.play_key("Sound.Talk");
+                    self.talk_asked = Some(id);
+                    self.send(Cmd::ShipTalk { ship: id });
+                    self.status = format!("Разговор: {name}.");
+                }
+                click
+            }
+        };
+        if let Err(Some(k)) = help
             && let Some(ui) = self.planet_ui.as_mut()
         {
             ui.large_help(k);
         }
-        help.is_none()
+        help.is_ok()
     }
 
     /// Правая кнопка по кораблю вида системы, только в режиме приказов: снимает режимы и выбор
@@ -12824,7 +13086,7 @@ impl Game {
                     ui.large_help("Help.ScanOutRange");
                 }
             }
-            1 => return self.talk_at(gfx),
+            1 => return self.talk_at(gfx, true),
             2 => self.order_ship(id, &name, false, false),
             _ => {}
         }
@@ -13541,7 +13803,7 @@ impl Game {
         if self.pick_mode == PickMode::Talk {
             self.pick_mode = PickMode::None;
             self.status.clear();
-            self.talk_at(gfx);
+            self.talk_at(gfx, false);
             return;
         }
         // Выбраны орудия: по кораблю или станции, а без них — по предмету или
@@ -13987,6 +14249,30 @@ fn music_on_open(name: &str, first: bool, planet: bool, space: bool) -> ScreenMu
 /// после аркады (`arcade`) — без звука.
 fn talk_sound(asked: Option<u32>, from: u32, me: Option<u32>, arcade: bool) -> bool {
     !arcade && asked != Some(from) && me != Some(from)
+}
+
+/// Разговор щелчком по кораблю: `right` — правой кнопкой, `off` — доминатор под программой
+/// «отключение», `banned` — запрет разговора у корабля или общий, `near` — не дальше радара. Отказ — подсказка или, у
+/// правой кнопки по отключённому рядом, ничего.
+fn talk_click(
+    right: bool,
+    off: bool,
+    banned: bool,
+    near: bool,
+) -> Result<(), Option<&'static str>> {
+    if right && off {
+        // Запрет разговора здесь не важен.
+        return Err((!near).then_some("Help.TalkOutRange"));
+    }
+    if banned {
+        Err(Some("Help.TalkImpossible"))
+    } else if !near {
+        Err(Some("Help.TalkOutRange"))
+    } else if off {
+        Err(Some("Help.TalkImpossible"))
+    } else {
+        Ok(())
+    }
 }
 
 fn holds_party(own: bool, me: Option<mv_proto::PlayerId>, players: &[PlayerInfo]) -> bool {

@@ -82,7 +82,7 @@ impl World {
                         crate::ai::view::LABEL_RANGER
                             | crate::ai::view::LABEL_TRANSPORT
                             | crate::ai::view::LABEL_MILITARY
-                    ) && !super::special::under_script(w, x)
+                    ) && !w.under_script(x)
                 });
             }
             None => return Err(Reject::NotNeeded),

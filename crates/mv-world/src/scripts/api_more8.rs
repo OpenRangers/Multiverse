@@ -77,10 +77,10 @@ fn remove_script_module(w: &World, it: &mut GearItem) {
         }
         ENGINE => {
             it.speed -= b("bonSpeed");
-            it.jump = sub8(it.jump, "bonJump");
+            it.jump = (it.jump_range() - b("bonJump")) as u8;
         }
         RADAR => it.radar = sub16(it.radar, "bonRadar"),
-        SCANNER => it.scanner = sub8(it.scanner, "bonScan"),
+        SCANNER => it.scanner = (it.scan_level() - b("bonScan")) as u8,
         DROID => it.droid = sub8(it.droid, "bonDroid"),
         HOOK => {
             it.hook_power = sub16(it.hook_power, "bonHook");
@@ -279,27 +279,7 @@ impl Host<'_> {
                 ) else {
                     return Some(Ok(Value::Empty));
                 };
-                let source = self.w.ships[&sid].star;
-                let mut docked: Vec<(u32, ShipId)> = self
-                    .w
-                    .ships
-                    .values()
-                    .filter(|s| s.star == source && s.docked == Some(sid))
-                    .map(|s| (s.list_pos, s.id))
-                    .collect();
-                docked.sort_unstable();
-                let moving = std::iter::once(sid).chain(docked.into_iter().rev().map(|(_, id)| id));
-                for id in moving {
-                    let pos = self.w.next_list_pos;
-                    if let Some(s) = self.w.ships.get_mut(&id) {
-                        if s.star != star {
-                            s.from_star = s.star;
-                        }
-                        s.star = star;
-                        s.list_pos = pos;
-                        self.w.next_list_pos += 1;
-                    }
-                }
+                self.w.move_to_star(sid, star);
                 Ok(Value::Empty)
             }
             _ => return None,

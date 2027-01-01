@@ -535,11 +535,28 @@ impl World {
         self.normalize_places(sid);
     }
 
+    /// Простейшие радар, захват и фотонная пушка — то, с чем начинает почти любой новый рейнджер:
+    /// с одними корпусом, двигателем и баком погибший был беззащитен.
+    fn newbie_kit(&mut self, sid: ShipId) -> Vec<crate::GearItem> {
+        use crate::ai::shop::OFFER_WEAPON;
+        use crate::ai::view::{HOOK, RADAR, View};
+        let owner = (self.ships.get(&sid)).map_or(2, |s| s.owner.clamp(0, 7) as u8);
+        let mut kit = Vec::new();
+        for (kind, weapon, size) in [(RADAR, 0, 45), (HOOK, 0, 60), (OFFER_WEAPON, 1, 30)] {
+            let id = self.take_item_id();
+            let it = crate::birth::gear(&View::new(self), kind, weapon, 1, size, owner, id);
+            // Мир без таблиц магазина (тесты) предмета не соберёт.
+            kit.extend((it.id == id).then_some(it));
+        }
+        kit
+    }
+
     /// Корабль новичка вместо снаряжения корабля `sid` (корпус, двигатель, бак нового рейнджера); `keep_pilot` —
     /// здоровье пилота, знание техники и предметы с запретом выброса сохраняются. Остальное пропало: в космосе —
     /// обломками ([`World::wreck`]), на планете, станции и в гипере — вместе с кораблём.
     fn newbie_ship(&mut self, sid: ShipId, keep_pilot: bool) {
         let mut gear = crate::cmd::starter_gear(&self.rules.balance, &mut self.ai.next_item_id);
+        gear.equipment.extend(self.newbie_kit(sid));
         let Some(s) = self.ships.get_mut(&sid) else {
             return;
         };

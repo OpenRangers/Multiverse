@@ -319,7 +319,8 @@ fn reinforce_target(v: &View) -> Option<StarId> {
     best.map(|b| b.1)
 }
 
-/// 1 → 2: Келлер переносится в конец списка кораблей звезды цели (приказ, точка и признак гипера — прежние).
+/// 1 → 2: обычный уход Келлера из звезды ([`World::leave_star`]) и перенос в конец списка кораблей звезды цели вместе с
+/// пристыкованными к нему ([`World::move_to_star`]); прежняя звезда — источник. Приказ, точка и признак гипера — прежние.
 pub fn transfer(w: &mut World) {
     if w.ai.keller_state != 1 {
         return;
@@ -328,13 +329,12 @@ pub fn transfer(w: &mut World) {
     let Some(k) = keller_id(w).filter(|_| w.stars.contains_key(&target)) else {
         return;
     };
-    if w.ships[&k].star != target {
-        let pos = w.next_list_pos;
-        w.next_list_pos += 1;
-        if let Some(s) = w.ships.get_mut(&k) {
-            s.star = target;
-            s.list_pos = pos;
-        }
+    let from = w.ships[&k].star;
+    if from != target {
+        let mut gone = vec![k];
+        gone.extend(w.whole_riders(from, k));
+        w.leave_star(from, &gone);
+        w.move_to_star(k, target);
     }
     w.ai.keller_state = 2;
 }
@@ -474,8 +474,9 @@ fn left_through(w: &mut World, star: StarId, k: ShipId) {
 }
 
 /// 3 → 4: решение Келлера в обычном космосе. Пора уходить — звезда исследования есть и не эта, или `N mod
-/// Round(remap(T; 2 → 5, 7 → b + 30)) = 0`, или корпус < 1300, или игрок здесь (или летит сюда) при `T < 7` и доле
-/// звёзд коалиции < 70 %. Тогда при дыре вида 4 в звезде и (день дыры + 3 ≤ N и (нет исследования или корпус < 700)
+/// Round(remap(T; 2 → 5, 7 → b + 30)) = 0`, или корпус < 1300, или игрок здесь (где бы ни был, или летит сюда) при
+/// `T < 7` и доле звёзд коалиции (целый процент) < 70 %. `b` = 30, если звёзд доминаторов меньше двух и ни один игрок не
+/// летает в обычном космосе этой звезды, иначе 1: место игрока на `b` влияет, а его приказ — нет. Тогда при дыре вида 4 в звезде и (день дыры + 3 ≤ N и (нет исследования или корпус < 700)
 /// или звезда исследования не эта) — номер дыры и её точка: приказ «в дыру» (точка дыры — в полях приказа, как в
 /// сейве), состояние 4.
 pub fn hole_to_leave(v: &View, s: &Ship) -> Option<(u32, (f64, f64))> {
@@ -489,8 +490,12 @@ pub fn hole_to_leave(v: &View, s: &Ship) -> Option<(u32, (f64, f64))> {
         w.ships.values().filter(|x| w.is_player_ship(x)).any(|x| {
             x.star == s.star || (x.order.kind == OrderKind::Jump && x.order.obj == s.star)
         });
+    let player_flies = w
+        .ships
+        .values()
+        .any(|x| w.is_player_ship(x) && x.star == s.star && v.in_space(x));
     let (all, dom, _) = dominator_stars(w);
-    let b = if dom < cfg.last_stars && !player_here {
+    let b = if dom < cfg.last_stars && !player_flies {
         cfg.slow
     } else {
         1.0
@@ -513,7 +518,7 @@ pub fn hole_to_leave(v: &View, s: &Ship) -> Option<(u32, (f64, f64))> {
         || hull < cfg.retreat_hp
         || (player_here
             && v.tech < cfg.retreat_tech
-            && coal * 100.0 / (all.max(1) as f64) < cfg.coalition);
+            && f64::from(rd(coal * 100.0 / (all.max(1) as f64))) < cfg.coalition);
     if !due {
         return None;
     }

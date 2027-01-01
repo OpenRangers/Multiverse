@@ -42,6 +42,8 @@ pub struct Slot {
     pub range: f64,
     /// Признак второй группы огня.
     pub group2: bool,
+    /// Гнездо корпуса 0…4: по нему клавиши `1…5` и кнопки `F1…F5`.
+    pub place: u8,
 }
 
 impl Slot {
@@ -67,16 +69,26 @@ impl Slot {
             damage,
             range,
             group2,
+            place: 0,
         }
     }
 
-    /// Гнёзда корабля партии: аркадные виды 0…17 по порядку, вторая группа — биты `second`.
-    pub fn series(kinds: &[u8], second: u8) -> Vec<Slot> {
+    /// Орудия корабля партии: аркадные виды 0…17 по порядку, вторая группа — биты `second`, гнёзда корпуса — `places`.
+    pub fn series(kinds: &[u8], second: u8, places: &[u8]) -> Vec<Slot> {
         kinds
             .iter()
             .enumerate()
-            .map(|(i, &k)| Slot::new(FIRST_ITEM + k.min(17), i < 8 && (second >> i) & 1 != 0))
+            .map(|(i, &k)| Slot {
+                place: places.get(i).copied().unwrap_or(i as u8),
+                ..Slot::new(FIRST_ITEM + k.min(17), i < 8 && (second >> i) & 1 != 0)
+            })
             .collect()
+    }
+
+    /// Место орудия гнезда `n` (1…5) в списке: пустое, сломанное или отсутствующее гнездо — `None`.
+    pub fn at_place(slots: &[Slot], n: u8) -> Option<usize> {
+        let place = n.checked_sub(1)?;
+        slots.iter().position(|s| s.place == place)
     }
 
     /// Готово к выстрелу в такт `t` (без бонуса «блокировка»): энергии хватает и интервал прошёл.

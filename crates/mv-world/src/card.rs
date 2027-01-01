@@ -282,13 +282,17 @@ pub fn card(v: &View, it: &GearItem) -> Card {
         }
         44 => {
             add("Speed", |x| f64::from(x.speed));
-            add("Parsec", |x| f64::from(x.jump));
+            add("Parsec", |x| f64::from(x.jump_range()));
         }
         45 => add("Radius", |x| f64::from(x.radar)),
         46 => {
             let m = f64::from(mm_bonus(v, it, "bonScan"));
-            let lv = f.map(|x| f64::from(x.scanner));
-            stats.push(stat("Percent", (f64::from(it.scanner) - m).max(0.0), lv));
+            let lv = f.map(|x| f64::from(x.scan_level()));
+            stats.push(stat(
+                "Percent",
+                (f64::from(it.scan_level()) - m).max(0.0),
+                lv,
+            ));
         }
         47 => add("RecoverHitPoints", |x| f64::from(x.droid)),
         48 => {

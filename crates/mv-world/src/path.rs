@@ -63,6 +63,41 @@ pub(crate) fn dir24(p: Pt, d: Pt) -> f64 {
     if t < 0.0 { r24(360.0 + t) } else { t }
 }
 
+/// Градусы в `[0, 360)` в 24 битах: `h` — сумма курса и целой поправки.
+pub(crate) fn norm24(h: f64) -> f64 {
+    let h = r24(h);
+    if h < 0.0 {
+        r24(h + 360.0)
+    } else if h >= 360.0 {
+        r24(h - 360.0)
+    } else {
+        h
+    }
+}
+
+/// Градусы в радианы в 24 битах: больше 180 — `r24(h − 360)`, затем `r24(h · 3,1415926 / 180)`.
+fn rad24(h: f64) -> f64 {
+    let h = r24(h);
+    let h = if h > 180.0 { r24(h - 360.0) } else { h };
+    r24(h * 0.017_453_292_222_222_222)
+}
+
+/// Точка взлёта и выхода из чёрной дыры: `r` от `p` по целому углу `a` —
+/// с точным π и без вычитания 360, координаты отброшены до целого; всё в 24 битах.
+pub(crate) fn launch_point(p: Pt, a: i32, r: f64) -> Pt {
+    let t = r24(r24(f64::from(a) * std::f64::consts::PI) / 180.0);
+    (
+        r24(r24(p.0) + r24(r * t.sin())).trunc(),
+        r24(r24(p.1) + r24(-r * t.cos())).trunc(),
+    )
+}
+
+/// Точка прихода из гипера: на `d` от центра по углу `a`, в 24 битах.
+pub(crate) fn arrival_point(a: f64, d: f64) -> Pt {
+    let a = rad24(a);
+    (r24(a.sin() * d), r24(-(a.cos() * d)))
+}
+
 /// Знаковая кратчайшая разность курсов `b − a` в `(−180, 180]`; положительная — по часовой стрелке.
 pub fn delta(a: f64, b: f64) -> f64 {
     let d = (b - a).rem_euclid(360.0);
@@ -81,9 +116,7 @@ pub fn delta_game(a: f64, b: f64) -> f64 {
 }
 
 pub(crate) fn turn_in_place(p: Pt, h: f64, d: Pt) -> bool {
-    let h = r24(h);
-    let h = if h > 180.0 { r24(h - 360.0) } else { h };
-    let hr = r24(h * 0.017_453_292_222_222_222);
+    let hr = rad24(h);
     let (px, py) = (r24(p.0), r24(p.1));
     let (dx, dy) = (r24(d.0), r24(d.1));
     let q = (
@@ -214,7 +247,7 @@ pub fn crosses(s: Pt, d: Pt, rc: f64) -> bool {
 /// точности, а движок считает точку заново в двойной: одна и та же точка расходится на единицы младшего разряда.
 /// Точки ближе тысячной считаются одной — корабль, чья цель — его же место, не строит путь и сохраняет курс
 /// (доминатор 829, сутки 342 `r007tape_A`: точка патруля совпала с местом корабля).
-fn same_point(p: Pt, d: Pt) -> bool {
+pub(crate) fn same_point(p: Pt, d: Pt) -> bool {
     (p.0 - d.0).abs() < 1e-3 && (p.1 - d.1).abs() < 1e-3
 }
 
@@ -292,7 +325,7 @@ pub struct Path {
     p0: Pt,
     h0: f64,
     mv: Motion,
-    /// Внутренний «обычный путь» обхода растягивается сам — путь следования в звезде игрока.
+    /// Внутренний «обычный путь» обхода растягивается сам — в звезде игрока.
     inner_stretch: bool,
 }
 
@@ -411,8 +444,9 @@ impl Path {
             self.push(p, h);
             return;
         }
-        let b = dir(p, d);
-        // Знак — в соглашении игры: у цели ровно позади сторону решает он.
+        // Направление и разность — в 24 битах, знак — в соглашении игры: у цели ровно позади
+        // сторону решает он.
+        let b = dir24((r24(p.0), r24(p.1)), (r24(d.0), r24(d.1)));
         let first = delta_game(h, b);
         if first.abs() < t {
             return;
@@ -488,18 +522,29 @@ impl Path {
         self.around_with(d, rc, true);
     }
 
+    /// Путь приказа к `d` в звезде игрока: последняя прямая — без
+    /// привязки, затем растяжение до 200 узлов и только потом привязка последнего узла к `d`. Иначе предпоследний узел —
+    /// место посадки и стыковки — смещён на 0,4…0,8.
+    pub fn around_stretched(&mut self, d: Pt, rc: f64) {
+        self.inner_stretch = true;
+        self.around_with(d, rc, false);
+        self.stretch();
+        self.attach(d);
+    }
+
     pub fn around_follow(&mut self, d: Pt, rc: f64, stretch: bool) {
         self.inner_stretch = stretch;
         self.around_with(d, rc, false);
     }
 
-    /// Прямой «обычный путь» обхода: у следования в звезде игрока — с растяжением и привязкой после него.
+    /// Прямой «обычный путь» обхода: в звезде игрока — с растяжением перед привязкой.
     fn ordinary_inner(&mut self, d: Pt) {
-        self.ordinary(d);
+        self.turn(d, false);
+        self.straight(d);
         if self.inner_stretch {
             self.stretch();
-            self.attach(d);
         }
+        self.attach(d);
     }
 
     fn around_with(&mut self, d: Pt, rc: f64, attach_end: bool) {
@@ -515,10 +560,7 @@ impl Path {
                 return;
             }
             s = self.shifted_tail(rc);
-            if (s.0 * s.0 + s.1 * s.1).round_ties_even() < (rc * rc).round_ties_even() {
-                self.ordinary_inner(d);
-                return;
-            }
+            // Сюда же — разворот, который завёл корабль внутрь круга (п. 4): своего растяжения здесь нет.
             if !crosses(s, d, rc) {
                 self.ordinary(d);
                 return;
@@ -602,7 +644,8 @@ fn avoid_clockwise(p: Pt, h: f64, d: Pt) -> bool {
     }
 }
 
-/// Узлы гиперперехода: `число шагов` равных узлов по курсу `h`. Уход — узлы короче, приход — длиннее.
+/// Узлы гиперперехода: `число шагов` равных узлов по курсу `h`. Уход — узлы короче, приход — длиннее. Счёт — в 24
+/// битах, каждый узел — от предыдущего.
 pub fn hyper_nodes(p0: Pt, h: f64, steps: usize, departure: bool) -> Vec<Node> {
     hyper_nodes_after(p0, h, steps, departure, 0)
 }
@@ -618,21 +661,19 @@ pub fn hyper_nodes_after(
 ) -> Vec<Node> {
     let count = steps - (turned % 200).min(100).min(steps - 1);
     let n = count as f64;
-    let m = steps as f64 / 200.0;
-    let big = 300.0 / n;
-    let len = if departure {
-        m + (big - m) / n
-    } else {
-        big - (big - m) / n
-    };
-    (1..=count)
-        .map(|k| {
-            let o = polar(h, len * k as f64);
-            Node {
-                x: p0.0 + o.0,
-                y: p0.1 + o.1,
-                h,
-            }
+    let m = r24(1.0 / r24(200.0 * r24(1.0 / steps as f64)));
+    let big = r24(300.0 / n);
+    let q = r24(r24(big - m) / n);
+    let len = if departure { r24(m + q) } else { r24(big - q) };
+    let a = rad24(h);
+    let (sn, cs) = (r24(a.sin()), r24(a.cos()));
+    let (dx, dy) = (r24(sn * len), r24(cs * len));
+    let (mut x, mut y) = (r24(p0.0), r24(p0.1));
+    (0..count)
+        .map(|_| {
+            x = r24(dx + x);
+            y = r24(y - dy);
+            Node { x, y, h }
         })
         .collect()
 }

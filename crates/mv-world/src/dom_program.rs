@@ -217,7 +217,7 @@ impl World {
                 "Talk.Dominator.ProgrammOk",
             )
             .replace("<Name>", &yellow(&name));
-        self.talk_menu(me, k, t)
+        self.answer_menu(me, k, t)
     }
 
     /// Интерком −1 при закрытии разговора с доминатором, если у игрока он есть и сканер пробивает.

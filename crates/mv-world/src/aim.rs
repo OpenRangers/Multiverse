@@ -247,6 +247,15 @@ pub(crate) fn named_script_item(w: &World, id: u32) -> bool {
     })
 }
 
+/// «Пример астероида»: бесполезный предмет `id` звезды `star` с блоком `ExampleAsteroid` — захват его не берёт. Имя
+/// блока лежит у предмета космоса, а не в слое ИИ.
+pub(crate) fn example_asteroid(w: &World, star: StarId, id: u32, kind: u8) -> bool {
+    kind == crate::item_look::USELESS
+        && (w.stars.get(&star)).is_some_and(|st| {
+            (st.items.iter()).any(|i| i.id == id && i.config_name.contains("ExampleAsteroid"))
+        })
+}
+
 /// Крюк корабля может взять предмет: годен, мощность не меньше размера, не «пример астероида», не спутник.
 pub(crate) fn hook_takes(v: &View, s: &Ship, it: &SpaceItem) -> bool {
     v.hook(s).is_some()

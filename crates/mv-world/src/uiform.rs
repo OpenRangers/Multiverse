@@ -37,6 +37,27 @@ fn set<T>(list: &mut List<T>, form: String, path: String, value: Option<T>, move
     }
 }
 
+impl<T> Changes<T> {
+    fn forget(&mut self, form: &str, path: &str) {
+        self.0.retain(|(f, p, _)| f != form || p != path);
+    }
+}
+
+impl crate::model::World {
+    pub(crate) fn ui_for_all<T>(
+        &mut self,
+        list: fn(&mut PlayerUi) -> &mut Changes<T>,
+        form: &str,
+        path: &str,
+    ) {
+        if self.ui_owner.is_none() {
+            for ui in self.ai.player_ui.values_mut() {
+                list(ui).forget(form, path);
+            }
+        }
+    }
+}
+
 impl<T: Clone> Changes<T> {
     pub fn apply(&self, list: &mut List<T>, move_last: bool) {
         for (form, path, value) in &self.0 {
@@ -76,6 +97,23 @@ pub(crate) fn interface<T: Clone>(
             set(common, form, path, v, move_last);
         }
         old
+    }
+}
+
+/// Общая запись об элементе переходит одному игроку; есть у него своя — остаётся своя.
+pub(crate) fn hand_over<'a, T: 'a>(
+    common: &mut List<T>,
+    mine: impl FnOnce() -> &'a mut Changes<T>,
+    form: &str,
+    path: &str,
+) {
+    let Some(i) = (common.iter()).position(|(f, p, _)| f == form && p == path) else {
+        return;
+    };
+    let (f, p, v) = common.remove(i);
+    let mine = &mut mine().0;
+    if !mine.iter().any(|(a, b, _)| *a == f && *b == p) {
+        mine.push((f, p, Some(v)));
     }
 }
 

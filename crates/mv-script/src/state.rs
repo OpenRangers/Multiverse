@@ -55,7 +55,7 @@ pub struct ScriptRec {
     pub ether: Vec<(String, i32)>,
     pub init_vars: Vec<Var>,
     pub turn_vars: Vec<Var>,
-    /// Переменные состояний и диалогов общие для кораблей, но в сейв не входят.
+    /// Переменные состояний, диалогов и кодов действий общие между запусками, но в сейв не входят.
     #[serde(skip)]
     pub block_vars: std::collections::BTreeMap<usize, Vec<Var>>,
     pub stars: Vec<ScriptStarRec>,
@@ -70,6 +70,9 @@ pub struct ScriptsState {
     pub globals: Vec<Var>,
     pub templates: Vec<Template>,
     pub scripts: Vec<ScriptRec>,
+    /// Переменные кодов действий из данных — одни на запись кэша: блок предмета или вид сведений; в сейв не входят.
+    #[serde(skip)]
+    pub data_vars: std::collections::BTreeMap<usize, Vec<Var>>,
 }
 
 /// Копия мира не делит массивы с исходным, а общие внутри состояния остаются
@@ -80,6 +83,7 @@ impl Clone for ScriptsState {
             globals: self.globals.clone(),
             templates: self.templates.clone(),
             scripts: self.scripts.clone(),
+            data_vars: self.data_vars.clone(),
         })
     }
 }

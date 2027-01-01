@@ -149,6 +149,15 @@ impl Deal {
         self.trade.stock[k] += n as i32;
     }
 
+    /// Богатство корабля `s` после уже сделанных сделок.
+    fn wealth(&self, s: &Ship) -> f64 {
+        let cost =
+            |c: &[crate::model::CargoSlot; GOODS]| c.iter().map(|c| i64::from(c.cost)).sum::<i64>();
+        let things =
+            super::items::current_wealth(s) - f64::from(s.ai.money) - cost(&s.ai.cargo) as f64;
+        things + (self.money + cost(&self.trade.cargo)) as f64
+    }
+
     fn finish(mut self) -> Option<Trade> {
         if self.trade.stock == [0; GOODS] {
             return None;
@@ -156,6 +165,26 @@ impl Deal {
         self.trade.money = self.money.clamp(0, i64::from(u32::MAX)) as u32;
         Some(self.trade)
     }
+}
+
+/// Сделки посадки идут шагами — продажа перегруза ([`sell_overload`]), потом торговля: итог `next` поверх прежнего `prev`.
+/// Сдвиги остатков и записи сделок складываются, трюм и деньги — последние.
+pub(super) fn after(prev: Option<Trade>, next: Option<Trade>) -> Option<Trade> {
+    let (mut t, n) = match (prev, next) {
+        (Some(t), Some(n)) => (t, n),
+        (prev, next) => return next.or(prev),
+    };
+    (t.planet, t.station) = (n.planet, n.station);
+    (t.cargo, t.money, t.weight) = (n.cargo, n.money, n.weight);
+    for (a, b) in t.stock.iter_mut().zip(n.stock) {
+        *a += b;
+    }
+    for (a, b) in t.deals.iter_mut().zip(n.deals) {
+        *a = a.saturating_add(b);
+    }
+    t.illegal.extend(&n.illegal);
+    t.log.extend(&n.log);
+    Some(t)
 }
 
 /// Товар `k` допустим транспорту подвида `sub`: торговец — все, лайнер — 0, 1, 2, 3, 5, 7,
@@ -256,6 +285,9 @@ pub fn sell_overload(
             )),
         };
         money += sum;
+        if p.is_some_and(|p| !crate::planetcmd::legal_for(p, k, s)) {
+            t.illegal.push(sum);
+        }
         t.log.push(GoodsDeal {
             kind: k as u8,
             sold: true,
@@ -366,31 +398,22 @@ fn outlet(v: &View, s: &Ship, queue: &[Entry], k: usize, unit: f64, level: usize
     best
 }
 
-/// Дела рейнджера на планете, которые меняют трюм и деньги: заправка за деньги (цена не
-/// больше денег — бак полный, иначе не заправляется; повтор после продажи), продажа груза товара целиком (цена
-/// продажи выше средней закупочной, или оценка сбыта по очереди ниже 80, или рейнджер не «догоняет по богатству»),
-/// покупка товара (`buy`: корпус не «занят», рейнджер «догоняет», без напарника и ведомых). Тяг нет. Возвращает
+/// Сбыт груза рейнджера на планете и вторая заправка: груз товара уходит целиком, если
+/// цена продажи выше средней закупочной, или оценка сбыта по очереди ниже 80, или рейнджер не «догоняет по богатству»
+/// (`need` от богатства); затем заправка на вырученное (цена не больше денег — бак полный, иначе не заправляется). Нужда
+/// проверяется для каждого товара заново, по богатству после прежних продаж. Тяг нет. Возвращает
 /// сделки и «бак заправлен».
 ///
-/// Незаконные сделки — в `Trade::illegal`, их последствия — `stay::illegal_deals`.
-///
-/// Починка надетого после первой заправки — в `stay::ranger_repair`. Проверка «подбираемых предметов» перед покупкой товара —
-/// `items::has_pickable` в `stay`.
+/// Первая заправка (п. 3), починка и оптимизация трюма — раньше, в `stay`; незаконные сделки — в `Trade::illegal`, их
+/// последствия — `stay::illegal_deals`; покупка товара (п. 12) — [`ranger_goods`].
 pub fn ranger(
     v: &View,
     s: &Ship,
     p: &Planet,
     queue: &[Entry],
-    need: bool,
-    buy: bool,
+    need: &dyn Fn(f64) -> bool,
 ) -> (Option<Trade>, bool) {
     let mut d = Deal::new(v, s, p);
-    let fuel = fuel_cost(v.w, s, p);
-    let mut fueled = fuel == 0;
-    if !fueled && fuel <= d.money {
-        d.money -= fuel;
-        fueled = true;
-    }
     for k in 0..GOODS {
         let crate::CargoSlot { count, cost, .. } = d.trade.cargo[k];
         if count == 0 {
@@ -400,17 +423,15 @@ pub fn ranger(
         let sale = sale_price_with(&v.w.rules.balance.factors, &p.econ.market[k], d.level);
         if sale as f64 > mean
             || outlet(v, s, queue, k, mean, d.level) < v.w.rules.balance.goods_trade.outlet
-            || !need
+            || !need(d.wealth(s))
         {
             d.sell_all(k, sale);
         }
     }
-    if !fueled && fuel <= d.money {
+    let fuel = fuel_cost(v.w, s, p);
+    let fueled = fuel <= d.money;
+    if fueled {
         d.money -= fuel;
-        fueled = true;
-    }
-    if buy && need {
-        buy_goods(v, s, p, queue, &mut d);
     }
     let paid = d.money != i64::from(s.ai.money);
     if d.trade.stock == [0; GOODS] && paid {
@@ -441,7 +462,7 @@ pub fn station_sale(
     st: ShipId,
     market: &[MarketSlot; GOODS],
     queue: &[Entry],
-    need: bool,
+    need: &dyn Fn(f64) -> bool,
     rule: bool,
 ) -> Option<Trade> {
     let mut d = Deal {
@@ -471,7 +492,7 @@ pub fn station_sale(
             let mean = f64::from((f64::from(cost) / f64::from(count)) as f32);
             sale as f64 > mean
                 || outlet(v, s, queue, k, mean, d.level) < v.w.rules.balance.goods_trade.outlet
-                || !need
+                || !need(d.wealth(s))
         };
         if sell {
             d.sell_all(k, sale);
@@ -487,10 +508,7 @@ fn buy_goods(v: &View, s: &Ship, p: &Planet, queue: &[Entry], d: &mut Deal) {
     let cfg = &v.w.rules.balance.goods_trade;
     let avg = v.w.price_bounds();
     // Богатство — деньги, цены всех вещей и стоимость груза; покупка товара его не меняет.
-    let cargo: i64 = d.trade.cargo.iter().map(|c| i64::from(c.cost)).sum();
-    let held: i64 = s.ai.cargo.iter().map(|c| i64::from(c.cost)).sum();
-    let things = super::items::current_wealth(s) - f64::from(s.ai.money) - held as f64;
-    let wealth = things + (d.money + cargo) as f64;
+    let wealth = d.wealth(s);
     while d.money > 0 {
         let mut best: Option<(usize, f64, i64, i64)> = None;
         for (k, slot) in p.econ.market.iter().enumerate() {

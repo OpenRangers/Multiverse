@@ -370,6 +370,7 @@ pub struct ModalState {
     /// Игроки, которым скрипт открыл карту галактики в режиме 0 «телепорт» через `FormChange('Galaxy')`; карта закрыта
     /// — снимается ([`World::map_teleport_open`]).
     pub(crate) map_teleport: std::collections::BTreeSet<ShipId>,
+    rebuild: Vec<(PlayerId, Command)>,
 }
 
 /// Открывает ли клиентская функция скрипта карту галактики в режиме 0 «телепорт»: без вида карты
@@ -621,10 +622,36 @@ impl World {
         if self.without_script_windows(player, cmd) {
             return self.apply_plain(player, cmd);
         }
+        if let Command::ShipForm { mode, .. } = cmd {
+            self.modal.rebuild.retain(|(p, _)| *p != player);
+            if *mode == crate::act_screens::SHIP_FORM_AGAIN && self.use_code_waits(player) {
+                self.modal.rebuild.push((player, cmd.clone()));
+                return Ok(());
+            }
+        }
         self.modal_unit(Unit::Cmd(player, cmd.clone()), Vec::new(), |w| {
             w.apply_plain(player, cmd)
         })
         .unwrap_or(Ok(()))
+    }
+
+    /// Код применения предмета (`OnUseCode`) игрока `player` стоит на вопросе.
+    fn use_code_waits(&self, player: PlayerId) -> bool {
+        self.modal
+            .waits
+            .iter()
+            .any(|w| matches!(&w.unit, Unit::Cmd(p, Command::UseItem { .. }) if *p == player))
+    }
+
+    /// Код применения дошёл до конца — отложенная перестройка экрана корабля.
+    fn rebuild_after_use(&mut self, player: PlayerId) {
+        if self.use_code_waits(player) {
+            return;
+        }
+        if let Some(k) = self.modal.rebuild.iter().position(|(p, _)| *p == player) {
+            let (_, cmd) = self.modal.rebuild.remove(k);
+            let _ = self.apply_modal(player, &cmd);
+        }
     }
 
     /// Сутки под окнами (сервер): окно без ответа — сутки не посчитаны (`None`), мир как до них; после ответа — те же
@@ -717,11 +744,17 @@ impl World {
                 self.modal.resume_day = answers;
                 Ok(())
             }
-            Unit::Cmd(p, cmd) => self
-                .modal_unit(Unit::Cmd(p, cmd.clone()), answers, |w| {
-                    w.apply_plain(p, &cmd)
-                })
-                .unwrap_or(Ok(())),
+            Unit::Cmd(p, cmd) => {
+                let r = self
+                    .modal_unit(Unit::Cmd(p, cmd.clone()), answers, |w| {
+                        w.apply_plain(p, &cmd)
+                    })
+                    .unwrap_or(Ok(()));
+                if matches!(cmd, Command::UseItem { .. }) {
+                    self.rebuild_after_use(p);
+                }
+                r
+            }
         }
     }
 

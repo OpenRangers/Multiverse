@@ -109,9 +109,10 @@ pub struct ShotPart {
     pub term: Option<u32>,
     /// Часы рождения — для кадра полёта.
     pub born_clock: u32,
-    /// Взрыв: часы начала и конца картинки.
+    /// Взрыв: часы начала и конца картинки и её точка: сам снаряд летит дальше, невидимый.
     pub blast_from: u32,
     pub blast_until: Option<u32>,
+    pub blast_pos: Pos,
     /// Последняя смена стороны, возраст в новом файле (мс) и показанная сторона.
     pub blast_anchor: u32,
     pub blast_age_ms: u32,
@@ -280,9 +281,9 @@ pub struct Input {
     pub right: bool,
     pub fire1: bool,
     pub fire2: bool,
-    /// `1…5` — выбор орудия.
+    /// `1…5` — выбор орудия гнезда корпуса с этим номером.
     pub select: Option<u8>,
-    /// `Shift+1…5` — перенос орудия между группами.
+    /// `Shift+1…5` — перенос орудия этого гнезда между группами.
     pub swap_group: Option<u8>,
     /// `A` — автопилот вкл./выкл.
     pub autopilot: bool,
@@ -290,12 +291,13 @@ pub struct Input {
     pub pause: bool,
     /// Итог разговора Келлера: «добить», «уходит» — даёт сервер вводом владельца.
     pub keller: Option<(bool, bool)>,
-    /// Пересборка орудий игрока после экрана корабля: число, аркадные виды 0…17 по гнёздам и биты второй
-    /// группы — даёт сервер вводом владельца.
-    pub rearm: Option<(u8, [u8; 5], u8)>,
+    /// Пересборка орудий игрока после экрана корабля: число, аркадные виды 0…17 по порядку гнёзд, биты второй
+    /// группы и гнёзда корпуса — даёт сервер вводом владельца.
+    pub rearm: Option<(u8, [u8; 5], u8, [u8; 5])>,
     /// Трюм и захват после того же экрана корабля — от сервера.
     pub hold: Option<crate::pickup::Hold>,
-    /// Бой нескольких игроков: игрок вышел из боя — его корабль убирается, как погибший.
+    /// Бой нескольких игроков: игрок вышел из боя — его корабль убирается, как погибший. Бой партии и с
+    /// одним игроком: корпус разбит кодом на экране корабля — только от сервера.
     pub quit: bool,
     /// Чит-код и режимы партии — даёт сервер.
     pub cheat: Option<Cheat>,
@@ -654,7 +656,10 @@ impl Battle {
         let slots: Vec<Slot> = items
             .iter()
             .enumerate()
-            .map(|(i, &it)| Slot::new(it, player && i >= 3))
+            .map(|(i, &it)| Slot {
+                place: i as u8,
+                ..Slot::new(it, player && i >= 3)
+            })
             .collect();
         let diameter = 64.0;
         let mut o = Obj::new(
@@ -847,7 +852,12 @@ impl Battle {
         if let Some(i) = self.index_of(self.player)
             && let Some(s) = self.objs[i].ship_mut()
         {
-            s.slots = (0..5).map(|k| Slot::new(first + k, k >= 3)).collect();
+            s.slots = (0..5)
+                .map(|k| Slot {
+                    place: k,
+                    ..Slot::new(first + k, k >= 3)
+                })
+                .collect();
             s.last_fired = [(0, 0); 2];
             normalize(s);
         }
@@ -1099,21 +1109,21 @@ impl Battle {
     }
 
     /// Пересборка орудий игрока после экрана корабля: гнёзда — орудия по порядку (аркадные виды 0…17 →
-    /// предметы 50…67), вторая группа — биты `second`; энергия того же орудия (первое
-    /// ещё не взятое гнездо с тем же предметом) сохраняется, если не больше запаса, иначе ноль. Затем приведение выбора
-    /// в порядок.
-    pub fn rearm_player(&mut self, kinds: &[u8], second: u8) {
-        self.rearm_ship(self.player, kinds, second);
+    /// предметы 50…67), вторая группа — биты `second`, гнёзда корпуса — `places`;
+    /// энергия того же орудия (первое ещё не взятое гнездо с тем же предметом) сохраняется, если не больше запаса, иначе
+    /// ноль. Затем приведение выбора в порядок.
+    pub fn rearm_player(&mut self, kinds: &[u8], second: u8, places: &[u8]) {
+        self.rearm_ship(self.player, kinds, second, places);
     }
 
-    fn rearm_ship(&mut self, id: u32, kinds: &[u8], second: u8) {
+    fn rearm_ship(&mut self, id: u32, kinds: &[u8], second: u8, places: &[u8]) {
         let Some(i) = self.index_of(id) else {
             return;
         };
         let Some(s) = self.objs[i].ship_mut() else {
             return;
         };
-        s.slots = refit(std::mem::take(&mut s.slots), kinds, second);
+        s.slots = refit(std::mem::take(&mut s.slots), kinds, second, places);
         normalize(s);
     }
 
@@ -1148,11 +1158,11 @@ impl Battle {
         }
         if let Some(s) = o.ship_mut() {
             // Группы — из орудий: правила «с 4-го гнезда» в партии нет.
-            s.slots = Slot::series(&f.weapons, f.second);
+            s.slots = Slot::series(&f.weapons, f.second, &f.places);
             if s.player {
                 s.cur = [None, None];
                 if let Some(c) = &f.carry {
-                    c.put_on(s, &f.weapons, f.second);
+                    c.put_on(s, &f.weapons, f.second, &f.places);
                 }
                 normalize(s);
             }
@@ -1308,20 +1318,30 @@ impl Battle {
                 }
             }
         }
+        // Корпус разбит на экране корабля: гибель корабля, как в бою.
+        if input.quit
+            && self.multi.is_none()
+            && self.party
+            && let Some(i) = (self.index_of(self.player)).filter(|&i| self.objs[i].hp > 0)
+        {
+            self.objs[i].hp = 0;
+            self.dies(i);
+        }
         for (k, input) in inputs
             .iter()
             .enumerate()
             .skip(1)
             .take(self.pilots.len().saturating_sub(1))
         {
-            if let Some((n, kinds, second)) = input.rearm
+            if let Some((n, kinds, second, places)) = input.rearm
                 && !self.pilots[k].quit
             {
-                self.rearm_ship(self.pilots[k].ship, &kinds[..usize::from(n.min(5))], second);
+                let kinds = &kinds[..usize::from(n.min(5))];
+                self.rearm_ship(self.pilots[k].ship, kinds, second, &places);
             }
         }
-        if let Some((n, kinds, second)) = input.rearm {
-            self.rearm_player(&kinds[..usize::from(n.min(5))], second);
+        if let Some((n, kinds, second, places)) = input.rearm {
+            self.rearm_player(&kinds[..usize::from(n.min(5))], second, &places);
         }
         for (hold, i) in self.field.holds.iter_mut().zip(inputs) {
             if let Some(h) = i.hold {
@@ -1691,19 +1711,7 @@ impl Battle {
     /// Выбор и перенос гнёзд корабля `i` по вводу.
     fn choose_slots(&mut self, i: usize, input: &Input) {
         if let Some(s) = self.objs[i].ship_mut() {
-            if let Some(k) = input.select.and_then(|k| usize::from(k).checked_sub(1))
-                && k < s.slots.len()
-            {
-                let g = usize::from(s.slots[k].group2);
-                s.cur[g] = Some(k);
-                normalize(s);
-            }
-            if let Some(k) = input.swap_group.and_then(|k| usize::from(k).checked_sub(1))
-                && k < s.slots.len()
-            {
-                s.slots[k].group2 = !s.slots[k].group2;
-                normalize(s);
-            }
+            choose(&mut s.slots, &mut s.cur, input.select, input.swap_group);
         }
     }
 
@@ -2551,9 +2559,9 @@ pub struct Carry {
 
 impl Carry {
     /// Корабль при открытии аркады: полная энергия у орудий `kinds`, прошлых выстрелов и бонусов нет.
-    pub fn open(kinds: &[u8], second: u8) -> Carry {
+    pub fn open(kinds: &[u8], second: u8, places: &[u8]) -> Carry {
         let mut c = Carry {
-            slots: Slot::series(kinds, second),
+            slots: Slot::series(kinds, second, places),
             ..Carry::default()
         };
         settle(&c.slots, &mut c.cur);
@@ -2561,25 +2569,36 @@ impl Carry {
     }
 
     /// Экран корабля на карте перелёта закрыт — орудия заново, как в бою ([`Battle::rearm_player`]).
-    pub fn rearm(&mut self, kinds: &[u8], second: u8) {
-        self.slots = refit(std::mem::take(&mut self.slots), kinds, second);
+    pub fn rearm(&mut self, kinds: &[u8], second: u8, places: &[u8]) {
+        self.slots = refit(std::mem::take(&mut self.slots), kinds, second, places);
         settle(&self.slots, &mut self.cur);
+    }
+
+    /// Выбор (`1…5`) и перенос орудия между группами (`Shift+1…5`, щелчок по `F<n>`) на карте перелёта — как в бою.
+    pub fn choose(&mut self, select: Option<u8>, swap_group: Option<u8>) {
+        choose(&mut self.slots, &mut self.cur, select, swap_group);
+    }
+
+    /// Биты второй группы — для записи в сами орудия, как [`Battle::groups`].
+    pub fn groups(&self) -> u8 {
+        let bits = self.slots.iter().take(8).enumerate();
+        bits.fold(0, |m, (i, x)| m | (u8::from(x.group2) << i))
     }
 
     /// Надеть на корабль с орудиями `kinds` и группами `second`. Орудия на карте перелёта сменили — как после экрана
     /// корабля: энергия остаётся только у прежних.
-    fn put_on(&self, s: &mut ShipPart, kinds: &[u8], second: u8) {
+    fn put_on(&self, s: &mut ShipPart, kinds: &[u8], second: u8, places: &[u8]) {
         let same = |a: &[Slot], b: &[Slot]| {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.item == y.item)
         };
         s.slots = if same(&self.slots, &s.slots) {
-            let groups = s.slots.iter().map(|x| x.group2);
+            let groups = s.slots.iter().map(|x| (x.group2, x.place));
             let old = self.slots.iter().cloned();
             old.zip(groups)
-                .map(|(x, group2)| Slot { group2, ..x })
+                .map(|(x, (group2, place))| Slot { group2, place, ..x })
                 .collect()
         } else {
-            refit(self.slots.clone(), kinds, second)
+            refit(self.slots.clone(), kinds, second, places)
         };
         s.cur = self.cur;
         s.last_fired = self.last_fired;
@@ -2590,8 +2609,8 @@ impl Carry {
 }
 
 /// Гнёзда заново по орудиям `kinds`: энергия того же орудия из `old` — прежняя, если не больше запаса, иначе 0.
-fn refit(mut old: Vec<Slot>, kinds: &[u8], second: u8) -> Vec<Slot> {
-    let mut slots = Slot::series(kinds, second);
+fn refit(mut old: Vec<Slot>, kinds: &[u8], second: u8, places: &[u8]) -> Vec<Slot> {
+    let mut slots = Slot::series(kinds, second, places);
     for slot in &mut slots {
         slot.energy = 0;
         if let Some(j) = old.iter().position(|o| o.item == slot.item) {
@@ -2624,6 +2643,24 @@ pub fn turn_view(obs: &mut Pos, input: &Input) {
         obs.course = norm(obs.course - 0.3);
     } else if input.right {
         obs.course = norm(obs.course + 0.3);
+    }
+}
+
+/// Выбор и перенос: номера — гнёзда корпуса 1…5, а не места в списке орудий; в гнезде нет годного орудия —
+/// ничего.
+fn choose(
+    slots: &mut [Slot],
+    cur: &mut [Option<usize>; 2],
+    select: Option<u8>,
+    swap_group: Option<u8>,
+) {
+    if let Some(k) = select.and_then(|n| Slot::at_place(slots, n)) {
+        cur[usize::from(slots[k].group2)] = Some(k);
+        settle(slots, cur);
+    }
+    if let Some(k) = swap_group.and_then(|n| Slot::at_place(slots, n)) {
+        slots[k].group2 = !slots[k].group2;
+        settle(slots, cur);
     }
 }
 

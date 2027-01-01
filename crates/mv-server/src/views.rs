@@ -1429,21 +1429,23 @@ pub fn is_planet_command(c: &Cmd) -> bool {
 pub fn stars_info(w: &World, me: Option<ShipId>) -> Vec<StarInfo> {
     // Отношения планет к игроку — одним видом мира на все звёзды.
     let rel = me.map(|m| w.planet_relations_to(m)).unwrap_or_default();
+    let here = (me.and_then(|m| w.ships.get(&m)).filter(|s| !s.hyper)).map(|s| s.star);
     w.stars
         .values()
         .map(|s| {
             let constellation = s.ai.constellation;
             StarInfo {
                 id: s.id,
-                map_radius: (w.map_diameter(s) * 0.5) as f32,
+                map_radius: (w.kept_diameter(s) * 0.5) as f32,
                 name: s.name.clone(),
                 x: s.x as f32,
                 y: s.y as f32,
                 graph: s.graph.clone(),
                 seed: s.seed,
                 constellation,
-                // Открыта на карте игрока.
-                visible: w.sector_open_for(me, constellation),
+                // Открыта на карте игрока. Своя звезда видна и в
+                // закрытом секторе: туда попадают воскрешением, и без неё на карте не понять, где ты.
+                visible: w.sector_open_for(me, constellation) || here == Some(s.id),
                 owners: star_owners(w, s.id),
                 faction: s.ai.faction,
                 faction_name: s.ai.faction_name.clone(),
@@ -1663,13 +1665,16 @@ pub fn players_info(
 
 /// Корабли для клиента до расчёта дня — в звёздах `stars`: корпус на начало показанного дня и сведения о тех, кто
 /// за день погибнет и уйдёт из мира.
-pub fn ships_before(w: &World, stars: &[StarId]) -> BTreeMap<ShipId, ShipInfo> {
+pub fn ships_before(w: &World, stars: &[StarId]) -> ShipsBefore {
     w.ships
         .values()
         .filter(|s| stars.contains(&s.star))
-        .map(|s| (s.id, ship_info(w, s)))
+        .map(|s| (s.id, (s.star, s.list_pos, ship_info(w, s))))
         .collect()
 }
+
+/// См. [`ships_before`]: звезда, место в её списке, сведения.
+pub type ShipsBefore = BTreeMap<ShipId, (StarId, u32, ShipInfo)>;
 
 fn still_track(x: &Ship) -> ShipTrack {
     ShipTrack {
@@ -1716,6 +1721,8 @@ fn ship_info(w: &World, x: &Ship) -> ShipInfo {
         film_card: None,
         side_color: w.ship_side_color(x.id),
         pilot_race: x.player.map(|_| x.race),
+        script_look: x.look.script_chameleon,
+        newcomer: false,
     }
 }
 
@@ -1778,8 +1785,8 @@ pub(crate) fn mark_items(w: &World, me: ShipId, gear: &[GearItem], items: &mut [
     }
 }
 
-/// Карточки плёнки: корабль и его карточка.
-pub type FilmCards = Vec<(ShipId, Option<mv_proto::ShipCard>)>;
+/// Карточки плёнки: чья звезда, корабли и их карточки.
+pub type FilmCards = (StarId, Vec<(ShipId, Option<mv_proto::ShipCard>)>);
 
 /// Карточки кораблей звезды `star` на плёнке суток — по миру до их расчёта:
 /// весь её список, и те, кто ещё в гипере, — за сутки они могут прилететь.
@@ -1789,16 +1796,20 @@ pub fn film_cards(w: &World, me: ShipId, star: StarId) -> FilmCards {
         .map(|s| s.id)
         .collect();
     let cards = w.film_cards(me, &ids);
-    ids.into_iter()
+    let list = ids
+        .into_iter()
         .zip(cards.into_iter().map(|c| c.map(card_proto)))
-        .collect()
+        .collect();
+    (star, list)
 }
 
-/// Вписать в вид звезды карточки плёнки там, где они не те же, что на конец суток.
-pub fn add_film_cards(view: &mut StarView, cards: &[(ShipId, Option<mv_proto::ShipCard>)]) {
+/// Вписать в вид звезды карточки плёнки там, где они не те же, что на конец суток. Кого в начале суток в звезде не было,
+/// у того на их плёнке карточки нет; сняты они в другой звезде — о здешних неизвестно.
+pub fn add_film_cards(view: &mut StarView, (star, cards): &FilmCards) {
     for s in &mut view.ships {
-        if let Some((_, c)) = cards.iter().find(|(id, _)| *id == s.id) {
-            s.film_card = c.clone().filter(|_| *c != s.card);
+        match cards.iter().find(|(id, _)| *id == s.id) {
+            Some((_, c)) => s.film_card = c.clone().filter(|_| *c != s.card),
+            None => s.newcomer = *star == view.id,
         }
     }
 }
@@ -1924,13 +1935,18 @@ pub fn star_view(
     w: &World,
     star: StarId,
     extra: impl IntoIterator<Item = ShipId>,
-    before: &BTreeMap<ShipId, ShipInfo>,
+    before: &ShipsBefore,
 ) -> StarView {
     let s = &w.stars[&star];
     let bounds = w.price_bounds();
     let mut ids: Vec<ShipId> = w.ships_in_star(star).map(|x| x.id).collect();
     ids.extend(extra);
-    ids.sort_unstable();
+    // Порядок списка звезды: по нему корабли встают на сцену и ищутся под мышью. У кого он был в
+    // начале суток — место тогдашнее (погибшие и улетевшие его хранят), прочие — за ними.
+    ids.sort_unstable_by_key(|&id| match before.get(&id) {
+        Some(&(at, pos, _)) if at == star => (false, pos, id),
+        _ => (true, w.ships.get(&id).map_or(u32::MAX, |x| x.list_pos), id),
+    });
     ids.dedup();
     StarView {
         partners: Vec::new(),
@@ -1965,7 +1981,7 @@ pub fn star_view(
         ships: ids
             .iter()
             .filter_map(|id| {
-                let old = before.get(id);
+                let old = before.get(id).map(|x| &x.2);
                 let Some(x) = w.ships.get(id) else {
                     return old.cloned();
                 };

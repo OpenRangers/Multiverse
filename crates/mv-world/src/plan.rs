@@ -122,12 +122,16 @@ enum Goal {
 }
 
 impl Goal {
-    fn reached(&self, tail: Pt) -> Option<End> {
+    /// Доводит ли путь `nodes` от места `me` приказ до конца. Стыковка — только с непустым путём.
+    fn reached(&self, me: Pt, nodes: &[Node]) -> Option<End> {
+        let tail = nodes.last().map_or(me, Node::pt);
         match *self {
             Goal::Planet { id, at, radius } => {
                 (dist2(tail, at) <= radius * radius + 1.0).then_some(End::Land(id))
             }
-            Goal::Dock { id, at } => (dist(tail, at) < 1e-6).then_some(End::Dock(id)),
+            Goal::Dock { id, at } => {
+                (!nodes.is_empty() && dist(tail, at) < 1e-6).then_some(End::Dock(id))
+            }
             Goal::Gone => None,
         }
     }
@@ -166,18 +170,43 @@ impl World {
     }
 
     /// Диаметр карты звезды: `2 · round(радиус орбиты последней планеты + её размер + 800)`, без планет —
-    /// `2 · (радиус системы + 800)`. Размер, а не радиус рисунка: у обычных планет они равны,
-    /// у планет ExpPlanets — нет.
+    /// `2 · (радиус системы + 800)`. «Последняя» — по списку звезды, а не самая дальняя. Размер, а не радиус рисунка: у обычных планет они равны, у
+    /// планет ExpPlanets — нет.
+    ///
+    /// Счёт заново — прыжок (уход, приход, сутки пути), свободный полёт, патруль у края, сбор группы, радар. Астероиды,
+    /// новые дыры, следование, оценка флагмана, места и орбиты скрипта и образы фона берут [`World::kept_diameter`].
     pub fn map_diameter(&self, star: &Star) -> f64 {
         let routes = &self.rules.balance.routes;
-        let last = star
-            .planets
-            .iter()
-            .filter_map(|p| self.planets.get(p))
-            .max_by(|a, b| a.orbit_r.total_cmp(&b.orbit_r));
+        let last = (star.planets.iter().rev()).find_map(|p| self.planets.get(p));
         match last {
             Some(p) => 2.0 * (p.orbit_r + f64::from(p.size) + routes.margin).round_ties_even(),
             None => 2.0 * (star.sys_radius + routes.margin),
+        }
+    }
+
+    /// Диаметр карты, запомненный у звезды: каким
+    /// он был при создании галактики или при загрузке сохранения. Отличается от [`World::map_diameter`], только если
+    /// скрипт мода с тех пор сменил планеты звезды.
+    pub fn kept_diameter(&self, star: &Star) -> f64 {
+        star.map_kept.unwrap_or_else(|| self.map_diameter(star))
+    }
+
+    /// Скрипт сейчас добавит звезде планету или сменит её орбиту либо размер: запомнить прежний диаметр карты, если он
+    /// ещё не запомнен ([`World::kept_diameter`]).
+    pub(crate) fn keep_diameter(&mut self, star: StarId) {
+        let Some(z) = self.stars.get(&star).filter(|z| z.map_kept.is_none()) else {
+            return;
+        };
+        let d = self.map_diameter(z);
+        if let Some(z) = self.stars.get_mut(&star) {
+            z.map_kept = Some(d);
+        }
+    }
+
+    /// То же для звезды планеты `id`.
+    pub(crate) fn keep_diameter_of(&mut self, id: PlanetId) {
+        if let Some(star) = self.planets.get(&id).map(|p| p.star) {
+            self.keep_diameter(star);
         }
     }
 
@@ -253,11 +282,11 @@ impl World {
                 }
                 return Some(self.plan_takeoff(s, ctx));
             }
-            // Стоит; пристыкованный виден на месте станции, севший на планету — нет.
+            // Стоит; пристыкованный — на месте хозяина ([`World::berth`]), севший на планету не виден.
             return s.planet.is_none().then(|| {
                 let mut plan = Plan::new(s);
-                if let Some(station) = s.docked.and_then(|id| self.ships.get(&id)) {
-                    (plan.start.x, plan.start.y) = (station.x, station.y);
+                if let Some(at) = self.berth(s) {
+                    (plan.start.x, plan.start.y) = at;
                 }
                 plan
             });
@@ -286,6 +315,25 @@ impl World {
             OrderKind::Hole => self.plan_hole(s, ctx, plan),
             // Следование — отдельным проходом (`plan_follow`), телепорт — `plan_teleport`.
             _ => plan,
+        })
+    }
+
+    /// Место хозяина, куда пристыкованный встаёт в свои сутки: рейнджер,
+    /// пират и обычный военный — у станции, флагман и игрок — у любого хозяина; хозяин на планете — место планеты.
+    /// `None` — корабль остаётся в последнем узле пути стыковки до взлёта: транспорт, доминатор, дрон и NPC под
+    /// управлением скрипта.
+    fn berth(&self, s: &Ship) -> Option<Pt> {
+        use crate::ai::view::{LABEL_MILITARY, LABEL_PIRATE, LABEL_RANGER, View};
+        let host = self.ships.get(&s.docked?)?;
+        let moves = self.is_player_ship(s)
+            || s.human
+            || ((s.is_military_flagship()
+                || (matches!(s.look.label, LABEL_RANGER | LABEL_PIRATE | LABEL_MILITARY)
+                    && host.is_station()))
+                && !crate::ai::stay::under_script(&View::light(self), s));
+        moves.then(|| {
+            (host.planet.and_then(|p| self.planets.get(&p)))
+                .map_or((host.x, host.y), |p| p.pos_at(0.0))
         })
     }
 
@@ -330,11 +378,15 @@ impl World {
 
     /// Путь к точке с обходом звезды и растяжением звезды игрока, затем привязка конца.
     fn path_to_stretched(&self, s: &Ship, ctx: &Ctx, d: Pt) -> Vec<Node> {
-        let mut p = Path::new((s.x, s.y), s.angle, self.motion(s, ctx));
-        p.around(d, ctx.star.safe_radius);
+        self.path_of(Path::new((s.x, s.y), s.angle, self.motion(s, ctx)), ctx, d)
+    }
+
+    /// Путь приказа `p` к `d` в этих сутках звезды.
+    fn path_of(&self, mut p: Path, ctx: &Ctx, d: Pt) -> Vec<Node> {
         if self.stretch_here(ctx) {
-            p.stretch();
-            p.attach(d);
+            p.around_stretched(d, ctx.star.safe_radius);
+        } else {
+            p.around(d, ctx.star.safe_radius);
         }
         p.nodes
     }
@@ -442,14 +494,7 @@ impl World {
             };
         } else {
             let tid = s.order.obj & !OBJ_SHIP_BIT;
-            let here = |t: &Ship| {
-                t.star == ctx.star.id
-                    && (!t.hyper || (t.id == self.ai.bosses[2] && self.terron_phase() == 2))
-                    && !(t.order.kind == OrderKind::Teleport
-                        && t.order.obj != ctx.star.id
-                        && t.planet.is_none()
-                        && t.docked.is_none())
-            };
+            let here = |t: &Ship| self.takes_docking(t, ctx.star.id);
             // Под замком скрипта приказ остаётся: корабль летит по координатам ушедшего (там же), но не садится.
             let Some(t) = (self.ships.get(&tid))
                 .filter(|t| t.id != s.id && (here(t) || s.ai.script_absolute != 0))
@@ -479,14 +524,14 @@ impl World {
             };
         }
         let nodes = self.path_to_stretched(s, ctx, target);
-        let tail = nodes.last().map_or(me, Node::pt);
         let end = (nodes.len() <= ctx.steps + 1)
-            .then(|| goal.reached(tail))
+            .then(|| goal.reached(me, &nodes))
             .flatten();
         let len = nodes.len();
         plan = plan.with_nodes(nodes, ctx.steps);
         if let Some(e) = end {
-            // Садится на шаге, после которого остаётся не более одного узла: положение — предпоследний узел.
+            // Садится на шаге, после которого остаётся не более одного узла: положение — предпоследний узел. Пустой путь —
+            // только у посадки: садится на месте на первом шаге, узлов у плёнки нет.
             plan.stop = if len >= 2 { len - 1 } else { len };
             plan.end = e;
             // Точка приказа — та же, что в пути: у игрока — смещение щелчка.
@@ -496,12 +541,49 @@ impl World {
                 obj: 0,
                 ..s.order
             };
-            // Пустой путь: садится на месте на первом шаге, узлов у плёнки нет.
-            if len == 0 {
-                plan.stop = 0;
-            }
         }
         plan
+    }
+
+    fn takes_docking(&self, t: &Ship, star: StarId) -> bool {
+        t.star == star
+            && (!t.hyper || (t.id == self.ai.bosses[2] && self.terron_phase() == 2))
+            && !(t.order.kind == OrderKind::Teleport
+                && t.order.obj != star
+                && t.planet.is_none()
+                && t.docked.is_none())
+    }
+
+    /// Корабль уже стоит ровно в точке стыковки — подбор накануне отменил её: точка
+    /// приказа := две `−5…5` системного генератора (сперва `x`), и путь суток строится к ней. Выпали (0, 0) — путь пуст, ещё
+    /// сутки ожидания. `ids` — корабли звезды.
+    pub(crate) fn dock_points(&mut self, ids: &[ShipId]) {
+        let mut on_spot: Vec<ShipId> = (ids.iter().copied())
+            .filter(|id| {
+                let Some(s) = self.ships.get(id).filter(|s| {
+                    s.order.kind == OrderKind::Land
+                        && s.order.obj & OBJ_SHIP_BIT != 0
+                        && crate::targets::in_space(s)
+                        && s.speed > 0.0
+                }) else {
+                    return false;
+                };
+                (self.ships.get(&(s.order.obj & !OBJ_SHIP_BIT))).is_some_and(|t| {
+                    t.id != s.id
+                        && self.takes_docking(t, s.star)
+                        && dist((s.x, s.y), (t.x, t.y)) <= self.rules.balance.routes.base_far
+                        && same_point((s.x, s.y), (t.x + s.order.x, t.y + s.order.y))
+                })
+            })
+            .collect();
+        on_spot.sort_by_key(|id| (self.ships[id].list_pos, *id));
+        for id in on_spot {
+            let r = self.rules.balance.routes.dock_shift;
+            let at = (self.sys_ri(-r, r), self.sys_ri(-r, r));
+            if let Some(s) = self.ships.get_mut(&id) {
+                (s.order.x, s.order.y) = (f64::from(at.0), f64::from(at.1));
+            }
+        }
     }
 
     /// Выбрать для взлёта точку и курс при выдаче приказа: `(положение, курс, точка)`.
@@ -516,8 +598,7 @@ impl World {
             let mut res = None;
             for j in 0..=routes.exit_tries {
                 let a = rnd(z.wrapping_mul(j + 1), 0, 360);
-                let o = polar(f64::from(a), routes.takeoff);
-                let d = ((pp.0 + o.0).trunc(), (pp.1 + o.1).trunc());
+                let d = launch_point(pp, a, routes.takeoff);
                 let (dx, dy) = (d.0 - pp.0, d.1 - pp.1);
                 let base = if t % 2 == 1 {
                     (-dy).atan2(-dx)
@@ -543,13 +624,14 @@ impl World {
             res
         } else {
             let st = self.ships.get(&s.docked?)?;
-            let pp = (st.x, st.y);
+            // Станция сама на планете — место планеты.
+            let pp = (st.planet.and_then(|p| self.planets.get(&p)))
+                .map_or((st.x, st.y), |p| p.pos_at(0.0));
             let a = rnd(st.seed.wrapping_add(s.seed).wrapping_mul(t), 0, 360);
-            let o = polar(f64::from(a), routes.takeoff);
-            let d = ((pp.0 + o.0).trunc(), (pp.1 + o.1).trunc());
-            let (dx, dy) = (d.0 - pp.0, d.1 - pp.1);
-            let h = norm360(
-                deg((-dx).atan2(dy))
+            let d = launch_point(pp, a, routes.takeoff);
+            // Обратное направлению на точку — в 24 битах: при сдвиге 0 цель ровно позади.
+            let h = norm24(
+                dir24(d, pp)
                     + f64::from(rnd(
                         st.seed
                             .wrapping_add(s.seed)
@@ -573,13 +655,8 @@ impl World {
         }
         let d = (s.order.x, s.order.y);
         let mv = self.motion(s, ctx).halved();
-        let mut p = Path::new((s.x, s.y), s.angle, mv);
-        p.around(d, ctx.star.safe_radius);
-        if self.stretch_here(ctx) {
-            p.stretch();
-            p.attach(d);
-        }
-        let mut plan = plan.with_nodes(p.nodes, ctx.steps);
+        let nodes = self.path_of(Path::new((s.x, s.y), s.angle, mv), ctx, d);
+        let mut plan = plan.with_nodes(nodes, ctx.steps);
         plan.end = End::TakeOff;
         plan.order.kind = OrderKind::None;
         plan
@@ -714,7 +791,8 @@ impl World {
     pub(crate) fn fuel_holds_departures(&self, ctx: &Ctx, plans: &mut BTreeMap<ShipId, Plan>) {
         for (id, p) in plans.iter_mut() {
             let s = &self.ships[id];
-            if matches!(p.end, End::Clear) || !self.fuel_short(s) {
+            // Под замком скрипта приказ остаётся: корабль уходит в гипер без нужного топлива.
+            if matches!(p.end, End::Clear) || s.ai.script_absolute != 0 || !self.fuel_short(s) {
                 continue;
             }
             let at = match p.end {
@@ -810,10 +888,10 @@ impl World {
                 0,
                 360,
             );
-            let o = polar(f64::from(a), routes.takeoff);
-            let d = ((pt.0 + o.0).trunc(), (pt.1 + o.1).trunc());
-            let h = norm360(
-                deg((-(d.0 - pt.0)).atan2(d.1 - pt.1))
+            let d = launch_point(pt, a, routes.takeoff);
+            // В 24 битах, как у взлёта со станции.
+            let h = norm24(
+                dir24(d, pt)
                     + f64::from(rnd(
                         (star.seed as u32)
                             .wrapping_add(t)
@@ -825,19 +903,14 @@ impl World {
             );
             let mut mv = self.motion(s, ctx).halved();
             mv.max_nodes = 1000;
-            let mut p = Path::new(pt, h, mv);
-            p.around(d, star.safe_radius);
-            if self.stretch_here(ctx) {
-                p.stretch();
-                p.attach(d);
-            }
-            let tail = p.nodes.last().map_or(pt, Node::pt);
+            let nodes = self.path_of(Path::new(pt, h, mv), ctx, d);
+            let tail = nodes.last().map_or(pt, Node::pt);
             plan.start = Node {
                 x: pt.0,
                 y: pt.1,
                 h,
             };
-            plan = plan.with_nodes(p.nodes, ctx.steps);
+            plan = plan.with_nodes(nodes, ctx.steps);
             plan.end = End::HoleExit;
             plan.order = Order {
                 kind: OrderKind::None,
@@ -868,14 +941,17 @@ impl World {
         }
         let diam = self.map_diameter(star);
         let sum = (star.seed as u32).wrapping_add(s.seed);
-        let spread = f64::from(abs_signed(sum) % routes.entry_span) - routes.entry_offset;
+        // Точка и курс — в 24 битах.
+        let turned = |h: f64| {
+            norm24(r24(h + f64::from(abs_signed(sum) % routes.entry_span)) - routes.entry_offset)
+        };
         // Похищенный: угол — направление на звезду ухода ±5°, а не курс.
         let taken = (self.stars.get(&s.from_star).filter(|_| s.ai.kidnapped))
-            .map(|from| norm360(dir((star.x, star.y), (from.x, from.y)) + spread));
+            .map(|from| turned(dir24((star.x, star.y), (from.x, from.y))));
         // Край карты со стороны, противоположной углу: обычный прыжок приходит со стороны звезды ухода, похищенный без
         // базы — с обратной.
-        let mut pos = polar(taken.unwrap_or(s.angle + spread), -diam / 2.0);
-        let mut h = dir(pos, (0.0, 0.0));
+        let mut pos = arrival_point(taken.unwrap_or_else(|| turned(s.angle)), -diam / 2.0);
+        let mut h = dir24(pos, (0.0, 0.0));
         // База `CB` в обычном космосе этой звезды: место — её точка, курс — угол с обратным знаком.
         if let Some(a) = taken
             && let Some(b) = self.ships.get(&star.ai.dominion).filter(|b| {
@@ -965,11 +1041,12 @@ impl World {
             target: ShipId,
             r: f64,
             eff0: bool,
+            direct: bool,
             offset: Pt,
             v: Pt,
         }
         let t = ctx.day;
-        let half = self.map_diameter(ctx.star) / 2.0;
+        let half = self.kept_diameter(ctx.star) / 2.0;
         let mut out = Vec::new();
         let mut fs: Vec<F> = Vec::new();
         for &id in ids {
@@ -984,8 +1061,9 @@ impl World {
             // Под замком скрипта уход цели следования не снимает: дальше — по её координатам в новой звезде.
             // Снимает только её гибель.
             let locked = s.ai.script_absolute != 0;
-            let target =
-                (self.ships.get(&s.order.obj)).filter(|x| locked || (x.id != s.id && here(x)));
+            // Цель — он сам: правило то же, и корабль
+            // летит по прямой под углом личного смещения.
+            let target = (self.ships.get(&s.order.obj)).filter(|x| locked || here(x));
             // Нулевая скорость приказ под замком скрипта не снимает.
             if locked && target.is_some_and(|x| s.speed <= 0.0 || x.id == s.id) {
                 out.push((id, plan));
@@ -1012,13 +1090,15 @@ impl World {
             if my_r > half && tg.x.hypot(tg.y) > my_r {
                 eff = 0;
             }
-            // Дрон с «следовать» за хозяином — ровно в точку хозяина, без смещения.
-            let exact =
-                s.ai.drone
-                    .as_ref()
-                    .is_some_and(|d| d.follow && d.master == tg.id);
-            let (r, eff) = if exact { (0.0, 0) } else { (r, eff) };
-            let offset = if eff == 0 {
+            // Дрон с «следовать» за хозяином — ровно в точку хозяина, без смещения; хозяин — в этой звезде и не в гипере.
+            let back = self.drone_returns(s);
+            let eff = if back && s.ai.drone.as_ref().is_some_and(|d| d.master == tg.id) {
+                0
+            } else {
+                eff
+            };
+            let direct = back && eff == 0;
+            let offset = if eff == 0 && !direct {
                 let prod = (s.seed as i32)
                     .wrapping_mul(tg.seed as i32)
                     .wrapping_mul(t as i32);
@@ -1032,20 +1112,28 @@ impl World {
                 target: tg.id,
                 r,
                 eff0: eff == 0,
+                direct,
                 offset,
                 v: (s.x, s.y),
             });
         }
-        // Конец пути цели в этот день: путь из плана, иначе положение (на планете — планеты, у станции — станции).
+        // Конец пути цели в этот день: путь из плана, иначе положение (на планете — планеты на долю суток `t`, у станции —
+        // станции).
         let plans_now = &*plans;
-        let rest = |tid: ShipId| -> Pt {
+        let rest = |tid: ShipId, t: f64| -> Pt {
+            let x = &self.ships[&tid];
+            // Пристыкованная без приказа — место хозяина, где бы ни стояла сама.
+            if x.order.kind == OrderKind::None
+                && let Some(h) = x.docked.and_then(|h| self.ships.get(&h))
+            {
+                return (h.x, h.y);
+            }
             if let Some(p) = plans_now.get(&tid) {
                 // Следующий идёт к концу построенного пути цели, даже если цель по дороге остановится.
                 return p.nodes.last().map_or(p.start.pt(), Node::pt);
             }
-            let x = &self.ships[&tid];
             match x.planet.and_then(|p| self.planets.get(&p)) {
-                Some(pl) => pl.pos_at(0.0),
+                Some(pl) => pl.pos_at(t),
                 None => (x.x, x.y),
             }
         };
@@ -1065,7 +1153,12 @@ impl World {
                 let fixed = if laden {
                     (t.x, t.y)
                 } else if k.is_none() {
-                    rest(f.target)
+                    // К севшему хозяину возвращающийся дрон идёт в место планеты на конец суток.
+                    let master = (self.ships[&f.id].ai.drone.as_ref()).map(|d| d.master);
+                    rest(
+                        f.target,
+                        f64::from(f.direct && master == Some(f.target) && parked),
+                    )
                 } else {
                     (0.0, 0.0)
                 };
@@ -1075,6 +1168,7 @@ impl World {
         for _ in 0..ctx.steps {
             for i in 0..fs.len() {
                 let (r, eff0, offset) = (fs[i].r, fs[i].eff0, fs[i].offset);
+                let direct = fs[i].direct;
                 let (leader, laden, fixed, s) = targets[i];
                 let lead_v = leader.map(|k| fs[k].v);
                 let tp = lead_v.filter(|_| !laden).unwrap_or(fixed);
@@ -1084,8 +1178,12 @@ impl World {
                     tp
                 };
                 let v = fs[i].v;
-                let r24 = crate::path::r24;
                 let q = (r24(q.0), r24(q.1));
+                // Возвращающийся дрон: без предела шага и поворота у края.
+                if direct {
+                    fs[i].v = q;
+                    continue;
+                }
                 let (ex, ey) = (r24(q.0 - v.0), r24(q.1 - v.1));
                 let d = r24(r24(r24(ex * ex) + r24(ey * ey)).sqrt());
                 let s = r24(s);
@@ -1419,6 +1517,19 @@ impl World {
                 End::JumpArrive if !flight_done(s, ctx, p, (p.order.x, p.order.y)) => {
                     p.order.kind = OrderKind::Fly;
                 }
+                // Посадка у самого края планеты ([`World::may_tangle`]): обрезанный путь до неё не доводит.
+                End::Land(id) => {
+                    let sits = self.planets.get(&id).is_some_and(|pl| {
+                        let rg = self.graph_radius(pl);
+                        dist2(recs[i].end, pl.pos_at(1.0)) <= rg * rg + 1.0
+                    });
+                    if sits {
+                        let len = p.nodes.len();
+                        p.stop = if len >= 2 { len - 1 } else { len };
+                    } else {
+                        (p.end, p.order) = (End::Move, s.order);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1434,17 +1545,29 @@ impl World {
             // Пришедшие в эти сутки — уже в обычном космосе и без приказа; у потерявших приказ нет и «абсолютного».
             End::JumpArrive | End::HoleExit | End::TeleportIn | End::Clear => {}
             End::Move | End::Arrived if !s.ai.absolute => {}
+            // Приказ доводит до конца только непустой путь с концом строго внутри планеты; у самой посадки допуск +1.
+            End::Land(id)
+                if !s.ai.absolute
+                    && self.planets.get(&id).is_some_and(|pl| {
+                        let rg = self.graph_radius(pl);
+                        (p.nodes.last()).is_none_or(|n| dist2(n.pt(), pl.pos_at(1.0)) >= rg * rg)
+                    }) => {}
             _ => return false,
         }
         if self.terron_id() == Some(s.id) {
             return false;
         }
-        !s.ai.drone.as_ref().is_some_and(|d| {
-            d.follow
-                && self.ships.get(&d.master).is_some_and(|m| {
-                    m.star == s.star && !m.hyper && dist((s.x, s.y), (m.x, m.y)) < s.speed
-                })
-        })
+        !(self.drone_returns(s)
+            && (s.ai.drone.as_ref().and_then(|d| self.ships.get(&d.master)))
+                .is_some_and(|m| dist((s.x, s.y), (m.x, m.y)) < s.speed))
+    }
+
+    /// Дрон, который возвращается к хозяину: «следовать за хозяином» стоит, хозяин есть, он в этой
+    /// звезде и не в гипере.
+    fn drone_returns(&self, s: &Ship) -> bool {
+        (s.ai.drone.as_ref().filter(|d| d.follow))
+            .and_then(|d| self.ships.get(&d.master))
+            .is_some_and(|m| m.star == s.star && !m.hyper)
     }
 
     /// Уход целей следования в течение суток — после растаскивания: до ухода цели ведомый идёт
@@ -1491,7 +1614,6 @@ impl World {
         let before = (s.list_pos, s.id) < (tg.list_pos, tg.id);
         let walked = if before { k } else { k.saturating_sub(1) };
         plan.before_left = Some((plan.stop, plan.order));
-        plan.stop = plan.stop.min(walked);
         if jumps
             && (self.dominator_jumps_after(s, tg, dest, ctx)
                 || self.pirate_jumps_after(s, tg, dest, ctx))
@@ -1511,6 +1633,7 @@ impl World {
             plan.end = End::Move;
             plan.absolute = Some(true);
         } else {
+            plan.stop = plan.stop.min(walked);
             // Состояние (режим слежения) остаётся.
             plan.order.kind = OrderKind::None;
             plan.order.obj = 0;

@@ -18,7 +18,7 @@ fn nozzle(g: &ShipGfx, size: f32, s: Pose, p: Point) -> Point {
     (s.x + x * cos - y * sin, s.y + x * sin + y * cos)
 }
 
-/// Возраст частиц и их рождение: раз в 20 мс (в аркаде рождение — раз в 10).
+/// Возраст частиц и их рождение: раз в 20 мс.
 const TICK: u64 = 20;
 /// Частица живёт 10 шагов — дальше догонять нечего.
 const LIFE: u64 = 10 * TICK;
@@ -39,10 +39,23 @@ struct Clock {
     /// Сроки следующих срабатываний «возраст» и «рождение».
     age: u64,
     birth: u64,
-    /// Место корабля при прошлом рождении.
-    prev: Point,
-    /// Прошлый кадр показа: мс, место корабля и точки сопел.
-    shown: (u64, Point, Vec<Point>),
+    /// Прошлый кадр показа: мс и точки сопел.
+    shown: (u64, Vec<Point>),
+}
+
+/// Сопло `i` в точке `p` рождает частицу: последняя его частица исчезла или лежит не здесь. У стоящего корабля поэтому
+/// всегда ровно одна — кадры 0…9 по кругу.
+fn born(particles: &[Particle], i: usize, p: Point) -> bool {
+    let last = particles.iter().rev().find(|(j, _, _)| *j == i);
+    last.is_none_or(|(_, _, q)| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) >= 0.001)
+}
+
+/// Кадр каждой частицы +1; десятый — последний.
+fn grow_old(particles: &mut Vec<Particle>) {
+    particles.retain_mut(|(_, frame, _)| {
+        *frame += 1;
+        *frame < 10
+    });
 }
 
 fn between(a: Point, b: Point, t: f32) -> Point {
@@ -53,23 +66,14 @@ fn between(a: Point, b: Point, t: f32) -> Point {
 }
 
 impl Trail {
-    pub(crate) fn update(
-        &mut self,
-        now: u64,
-        pos: Point,
-        visible: bool,
-        arcade: bool,
-        points: impl Iterator<Item = Point>,
-    ) {
+    pub(crate) fn update(&mut self, now: u64, visible: bool, points: impl Iterator<Item = Point>) {
         let points: Vec<Point> = points.collect();
-        let step = if arcade { TICK / 2 } else { TICK };
         let Some(c) = self.clock.as_mut().filter(|c| now >= c.shown.0) else {
             self.particles.clear();
             self.clock = Some(Clock {
                 age: now + TICK,
-                birth: now + step,
-                prev: pos,
-                shown: (now, pos, points),
+                birth: now + TICK,
+                shown: (now, points),
             });
             return;
         };
@@ -80,8 +84,8 @@ impl Trail {
             c.birth += skip;
             self.particles.clear();
         }
-        let (from, at, old) = std::mem::replace(&mut c.shown, (now, pos, points));
-        let new = &c.shown.2;
+        let (from, old) = std::mem::replace(&mut c.shown, (now, points));
+        let new = &c.shown.1;
         // Между показами дольше жизни частицы путь неизвестен — точка нынешняя.
         let whole = now - from <= LIFE && old.len() == new.len();
         loop {
@@ -91,40 +95,96 @@ impl Trail {
             }
             if c.age == t {
                 c.age += TICK;
-                self.particles.retain_mut(|(_, frame, _)| {
-                    *frame += 1;
-                    *frame < 10
-                });
+                grow_old(&mut self.particles);
             }
             if c.birth != t {
                 continue;
             }
-            c.birth += step;
+            c.birth += TICK;
             let k = if whole && now > from {
                 (t.saturating_sub(from)) as f32 / (now - from) as f32
             } else {
                 1.
             };
-            let here = between(at, pos, k);
-            let moved = here != c.prev;
-            c.prev = here;
-            if !visible || !moved {
+            if !visible {
                 continue;
             }
             for (i, &p) in new.iter().enumerate() {
                 let p = if whole { between(old[i], p, k) } else { p };
-                if let Some((_, _, q)) = self.particles.iter().rev().find(|(j, _, _)| *j == i)
-                    && (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2) < 0.001
-                {
-                    continue;
+                if born(&self.particles, i, p) {
+                    self.particles.push((i, 0, p));
                 }
-                self.particles.push((i, 0, p));
             }
         }
     }
 }
 
-type Particle = (usize, u32, Point);
+pub(crate) type Particle = (usize, u32, Point);
+
+/// Шлейф аркады и карты перелёта: по тактам боя или хода, точки — экранные. Камера
+/// держит корабль почти на месте, поэтому след делает сдвиг живых частиц назад на каждом такте.
+#[derive(Default)]
+pub(crate) struct TickTrail {
+    pub particles: Vec<Particle>,
+    /// Точки сопел на прошлом показе.
+    shown: Vec<Point>,
+    /// Прошлый показ: часы картинок и номер такта боя, мс.
+    at: Option<(u32, u32, u64)>,
+}
+
+impl TickTrail {
+    /// Такт: возраст, сдвиг живых на `back`, затем рождение в точках `points` (`emit` — тяга не 0).
+    pub(crate) fn step(&mut self, back: Point, emit: bool, points: &[Point]) {
+        grow_old(&mut self.particles);
+        for (_, _, p) in &mut self.particles {
+            *p = (p.0 + back.0, p.1 + back.1);
+        }
+        for (i, &p) in points.iter().enumerate() {
+            if emit && born(&self.particles, i, p) {
+                self.particles.push((i, 0, p));
+            }
+        }
+    }
+
+    /// Такты с прошлого показа: `clock` — часы картинок (идут и на паузе), `tick` — такт боя (сдвиг — только с ним),
+    /// `now` — мс: часы встали (камера едет к Келлеру, разговор) — частицы всё равно доживают своё. Точка сопла между
+    /// показами — по прямой; `back` — сдвиг одного такта.
+    pub(crate) fn show(
+        &mut self,
+        (clock, tick, now): (u32, u32, u64),
+        emit: bool,
+        points: Vec<Point>,
+        mut back: impl FnMut() -> Point,
+    ) {
+        let (c0, t0, ms) = self.at.unwrap_or((clock, tick, now));
+        let moved = tick.saturating_sub(t0).min(10);
+        let mut steps = clock.saturating_sub(c0).min(10);
+        let still = now.saturating_sub(ms);
+        if self.at.is_none() || steps > 0 {
+            self.at = Some((clock, tick, now));
+        } else if still >= 3 * TICK {
+            steps = (still / TICK).min(10) as u32;
+            self.at = Some((clock, tick, now));
+        }
+        if steps == 0 {
+            return;
+        }
+        let old = std::mem::replace(&mut self.shown, points);
+        for i in 1..=steps {
+            let k = i as f32 / steps as f32;
+            let at: Vec<Point> = (self.shown.iter().enumerate())
+                .map(|(n, &p)| old.get(n).map_or(p, |&q| between(q, p, k)))
+                .collect();
+            let shift = if steps - i < moved { back() } else { (0., 0.) };
+            self.step(shift, emit, &at);
+        }
+    }
+}
+
+/// Сдвиг живых частиц назад на `d` от экранного направления `rot` (радианы, 0 — вверх).
+pub(crate) fn back(rot: f32, d: f32) -> Point {
+    (-d * rot.sin(), d * rot.cos())
+}
 
 fn emits(prev: f32, alpha: f32) -> bool {
     alpha == 1. || alpha == prev
@@ -145,9 +205,7 @@ impl Trails {
         &mut self,
         id: u32,
         virtual_ms: Option<u64>,
-        pos: Point,
         visible: bool,
-        arcade: bool,
         points: impl Iterator<Item = Point>,
     ) -> Vec<Particle> {
         let now = virtual_ms.unwrap_or_else(|| {
@@ -157,7 +215,7 @@ impl Trails {
                 .as_millis() as u64
         });
         let trail = self.ships.entry(id).or_default();
-        trail.update(now, pos, visible, arcade, points);
+        trail.update(now, visible, points);
         trail.particles.clone()
     }
 }
@@ -204,9 +262,7 @@ impl Game {
             let particles = trails.sample(
                 s.id,
                 virtual_ms,
-                (s.x, s.y),
                 visible,
-                false,
                 g.tails
                     .iter()
                     .map(|&p| nozzle(g, info.size.max(1) as f32, *s, p)),

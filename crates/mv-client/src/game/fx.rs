@@ -232,6 +232,8 @@ pub struct Boom {
     pub seed: u32,
     pub by: By,
     pub lead: Lead,
+    /// Взрыв от `ShowEffect`: блок и палитра, чей `SoundExpl` звучит.
+    pub block: Option<(String, u16)>,
 }
 
 /// Взрыв тарана — [`Boom::expl`].
@@ -249,6 +251,7 @@ impl Boom {
             seed,
             by: By::film(start),
             lead: Lead::default(),
+            block: None,
         }
     }
 
@@ -274,6 +277,7 @@ impl Boom {
             seed: 0,
             by: By::film(start),
             lead: Lead::default(),
+            block: None,
         }
     }
 
@@ -362,12 +366,14 @@ pub struct Blast {
     /// Тиков на кадр: 1 у бомбы, 3 у ракеты и астероида, 4 у прочих предметов.
     pub takt: u32,
     pub by: By,
+    /// Поставлен `ShowEffect`: звук выстрела уже решён при постановке, взрыв звучит из блока самого эффекта.
+    pub script: bool,
     pub lead: Lead,
 }
 
 impl Blast {
     pub(super) fn sound_block(&self) -> &'static str {
-        if self.takt == 3 {
+        if self.takt == 3 && (self.missile || !self.script) {
             "MissileHit"
         } else {
             "Asteroid"
@@ -505,9 +511,9 @@ impl Gate {
     }
 }
 
-/// Сторона ворот по размеру корабля на экране: `min(200, Round(1,5 · Size))`.
+/// Сторона ворот по размеру корабля на экране: `min(200, Round(1,5 · Size))`, половина — к чётному (63 → 94).
 pub fn gate_side(size: u32) -> f32 {
-    (1.5 * size as f32).round().min(200.0)
+    (1.5 * size as f32).round_ties_even().min(200.0)
 }
 
 /// Ворота суток плёнки: по событиям ухода и прихода гипера. `size(id)` — `Size` корабля,
@@ -606,6 +612,8 @@ pub struct Fx {
     pub blasts: Vec<Blast>,
     /// Новые пуски в текущих сутках.
     pub launches: Vec<Launch>,
+    /// Ракеты, пущенные в эти сутки ([`Fx::missiles_today`]).
+    pub fresh: Vec<u32>,
     /// Звуки гипера и подбора (протокол 40).
     pub cues: Vec<Cue>,
     /// Подобранные крюком предметы и кадр подбора: с этого кадра предмета нет.
@@ -672,33 +680,39 @@ impl PathAlpha {
 impl Fx {
     /// Первый ключ есть и у ракет, оставшихся с прошлого дня. Их пуск уже звучал.
     /// На загрузке снимок мира служит предыдущей плёнкой (views.rs).
-    pub(super) fn launches_today(previous: Option<&Film>, today: &Film) -> Vec<Launch> {
+    fn started<'a>(
+        previous: Option<&'a Film>,
+        today: &'a Film,
+    ) -> impl Iterator<Item = (&'a mv_film::MissileTrack, &'a mv_film::Key)> {
         let previous = previous.filter(|f| f.star == today.star);
-        today
-            .missiles
-            .iter()
-            .filter_map(|m| {
-                let k = m.keys.first()?;
-                if k.frame == 0
-                    && previous.is_some_and(|f| f.missiles.iter().any(|old| old.id == m.id))
-                {
-                    return None;
-                }
-                Some((u32::from(k.frame), (m.kind, m.palette), (k.x, k.y)))
-            })
+        today.missiles.iter().filter_map(move |m| {
+            let k = m.keys.first()?;
+            let old = || previous.is_some_and(|f| f.missiles.iter().any(|old| old.id == m.id));
+            (k.frame != 0 || !old()).then_some((m, k))
+        })
+    }
+
+    pub(super) fn launches_today(previous: Option<&Film>, today: &Film) -> Vec<Launch> {
+        Self::started(previous, today)
+            .map(|(m, k)| (u32::from(k.frame), (m.kind, m.palette), (k.x, k.y)))
             .collect()
     }
 
-    /// Каждый видимый взрыв даёт свой звук, включая одновременные.
+    /// Ракеты, которых в начале суток не было.
+    pub(super) fn missiles_today(previous: Option<&Film>, today: &Film) -> Vec<u32> {
+        Self::started(previous, today).map(|(m, _)| m.id).collect()
+    }
+
+    /// Каждый видимый взрыв даёт свой звук, включая одновременные: блок, палитра, играть ли и звук выстрела.
     pub(super) fn blast_sounds(
         &self,
         (from, t): (u32, u32),
         visible: impl Fn((f32, f32)) -> bool,
-    ) -> impl Iterator<Item = (&'static str, u16)> {
+    ) -> impl Iterator<Item = (&'static str, u16, bool)> {
         self.blasts
             .iter()
             .filter(move |b| b.lead.rings(b.start, from, t) && visible(b.at))
-            .map(|b| (b.sound_block(), b.palette))
+            .map(|b| (b.sound_block(), b.palette, !b.script))
     }
 
     /// Часы суток стоят на такте `t`, а сцене идут такты: начатое проживает ещё `n`
@@ -806,6 +820,7 @@ impl Fx {
                         projectile: false,
                         takt: 3,
                         by: By::film(u32::from(ev.frame)),
+                        script: false,
                         lead: Lead::default(),
                     });
                 }
@@ -982,6 +997,7 @@ impl Fx {
                         projectile: false,
                         takt: 3,
                         by: By::film(t),
+                        script: false,
                         lead: Lead::default(),
                     });
                 }
@@ -1001,6 +1017,7 @@ impl Fx {
                         projectile: false,
                         takt: 3,
                         by: By::film(t),
+                        script: false,
                         lead: Lead::default(),
                     });
                 }
@@ -1067,6 +1084,7 @@ impl Fx {
                 projectile: false,
                 takt: 3,
                 by: By::film(t),
+                script: false,
                 lead: Lead::default(),
             }),
             // Гипер: звук у ворот на кадре 1 суток ухода и прихода; через похитителя — свой.
@@ -1183,6 +1201,7 @@ impl Fx {
                 takt,
                 projectile,
                 by,
+                script: false,
                 lead: Lead::default(),
             });
         }

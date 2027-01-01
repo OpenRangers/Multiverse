@@ -7,8 +7,7 @@
 //!   скрипта — без взлёта; при скорости ≤ 0 приказ снят, корабль остаётся на планете).
 //! - Выкуп — поле статистики «выкупленные заключённые» +1 и `PRISONBAIL`.
 
-use crate::ai::ranger::{Scripted, scripted};
-use crate::ai::view::{LABEL_PIRATE, LABEL_RANGER, View};
+use crate::ai::view::{LABEL_PIRATE, LABEL_RANGER};
 use crate::cmd::Reject;
 use crate::model::*;
 
@@ -25,7 +24,6 @@ impl World {
         let Some(me) = self.ships.get(&sid) else {
             return Vec::new();
         };
-        let v = View::new(self);
         let mut list: Vec<&Ship> = self
             .ships
             .values()
@@ -35,7 +33,8 @@ impl World {
                     && s.ai.prison > 0
                     && s.player.is_none()
                     && matches!(s.look.label, LABEL_RANGER | LABEL_PIRATE)
-                    && scripted(&v, s) == Scripted::Free
+                    // Смотрится только вид состояния, без замка приказов.
+                    && !self.script_state_holds(s)
             })
             .collect();
         list.sort_by_key(|s| s.list_pos);

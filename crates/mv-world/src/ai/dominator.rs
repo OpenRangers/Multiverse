@@ -22,7 +22,8 @@ fn player_in(w: &World, star: StarId) -> bool {
 }
 
 /// Ремонт и заправка босса `s` серии `series` — первый шаг его собственной логики, после общей части суток (дроид, бак и
-/// износ смотрят ещё не чиненного), где бы он ни был: в космосе, на планете, у корабля, в гипере. `true` — снаряжение изменилось.
+/// износ смотрят ещё не чиненного), где бы он ни был: в космосе, на планете, у корабля, в гипере. `true` — полное обслуживание Блазера среди своих: только оно кончается
+/// пересчётом показателей, подъём корпуса и починка — нет.
 pub(super) fn service(w: &World, s: &mut Ship, series: usize) -> bool {
     use crate::speed::{HULL, TANK};
     let cfg = &w.rules.balance.invader;
@@ -33,7 +34,6 @@ pub(super) fn service(w: &World, s: &mut Ship, series: usize) -> bool {
             .is_some_and(|st| st.ai.quest_counts.dominators == w.ships.ids_in(s.star).len());
     // Блазер при игроке не чинится и не заправляется вовсе.
     let works = !present || series != 0;
-    let mut changed = false;
     let on_planet = s.planet.is_some();
     let gear = &mut *s.gear;
     for it in gear.equipment.iter_mut().chain(&mut gear.artifacts) {
@@ -41,7 +41,6 @@ pub(super) fn service(w: &World, s: &mut Ship, series: usize) -> bool {
             if !it.installed {
                 continue;
             }
-            let hp = it.hp;
             if (on_planet && works) || (own && !present) {
                 it.hp = it.size;
             } else if !present {
@@ -52,29 +51,27 @@ pub(super) fn service(w: &World, s: &mut Ship, series: usize) -> bool {
                 };
                 it.hp = it.hp.max(it.size / part);
             }
-            changed |= hp != it.hp;
         } else if works {
             if it.broken || it.condition < cfg.worn {
-                changed = true;
                 it.broken = false;
                 it.condition = 100.;
             }
             if it.kind == TANK && it.installed {
-                changed |= it.fuel != u32::from(it.cap);
                 it.fuel = u32::from(it.cap);
             }
         }
     }
-    changed
+    own && !present
 }
 
 /// [`service`] корабля мира — при записи итога его суток и у босса в гипере.
-pub(super) fn service_boss(w: &mut World, id: ShipId) {
+pub(crate) fn service_boss(w: &mut World, id: ShipId) {
     let Some((series, mut s)) = boss_series(w, id).zip(w.ships.get(&id).cloned()) else {
         return;
     };
-    if service(w, &mut s, series) {
-        w.ships.insert(id, s);
+    let full = service(w, &mut s, series);
+    w.ships.insert(id, s);
+    if full {
         w.refresh_ship_measures(id);
     }
 }
@@ -123,7 +120,7 @@ pub(crate) fn enemy_valid(v: &View, s: &Ship, series: u8) -> bool {
 }
 
 /// Выбор врага «ближе чаще»: по одной тяге `F[0,3; 3]` на каждый подходящий корабль звезды в порядке списка, кроме
-/// доминаторов своей серии (без «особой» позиции скрипта); станции берутся, только если корабль ещё не выбран или
+/// доминаторов своей серии; станции берутся, только если корабль ещё не выбран или
 /// выбранный — тоже станция. Игрок, на кого действует маскировка, пропускается без тяги; проверка до тяги может раскрыть
 /// серию — раскрытия дописываются в `reveals`. Доминатор со своей фракцией скрипта щадит только корабли той же фракции: серия и маскировка игрока не проверяются.
 pub fn pick_enemy(
@@ -140,7 +137,7 @@ pub fn pick_enemy(
     let mut best = invader.limit;
     for &id in v.ships_in(s.star) {
         let Some(e) = v.ship(id) else { continue };
-        if e.id == s.id || !v.in_space(e) {
+        if !v.in_space(e) {
             continue;
         }
         let player = v.w.is_player_ship(e);
@@ -172,9 +169,9 @@ pub fn pick_enemy(
     enemy.map(|(id, _)| id)
 }
 
-/// Доминатор серии `series` без «особой» позиции скрипта.
+/// Доминатор серии `series` без «особой» позиции скрипта: решает владелец корабля, а не его вид.
 fn same_series(e: &Ship, series: u8) -> bool {
-    e.look.label == LABEL_DOMINATOR
+    e.owner == OWNER_DOMINATORS
         && e.ai.standing != super::relation::ST_SPECIAL
         && e.look.dominator.is_some_and(|(_, s)| s == series)
 }
@@ -351,7 +348,9 @@ fn run(
     let keller = super::keller::keller_id(v.w).and_then(|id| v.ship(id));
     let research = keller.is_some() && research_star(v.w) == Some(star);
     let land = |rng: &mut ShipRng, tree: &mut Tree| {
-        let q = local_queue(v, star, |p| p.owner == OWNER_DOMINATORS || research);
+        let q = local_queue(v, s, |p| {
+            p.owner == OWNER_DOMINATORS || (research && p.owner != 6)
+        });
         if !q.is_empty() {
             let i = rng.int(0, q.len() as i32 - 1) as usize;
             tree.set(q[i].goal(star), false);
@@ -578,31 +577,14 @@ fn to_terron(v: &View, s: &Ship, kind: u8, series: u8) -> Option<Act> {
     }))
 }
 
-/// Порог усиленной звезды по расстоянию от родного созвездия.
-fn retreat_threshold(w: &World, target: u32) -> f64 {
+fn retreat_threshold(w: &World, sector: u32) -> f64 {
     let invader = &w.rules.balance.invader;
-    let home = crate::scripts::script_player(w)
-        .and_then(|id| w.ships.get(&id))
-        .and_then(|s| w.planets.get(&s.ai.home))
-        .and_then(|p| w.stars.get(&p.star))
-        .map(|st| st.ai.constellation);
-    let Some(home) = home else {
-        return invader.remote;
-    };
-    let mut reached = std::collections::BTreeSet::from([home]);
-    for threshold in [invader.near, invader.second, invader.third] {
-        let mut next = reached.clone();
-        for c in &w.ai.constellations {
-            if reached.contains(&c.id) {
-                next.extend(&c.neighbors);
-            }
-        }
-        if next.contains(&target) {
-            return threshold;
-        }
-        reached = next;
+    match w.sector_tier(sector) {
+        0 => invader.near,
+        1 => invader.second,
+        2 => invader.third,
+        _ => invader.remote,
     }
-    invader.remote
 }
 
 pub(super) fn retreat_stars(v: &View, s: &Ship, series: u8) -> Vec<StarId> {

@@ -78,7 +78,7 @@ pub(crate) fn is_ranger(s: &Ship) -> bool {
 }
 
 /// Активность карьеры убийце-рейнджеру за жертву `v`: карьера и прибавка — игроку
-/// (`player`) или NPC; при разгроме коалиции NPC за сторону сценария и доминатора не получает. Станция — по её
+/// (`player`) или NPC; после разгрома коалиции за сторону сценария и доминатора не получает никто. Станция — по её
 /// положению, ниже.
 fn kill_activity(
     cfg: &crate::balance::Aftermath,
@@ -91,7 +91,7 @@ fn kill_activity(
     let pick = |k: usize, p: u8, n: u8| Some((k, if player { p } else { n }));
     // Жертва своей фракции (положение 9) — первой строкой, какого бы вида ни была.
     if v.ai.standing == 9 {
-        return if !player && coalition_defeated {
+        return if coalition_defeated {
             None
         } else {
             pick(WARRIOR, cfg.dominator, cfg.dominator_npc)
@@ -110,7 +110,7 @@ fn kill_activity(
         };
     }
     match v.look.label {
-        LABEL_DOMINATOR if !player && coalition_defeated => None,
+        LABEL_DOMINATOR if coalition_defeated => None,
         LABEL_DOMINATOR => pick(WARRIOR, cfg.dominator, cfg.dominator_npc),
         LABEL_PIRATE => pick(WARRIOR, cfg.pirate, cfg.pirate_npc),
         LABEL_MILITARY => pick(PIRATE, cfg.major, cfg.major_npc),
@@ -715,7 +715,7 @@ impl Fight<'_> {
         let paid: Vec<ShipId> = (helpers.iter().copied())
             .filter(|h| self.work.get(h).is_some_and(ordinary))
             .collect();
-        if self.rewards(a, t, &paid) {
+        if self.rewards(a, t, &paid, blast) {
             for h in &helpers {
                 self.kill_events_of(*h, t, true);
             }
@@ -1301,8 +1301,10 @@ impl Fight<'_> {
         false
     }
 
-    /// Предмет летит из `from` в `to` с шага `k` до конца суток; если путь задевает радиус урона звезды,
-    /// предмет уничтожается (`gone`).
+    /// Предмет, выброшенный на шаге `k`, летит из `from` в `to` до конца суток: на первом проходе
+    /// разлёта он только встаёт в точку выброса, дальше сдвигается каждый шаг. Первый проход — последний шаг суток:
+    /// остаётся в точке выброса; проходов больше нет — ложится в точку назначения в конце суток. Путь задел радиус урона
+    /// звезды — предмет уничтожается (`gone`).
     pub(crate) fn fly(
         &mut self,
         item: SpaceItem,
@@ -1311,14 +1313,21 @@ impl Fight<'_> {
         to: (f64, f64),
         k: usize,
     ) {
-        let n = self.steps.saturating_sub(1).saturating_sub(k).max(1);
+        let first = self.passes.get().max(k);
         let r2 = self.radius * self.radius;
-        let burn = (0..=n).find(|&j| {
-            let f = j as f64 / n as f64;
-            let p = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
-            p.0 * p.0 + p.1 * p.1 < r2
-        });
-        self.node_flights.push((k, burn.map(|j| k + j)));
+        let (mut to, mut burn) = (to, None);
+        if first < self.steps {
+            let n = self.steps - 1 - first;
+            if n == 0 {
+                to = from;
+            }
+            burn = (0..=n).find(|&j| {
+                let f = j as f64 / n.max(1) as f64;
+                let p = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+                p.0 * p.0 + p.1 * p.1 < r2
+            });
+        }
+        self.node_flights.push((first, burn.map(|j| first + j)));
         let gone = burn.is_some();
         if !gone {
             self.items.push(to);
@@ -1365,10 +1374,11 @@ impl Fight<'_> {
     /// шага. В items лежат конечные позиции выживших. Обратная поправка нужна только для разлёта.
     pub(crate) fn node_item_count(&self, k: usize) -> usize {
         let mut n = self.items.len();
+        let passes = self.passes.get().max(k);
         for &(step, burn) in &self.node_flights {
             match burn {
-                None if step == k => n = n.saturating_sub(1),
-                Some(at) if step < k && k <= at => n += 1,
+                None if step >= passes => n = n.saturating_sub(1),
+                Some(at) if step < passes && passes <= at => n += 1,
                 _ => {}
             }
         }
@@ -1378,13 +1388,13 @@ impl Fight<'_> {
     /// Куски узлов при несмертельном попадании по доминатору: при `(s + d) mod 4 = 0`
     /// и меньше 25 предметов в звезде — `I[⌊З/8⌋, ⌊З/4⌋] + 1` узлов в разлёт; при сканерной метке DropCargo (`drop`) —
     /// `U > 0,95` и ещё `I[⌊З/4⌋, ⌊З/2⌋] + 1`, без счёта предметов звезды. Запас не уменьшается; `s` — генератор цели.
+    /// Запрет сброса (`NoDropToShip`) — кусок остаётся в трюме цели, без разлёта ([`Fight::shed_nodes`]).
     pub(crate) fn node_chunks(&mut self, t: ShipId, k: usize, drop: bool) {
         let Some(v) = self.work.get(&t).cloned() else {
             return;
         };
         let mut rng = ShipRng(v.ai.rng);
         let z = i32::from(v.ai.nodes);
-        let series = dom_series(&v).unwrap_or(0);
         let sd = u64::from(v.ai.rng) + u64::from(self.w.day);
         self.dropper = t;
         if sd % self.w.rules.balance.aftermath.hit_roll == 0
@@ -1394,41 +1404,49 @@ impl Fight<'_> {
                 z / self.w.rules.balance.aftermath.divisor_max,
                 z / self.w.rules.balance.aftermath.divisor_middle,
             ) + 1;
-            let mut it = self.new_item(69, n, OWNER_DOMINATORS as u8, n);
-            it.dom_series = series;
-            // Выпавшая из доминатора стопка — «россыпь» 1.
-            it.flag = true;
-            let pos = self.last_pos(t, k);
-            self.throw(
-                it,
-                self.w.rules.balance.aftermath.node_price * n,
-                pos,
-                k,
-                &mut rng,
-            );
+            self.shed_nodes(&v, n, k, &mut rng);
         }
         if drop && rng.unit() > self.w.rules.balance.aftermath.bonus {
             let n = rng.int(
                 z / self.w.rules.balance.aftermath.divisor_middle,
                 z / self.w.rules.balance.aftermath.divisor_min,
             ) + 1;
-            let mut it = self.new_item(69, n, OWNER_DOMINATORS as u8, n);
-            it.dom_series = series;
-            // Выпавшая из доминатора стопка — «россыпь» 1.
-            it.flag = true;
-            let pos = self.last_pos(t, k);
-            self.throw(
-                it,
-                self.w.rules.balance.aftermath.node_price * n,
-                pos,
-                k,
-                &mut rng,
-            );
+            self.shed_nodes(&v, n, k, &mut rng);
         }
         self.dropper = 0;
         if let Some(s) = self.work.get_mut(&t) {
             s.ai.rng = rng.0;
         }
+    }
+
+    /// Кусок в `n` узлов доминатора `v`: вылетает обычным разлётом, а под запретом сброса остаётся в его трюме —
+    /// без тяг разлёта и события 33, с тем же новым номером; вес учтёт следующий пересчёт показателей.
+    fn shed_nodes(&mut self, v: &Ship, n: i32, k: usize, rng: &mut ShipRng) {
+        let mut it = self.new_item(69, n, OWNER_DOMINATORS as u8, n);
+        it.dom_series = dom_series(v).unwrap_or(0);
+        // Выпавшая из доминатора стопка — «россыпь» 1.
+        it.flag = true;
+        let price = self.w.rules.balance.aftermath.node_price * n;
+        if v.ai.no_drop {
+            let gear = GearItem {
+                id: it.id,
+                kind: it.kind,
+                size: n,
+                price,
+                owner: it.owner,
+                dom_series: it.dom_series,
+                scatter: true,
+                condition: 100.0,
+                ..GearItem::default()
+            };
+            if let Some(s) = self.work.get_mut(&v.id) {
+                s.gear.equipment.push(gear.clone());
+            }
+            self.out.kept_nodes.push((v.id, gear));
+            return;
+        }
+        let pos = self.last_pos(v.id, k);
+        self.throw(it, price, pos, k, rng);
     }
 
     /// Ключи убийств, «профиль +» 1: `WARRIORKILLS` (военный), `TERRORIST` (центр рейнджеров,
@@ -1494,7 +1512,8 @@ impl Fight<'_> {
 
     /// Кому отношения за убийство: стрелку-рейнджеру и хозяину-рейнджеру дрона — с силой 1,
     /// напарнику-рейнджеру стрелка — 0,5; за взрыв предмета — только стрелку-рейнджеру. Жертва
-    /// привязана к сценарию — никому.
+    /// привязана к сценарию — никому. Привязки жертвы-игрока здесь считаются, и
+    /// достаточно записей любого игрока партии: у вошедших своих нет. Игроку-убийце — по-прежнему, как за рейнджера.
     fn blame(&mut self, a: ShipId, t: ShipId, blast: bool) {
         let (Some(x), Some(v)) = (self.work.get(&a), self.work.get(&t)) else {
             return;
@@ -1502,6 +1521,14 @@ impl Fight<'_> {
         if self.w.script_bound(v) {
             return;
         }
+        // Записи — и в самих скриптах: у партий, сохранённых раньше, гибель игрока стирала их из сводного списка.
+        let excused = self.w.is_player_ship(v)
+            && (self.w.ships.values())
+                .filter(|s| self.w.is_player_ship(s))
+                .any(|s| {
+                    self.w.script_bound_to(s.id)
+                        || self.w.ai.script_ships.iter().any(|b| b.ship == s.id)
+                });
         let master = x.ai.drone.as_ref().map_or(0, |d| d.master);
         let all = [(a, 1.0), (x.ai.partner, 0.5), (master, 1.0)];
         for &(id, strength) in &all[..if blast { 1 } else { 3 }] {
@@ -1512,7 +1539,8 @@ impl Fight<'_> {
                 .iter()
                 .position(|r| id != 0 && *r == id);
             if let Some(i) = ranger
-                && self.w.ships.get(&id).is_some_and(is_ranger)
+                && let Some(x) = self.w.ships.get(&id).filter(|x| is_ranger(x))
+                && (!excused || human(x))
             {
                 self.out.kills.push(Kill {
                     killer: id,
@@ -1563,7 +1591,7 @@ impl Fight<'_> {
     /// идёт без деления. `BLACKHEAD` и `SHIELD` — игроку-убийце и игроку-помощнику: первый
     /// растёт вместе с «мирных», второй — за корабль вида «пират» не своей фракции. `true` — награда была: только тогда
     /// обходятся помощники.
-    fn rewards(&mut self, a: ShipId, t: ShipId, helpers: &[ShipId]) -> bool {
+    fn rewards(&mut self, a: ShipId, t: ShipId, helpers: &[ShipId], blast: bool) -> bool {
         let (Some(x), Some(v)) = (self.work.get(&a), self.work.get(&t)) else {
             return false;
         };
@@ -1587,22 +1615,27 @@ impl Fight<'_> {
             LABEL_MILITARY => self.w.rules.balance.aftermath.military,
             _ => 0.0,
         };
-        // Цель задания игрока «в системе» не считается, кроме военного.
-        let wanted = v.look.label != LABEL_MILITARY
-            && self.w.players.values().any(|p| {
-                self.w.ships.get(&p.ship).is_some_and(|s| {
-                    let kill =
-                        |q: &crate::gov::Quest| q.kind == crate::gov_kinds::KILL && q.target == t;
-                    s.ai.quests.iter().any(kill)
-                })
-            });
-        let slot = wins_slot(x, v).filter(|k| !(wanted && matches!(k, 1 | 2)));
+        // Цель задания «уничтожить корабль» не идёт в счёт «в системе», только если попаданием её добил сам игрок, чьё
+        // это задание: у взрыва задание засчитано раньше наград. У него самого — кроме военного, у
+        // помощников — и военный, у напарника — кроме военного и транспорта.
+        let wanted = !blast
+            && human(x)
+            && !v.is_station()
+            && (x.ai.quests.iter())
+                .any(|q| q.kind == crate::gov_kinds::KILL && q.target == t && !q.done);
+        let own_slot = wins_slot(x, v);
+        let counts = |k: &usize, kept: bool| !wanted || kept || !matches!(k, 1 | 2);
+        let slot = own_slot.filter(|k| counts(k, v.look.label == LABEL_MILITARY));
+        let leader_slot = own_slot.filter(|k| {
+            let kept = matches!(v.look.label, LABEL_MILITARY | LABEL_TRANSPORT);
+            *k != 3 && counts(k, kept)
+        });
         let side = self
             .w
             .stars
             .get(&self.star)
             .map_or(crate::ai::view::SIDE_COALITION, |s| s.ai.control[0]);
-        let helper_slot = helper_wins_slot(v, side).filter(|k| !(wanted && matches!(k, 1 | 2)));
+        let helper_slot = helper_wins_slot(v, side).filter(|k| counts(k, false));
         let rated = self.w.ai.ranger_ids.contains(&t);
         let kind = wins_kind(v, rated);
         let dom_kind = v.look.dominator.map(|d| usize::from(d.0));
@@ -1825,7 +1858,7 @@ impl Fight<'_> {
             && ordinary(l)
             && crate::ship_talk::in_open_space(l)
         {
-            if let Some(k) = slot.filter(|&k| k != 3)
+            if let Some(k) = leader_slot
                 && l.ai.system_wins[k] == 0
             {
                 l.ai.system_wins[k] = 1;
@@ -2505,42 +2538,10 @@ impl World {
             ship.gear.equipment.push(item);
             ship.ai.speed_recalc = true;
         }
-        // Кто сидел в погибшем корабле (ратторы ShuDomiks), остаётся на месте гибели, в космосе: за спасённым к его
-        // планете они не летят.
-        let (x0, y0) = self.ships.get(&id).map(|s| (s.x, s.y))?;
-        for x in self.ships.values_mut().filter(|x| x.docked == Some(id)) {
-            x.docked = None;
-            (x.x, x.y) = (x0, y0);
-        }
-        // Уход из звезды: ссылки её кораблей на спасённого.
-        for x in self
-            .ships
-            .values_mut()
-            .filter(|x| x.star == from && x.id != id)
-        {
-            let o = x.order;
-            let on = match o.kind {
-                OrderKind::Follow => o.obj == id,
-                OrderKind::Land => o.obj == (OBJ_SHIP_BIT | id),
-                _ => false,
-            };
-            // Приказ «нет» стирает вид, цель и признак абсолютности, но точка приказа и режим остаются.
-            // Под замком скрипта следование и посадка остаются.
-            if on && x.ai.script_absolute == 0 {
-                x.order = Order {
-                    x: o.x,
-                    y: o.y,
-                    state: o.state,
-                    ..Order::none()
-                };
-                x.ai.absolute = false;
-            }
-            for it in &mut x.gear.equipment {
-                if it.target == (TARGET_SHIP, id) {
-                    it.target = (0, 0);
-                }
-            }
-        }
+        // Уход из звезды — его и тех, кто в него сел: они живы, стыковка остаётся, и
+        // звезду они сменят вместе с ним ([`World::move_to_star`]). Точка и режим снятых приказов прежние.
+        let riders = self.whole_riders(from, id);
+        self.leave_star(from, &[vec![id], riders].concat());
         let k = i64::from(self.ai.avg_capital);
         let s = self.ships.get_mut(&id)?;
         s.order.obj = 0;
@@ -2586,7 +2587,8 @@ impl World {
         let boss = self.ai.bosses.contains(&id);
         let station = self.ships.get(&id).is_some_and(Ship::is_station);
         // Игрок остаётся в мире и возвращается к своим дронам.
-        if !self.ships.get(&id).is_some_and(human) {
+        let stays = self.ships.get(&id).is_some_and(human);
+        if !stays {
             for s in self
                 .ships
                 .values_mut()
@@ -2650,7 +2652,10 @@ impl World {
         for g in &mut self.ai.groups {
             g.ships.retain(|s| *s != id);
         }
-        self.ai.script_ships.retain(|s| s.ship != id);
+        // Записи игрока в группах скриптов остаются, как и в самих скриптах: он вернётся в мир.
+        if !stays {
+            self.ai.script_ships.retain(|s| s.ship != id);
+        }
         // Оклик без ответа, чей автор или цель исчезли, показать нельзя, а игрока он держал бы «не готовым».
         (self.ai.hails).retain(|h| h.answer.is_some() || (h.from != id && h.target != id));
     }
@@ -2673,6 +2678,7 @@ impl World {
                     }
                     self.ai.ranger_ids.remove(i);
                     self.recount_rating();
+                    self.recount_without(id);
                     for x in self.ships.values_mut() {
                         if i < x.ai.relations.len() {
                             x.ai.relations.remove(i);

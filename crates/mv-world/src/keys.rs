@@ -577,6 +577,31 @@ impl World {
             picked(self);
             return Ok(());
         }
+        self.config_wear(sid, k, true)?;
+        picked(self);
+        Ok(())
+    }
+
+    /// `PlayerEqSet(набор, 2)`: прежний набор не запоминается, запретов нет — и в гипере,
+    /// и выбранный надевается заново; события 52, нормализации мест и пересчёта показателей тоже нет. Пустой набор только
+    /// становится выбранным.
+    pub(crate) fn config_script_pick(&mut self, sid: ShipId, k: usize) -> Result<(), Reject> {
+        let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
+        s.ai.configs
+            .resize(CONFIGS, (vec![0; CONF_EQ], vec![0; CONF_ART]));
+        s.ai.config_sel = k as u8;
+        let (eq, art) = &s.ai.configs[k];
+        if eq.iter().chain(art).all(|i| *i == 0) {
+            return Ok(());
+        }
+        self.config_wear(sid, k, false)
+    }
+
+    /// Надеть набор `k`; с `places` — и нормализация мест, без неё снимаются только вещи, для вида
+    /// которых у корпуса нет места, — и артефакты, когда мест артефактов нет.
+    fn config_wear(&mut self, sid: ShipId, k: usize, places: bool) -> Result<(), Reject> {
+        let s = self.ships.get(&sid).ok_or(Reject::NoPlayer)?;
+        let (eq, art) = s.ai.configs[k].clone();
         let codes = self.wear_codes();
         let gear = &self.ships[&sid].gear;
         let off: Vec<crate::model::GearItem> = (gear.equipment.iter())
@@ -646,7 +671,24 @@ impl World {
             .cloned()
             .chain(from_store)
             .collect();
-        self.normalize_places(sid);
+        if places {
+            self.normalize_places(sid);
+        } else {
+            let c = self.slot_counts(&self.ships[&sid]);
+            let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
+            for it in s.gear.equipment.iter_mut().filter(|i| i.installed) {
+                let gear = it.kind.checked_sub(43).map(usize::from);
+                if gear.and_then(|v| c.gear.get(v)) == Some(&0) {
+                    it.installed = false;
+                }
+            }
+            if c.artifacts == 0 {
+                s.gear
+                    .artifacts
+                    .iter_mut()
+                    .for_each(|a| a.installed = false);
+            }
+        }
         for it in &off {
             self.equip_event(it, false);
         }
@@ -656,7 +698,6 @@ impl World {
         if !stored.is_empty() {
             self.refresh_storage_pages(sid);
         }
-        picked(self);
         Ok(())
     }
 }

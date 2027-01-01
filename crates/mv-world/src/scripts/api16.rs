@@ -256,7 +256,7 @@ impl Host<'_> {
             // у прочих — владелец пираты.
             "ShipInPirateClan" => {
                 let s = &w.ships[&sid];
-                Value::Int(i32::from(if s.human || s.player.is_some() {
+                Value::Dword(u32::from(if s.human || s.player.is_some() {
                     s.ai.true_clan
                 } else {
                     s.owner == OWNER_PIRATES
@@ -303,10 +303,8 @@ impl Host<'_> {
                 }
                 Value::Empty
             }
-            "ShipInFear" => {
-                let v = crate::ai::view::View::new(w);
-                Value::Int(i32::from(crate::ai::fear::of(&v, &w.ships[&sid])))
-            }
+            // Признак последнего пересчёта корабля, а не новый счёт; после загрузки сейва — 0.
+            "ShipInFear" => Value::Int(i32::from(w.ships[&sid].ai.in_fear)),
             "ShipSpeed" => Value::Int(w.ships[&sid].speed as i32),
             // Запомненное богатство, а не сглаженное.
             "ShipWealth" => Value::Int(w.ship_measures(&w.ships[&sid]).wealth),
@@ -328,11 +326,16 @@ impl Host<'_> {
             return Err(few(name));
         };
         let new = a.get(1).map(Value::as_i64);
+        // Владелец и серия — без знака.
+        let number = |x: i32| match name {
+            "ItemOwner" | "ItemSubrace" => Value::Dword(x as u32),
+            _ => Value::Int(x),
+        };
         let Some(id) = Self::obj(v, REF_ITEM) else {
             return Ok(if name == "ItemFullName" {
                 Value::Str(String::new())
             } else {
-                Value::Int(0)
+                number(0)
             });
         };
         if name == "ItemFullName" {
@@ -342,9 +345,9 @@ impl Host<'_> {
             ));
         }
         let Some(it) = self.item_mut(id) else {
-            return Ok(Value::Int(0));
+            return Ok(number(0));
         };
-        Ok(Value::Int(match name {
+        Ok(number(match name {
             "ItemSubrace" => {
                 let old = i32::from(it.dom_series);
                 if let Some(n) = new {

@@ -5,7 +5,7 @@ use crate::asteroid::Asteroid;
 use crate::look::{ShipLook, SpaceItem};
 use mv_core::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type StarId = u32;
 pub type PlanetId = u32;
@@ -73,6 +73,8 @@ pub struct Star {
     /// −1 у прочих; по нему отменяются набеги пиратов и вторжения доминаторов.
     #[serde(default)]
     pub presence: i32,
+    #[serde(skip)]
+    pub map_kept: Option<f64>,
 }
 
 /// Запись рынка планеты или станции. У станции остатков событий нет (нули).
@@ -1076,6 +1078,9 @@ pub struct Player {
     /// прежний). По ней возврат в меню узнаёт перехват, который ставит ту же реплику снова.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gov_said: Option<(usize, i32, String)>,
+    /// Сутки, в которые показано предложение разговора `talk` ([`World::offer_held`]).
+    #[serde(skip)]
+    pub(crate) offer_day: Option<u32>,
     /// Корпус куплен на склад, окно `FormShop.AfterBuyHull` ещё открыто: предмет и ссылка на место события 43, которое
     /// ждёт закрытия окна.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,6 +1304,9 @@ pub struct World {
     /// День последнего пересчёта границ цен галактики: при загрузке — день слепка.
     #[serde(default)]
     pub price_bounds_day: u32,
+    /// Границы посчитаны чтением файла `.sav` — в полной точности; иначе, в сутках и в новой партии, — 24 бита.
+    #[serde(default)]
+    pub price_bounds_loaded: bool,
     /// Товары на складах игроков (схема 7), в порядке кораблей слепка и записей склада.
     #[serde(default)]
     pub storage: Vec<StoredGoods>,
@@ -1399,6 +1407,10 @@ pub struct World {
     /// Игроки с открытым разговором станции, где другой игрок уже что-то взял ([`World::talk_changed`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) talk_stale: std::collections::BTreeSet<PlayerId>,
+    /// Общие переменные модов (скрипт, имя), которые другие игроки поменяли, пока у этого открыт разговор станции
+    /// ([`World::talk_outdated`]).
+    #[serde(skip)]
+    pub(crate) talk_dirty: BTreeMap<PlayerId, std::collections::BTreeSet<(String, String)>>,
     /// Запросы и обмены между игроками, кому послать окно заново и что состоялось.
     #[serde(skip)]
     pub(crate) exchanges: Vec<crate::shipcmd::exchange::Exchange>,
@@ -1406,6 +1418,9 @@ pub struct World {
     pub(crate) exchange_news: std::collections::BTreeSet<PlayerId>,
     #[serde(skip)]
     pub(crate) exchanged: Vec<crate::shipcmd::exchange::Exchanged>,
+    /// Кому и что сказать в чате о примирении.
+    #[serde(skip)]
+    pub(crate) peace_told: Vec<(PlayerId, String)>,
     /// Запросы обмена без согласия, подряд, «кто → кому»: сколько и день последнего.
     #[serde(skip)]
     pub(crate) exchange_refused: BTreeMap<(PlayerId, PlayerId), (u8, u32)>,
@@ -1682,6 +1697,9 @@ pub struct World {
     /// Планетарные бои скриптов, кончившиеся без исхода: ждут решения своего игрока — начать снова или сдаться.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub robot_held: Vec<crate::robots::RobotCall>,
+    /// Корабли игроков, чей бой с Терроном только что кончился: их ближайшие сутки — не обычный взлёт.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) after_terron: BTreeSet<ShipId>,
     /// Номера удалённых скриптов по порядку удаления: заявку, которую уже забрал сервер, мир не видит, и её номер
     /// догоняет список здесь ([`World::live_script`]).
     #[serde(skip)]

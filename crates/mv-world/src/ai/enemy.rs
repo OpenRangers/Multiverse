@@ -243,9 +243,7 @@ pub fn independent_pick(v: &View, s: &Ship, rng: &mut ShipRng) -> (Option<ShipId
     };
     let simplified = star.ai.control[0] == SIDE_DOMINATORS
         || star.ai.faction
-        || (star.ai.control[0] == SIDE_PIRATES
-            && s.owner == OWNER_PIRATES
-            && v.coalition_stars > 0);
+        || (star.ai.control[0] == SIDE_PIRATES && s.owner == OWNER_PIRATES && v.coalition_lives());
     // Множитель против игрока — по «балансу», не по «пиратам».
     let k_player = v.w.rules.balance.difficulty.event(v.w.ai.difficulty[7]);
     let avg = v.avg_strength;
@@ -458,9 +456,9 @@ pub fn ranger_pick(v: &View, s: &Ship, rng: &mut ShipRng) -> Option<ShipId> {
             || s.ai.truce_with(x.id)
             || matches!(x.ai.target_limit, 1..=4)
             || woman_pair
+            // Напарник числится в этой звезде — и летящий сюда гипером.
             || (x.ai.partner != 0
-                && v.ship(x.ai.partner)
-                    .is_some_and(|p| p.star == x.star && !p.hyper))
+                && v.ship(x.ai.partner).is_some_and(|p| p.star == x.star))
             || in_group(v, x.id)
         {
             continue;

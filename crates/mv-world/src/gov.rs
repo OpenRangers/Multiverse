@@ -848,6 +848,9 @@ impl World {
             let refuse = refused.then(|| t.talk.clone()).flatten();
             if let Some(pl) = self.players.get_mut(&player) {
                 pl.prison_offer = t.prison.clone();
+                if matches!(t.talk, Some(Talk::Offer(_))) {
+                    pl.offer_day = Some(self.day);
+                }
                 pl.talk = Some(t);
                 pl.talk_handed = false;
             }
@@ -982,17 +985,15 @@ impl World {
         })
     }
 
-    /// Согласие с уровнем торга −1…+1: предложение пересчитывается на сервере в тот же день.
     /// Отказ от планетного квеста навсегда: текущее предложение — планетный квест; запись в
     /// старый список «отвергнуто навсегда» (номер квеста больше не предлагается, `tq_header_ok`), текст
     /// `FormGov.GovAfterPlanetQuestClose`, снова главное меню.
     fn quest_close(&mut self, sid: ShipId, planet: PlanetId) -> Result<Talk, Reject> {
-        let Some(Talk::Offer(o)) = self.gov_offer(sid, planet) else {
-            return Err(Reject::NoQuest);
+        let o = match self.answered_offer(sid, planet) {
+            (Some(Talk::Offer(o)), true) => o,
+            (Some(new @ Talk::Offer(_)), false) => return Ok(new),
+            _ => return Err(Reject::NoQuest),
         };
-        if !self.offer_shown(sid, &o) {
-            return Ok(Talk::Offer(o));
-        }
         if o.quest.kind != crate::planet_quest::PLANET_QUEST {
             return Err(Reject::NoQuest);
         }
@@ -1011,9 +1012,54 @@ impl World {
         }))
     }
 
-    /// Нынешнее предложение — то самое, которое игрок прочитал (вид, номер, планета и цель). Пока он читал, могли пройти
-    /// сутки (таймер хода, непрерывные ходы) или напарник закончил квест на планете-цели: подобранное заново он ещё не
-    /// видел — его надо показать, а не записать в журнал.
+    /// Предложение, на которое отвечает игрок: прочитанное, пока оно в силе ([`World::offer_held`]), иначе нынешнее.
+    /// Второе — отвечают ли на него: `false` — вместо ответа показать другое предложение или отказ (война, недоверие,
+    /// задание взял напарник).
+    fn answered_offer(&self, sid: ShipId, planet: PlanetId) -> (Option<Talk>, bool) {
+        let now = self.gov_offer(sid, planet);
+        let denied =
+            matches!(&now, Some(Talk::Refuse(l)) if l.key != "FormGov.DontQuest.WeDontHaveQuest");
+        if !denied && let Some(o) = self.offer_held(sid, planet) {
+            return (Some(Talk::Offer(o)), true);
+        }
+        let read = matches!(&now, Some(Talk::Offer(o)) if self.offer_shown(sid, o));
+        (now, read)
+    }
+
+    fn offer_held(&self, sid: ShipId, planet: PlanetId) -> Option<Offer> {
+        let p = self.players.values().find(|p| p.ship == sid)?;
+        let day = p.offer_day?;
+        let Some(Talk::Offer(o)) = &p.talk.as_ref()?.talk else {
+            return None;
+        };
+        let q = &o.quest;
+        let s = self.ships.get(&sid)?;
+        let from = self.planets.get(&planet)?;
+        if q.planet != planet || s.ai.quests.iter().any(|x| x.kind == q.kind) {
+            return None;
+        }
+        let v = View::new(self);
+        let alive = if q.kind == DELIVERY {
+            self.planets.get(&q.target).is_some_and(|to| {
+                ((0..=4).contains(&to.owner) || to.owner == OWNER_PIRATES)
+                    && !to.no_landing
+                    && self.target_star_ok(sid, to.star)
+                    && planet_relation(&v, to, s) >= self.rules.balance.delivery.destination
+            })
+        } else if q.kind == crate::planet_quest::PLANET_QUEST {
+            self.tq_offer_alive(&v, s, from, q)
+        } else {
+            self.kind_offer_alive(&v, sid, from, q)
+        };
+        alive.then(|| {
+            let mut o = o.clone();
+            o.quest.deadline += self.day.saturating_sub(day) as i32;
+            o
+        })
+    }
+
+    /// Нынешнее предложение — то самое, которое игрок прочитал (вид, номер, планета и цель). Прочитанное больше не в
+    /// силе — подобранное заново он ещё не видел: его надо показать, а не записать в журнал.
     fn offer_shown(&self, sid: ShipId, now: &Offer) -> bool {
         let key = |q: &Quest| (q.kind, q.number, q.planet, q.target);
         let shown = (self.players.values().find(|p| p.ship == sid))
@@ -1025,6 +1071,7 @@ impl World {
         }
     }
 
+    /// Согласие с уровнем торга −1…+1.
     fn quest_accept(&mut self, sid: ShipId, haggle: i8) -> Result<GovTalk, Reject> {
         let planet = self.gov_planet(sid)?;
         if !(-1..=1).contains(&haggle) {
@@ -1032,10 +1079,10 @@ impl World {
         }
         let own =
             (self.ships.get(&sid)).is_some_and(|s| s.ai.quests.iter().any(|q| q.planet == planet));
-        let o = match self.gov_offer(sid, planet) {
-            Some(Talk::Offer(o)) if self.offer_shown(sid, &o) => o,
+        let o = match self.answered_offer(sid, planet) {
+            (Some(Talk::Offer(o)), true) => o,
             // Предложение уже другое — показать его и ждать ответа заново.
-            Some(new @ Talk::Offer(_)) => {
+            (Some(new @ Talk::Offer(_)), false) => {
                 return Ok(GovTalk {
                     planet,
                     handed: None,
@@ -1047,7 +1094,7 @@ impl World {
             }
             // Пока игрок думал, задание взял напарник или сменились сутки: обычный отказ и меню заново, а не ошибка у
             // предложения, которого уже нет.
-            Some(no @ Talk::Refuse(_)) if !own => {
+            (Some(no @ Talk::Refuse(_)), _) if !own => {
                 return Ok(GovTalk {
                     planet,
                     handed: None,

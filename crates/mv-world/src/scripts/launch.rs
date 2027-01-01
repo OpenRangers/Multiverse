@@ -496,7 +496,7 @@ impl World {
     ) -> Option<Vec<PlanetId>> {
         let star = self.stars.get(&z)?;
         let po = self.scr_player_owner();
-        let half = self.map_diameter(star) / 2.0;
+        let half = self.kept_diameter(star) / 2.0;
         let mut out: Vec<PlanetId> = Vec::new();
         for (j, p) in sp.planets.iter().enumerate() {
             if j == 0
@@ -581,8 +581,7 @@ impl World {
                     .find(|i| i.kind == crate::speed::HULL);
                 let weak = hull
                     .is_some_and(|h| h.hp < h.size / self.rules.balance.script_events.weak_divisor);
-                let enemy_here =
-                    s.ai.enemy != 0 && self.ships.get(&s.ai.enemy).is_some_and(|e| e.star == z);
+                let enemy_here = s.ai.enemy != 0 && self.enemy_star(s.ai.enemy) == Some(z);
                 let open = s.planet.is_none() && s.docked.is_none();
                 let held = list
                     .iter()

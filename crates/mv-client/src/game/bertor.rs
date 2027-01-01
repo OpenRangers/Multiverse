@@ -1,5 +1,6 @@
 //! Волна «Бертора» на слое Hex и анимация на корабле, который получил усиление.
 use super::Game;
+use super::stage::Pile;
 use crate::gfx::{Draw, Gfx, Inst, Pipe};
 use mv_film::Pose;
 
@@ -10,6 +11,14 @@ fn wave(age: u32, radius: f32) -> Option<(f32, f32)> {
     }
     let alpha = (255. - (r / radius).powi(2) * 255.).round_ties_even();
     Some((r, alpha))
+}
+
+/// Сколько тактов живёт волна палитры с радиусом `radius`.
+pub(super) fn wave_life(radius: Option<f32>) -> u32 {
+    let radius = radius.unwrap_or(500.);
+    (0..340)
+        .find(|&age| wave(age, radius).is_none())
+        .unwrap_or(340)
 }
 
 fn segment_alpha(r: f32, radius: f32, alpha: f32, d: f32) -> f32 {
@@ -137,7 +146,7 @@ impl Game {
         }
     }
 
-    pub(super) fn draw_auras(&self, gfx: &Gfx, out: &mut Vec<Draw>, ships: &[Pose]) {
+    pub(super) fn draw_auras(&self, gfx: &Gfx, pile: &mut Pile, ships: &[Pose]) {
         if self.fx.auras.is_empty() {
             return;
         }
@@ -161,7 +170,9 @@ impl Game {
                 continue;
             };
             if age / 2 < art.1.n {
-                self.blit_at(gfx, out, &art, age / 2, self.to_screen(gfx, s.x, s.y), 1.);
+                let at = self.to_screen(gfx, s.x, s.y);
+                pile.part(i64::from(age));
+                self.blit_at(gfx, &mut pile.draws, &art, age / 2, at, 1.);
             }
         }
     }

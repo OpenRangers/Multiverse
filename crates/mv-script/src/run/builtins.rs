@@ -136,9 +136,17 @@ fn exp(x: f64) -> f64 {
     r24(1.0 + ((t - n) * std::f64::consts::LN_2).exp_m1()) * 2f64.powi(n as i32)
 }
 
+/// `min` / `max`: вид по ходу; пустое первым — больше любого непустого, на другом месте — 0 или пустая
+/// строка.
 fn extreme(first: &Value, rest: &[Value], min: bool) -> Result<Value> {
     let mut result = first.share();
     for v in rest {
+        if matches!(result, Value::Empty) {
+            if min {
+                result = v.share();
+            }
+            continue;
+        }
         if matches!(
             (&result, v),
             (
@@ -268,6 +276,9 @@ impl Ctx<'_> {
                 return Ok(Empty);
             }
             self.edit_place(dst, |slot| {
+                if name == "copy" && no_target(slot) {
+                    return Err(ScriptError::Run("Type error: copy, ссылка без цели".into()));
+                }
                 match (name, values.as_slice()) {
                     // Единственная отдельная копия массива: обычный `clone`, а не `share`.
                     ("copy", [v, ..]) => *slot = super::deep_copy(v)?,

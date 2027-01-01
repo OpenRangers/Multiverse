@@ -211,6 +211,10 @@ pub struct Ctx<'a> {
     frame: usize,
     /// Параметры `ref` идущей функции и имена переданных им переменных.
     refs: Vec<(String, String)>,
+    /// Ключ переменных идущего кода у хоста ([`ScriptHost::load_vars`]).
+    key: Option<usize>,
+    /// С какого номера в таблице идущего кода лежат переменные кода из строки: они не его.
+    own_from: Option<usize>,
 }
 
 impl<'a> Ctx<'a> {
@@ -235,6 +239,8 @@ impl<'a> Ctx<'a> {
             slots: Vec::new(),
             frame: 0,
             refs: Vec::new(),
+            key: None,
+            own_from: None,
         }
     }
 
@@ -264,8 +270,10 @@ impl<'a> Ctx<'a> {
         self.block.clear();
         self.declare(code);
         for v in saved {
-            if let Some(slot) = self.block.iter_mut().find(|x| x.name == v.name) {
-                slot.value = v.value;
+            match self.block.iter_mut().find(|x| x.name == v.name) {
+                Some(slot) => slot.value = v.value,
+                // Заведённая по ходу (`ImportAll`) — в той же таблице кода.
+                None => self.block.push(v),
             }
         }
         self.funcs.clear();
@@ -291,20 +299,57 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn run(&mut self, code: &[Stmt]) -> Result<Flow> {
-        let key = match code.first() {
-            Some(Stmt::Scope(k)) => Some(*k),
-            _ => None,
-        };
-        let vars = key
-            .and_then(|k| self.host.block_vars(k))
-            .map(std::mem::take)
-            .unwrap_or_default();
+        self.run_keyed(code, None)
+    }
+
+    /// То же с ключом переменных `key`: один текст кода бывает у нескольких привязок, а переменные у каждой свои.
+    /// Без него ключ — в самом коде ([`Stmt::Scope`]).
+    pub fn run_keyed(&mut self, code: &[Stmt], key: Option<usize>) -> Result<Flow> {
+        let key = key.or(scope_key(code));
+        let vars = key.map_or_else(Vec::new, |k| self.host.load_vars(k));
         self.open_scope(code, vars);
+        self.key = key;
         let r = self.execute(code);
-        if let Some(slot) = key.and_then(|k| self.host.block_vars(k)) {
-            *slot = std::mem::take(&mut self.block);
+        self.key = None;
+        if let Some(k) = key {
+            let vars = std::mem::take(&mut self.block);
+            self.host.store_vars(k, vars);
         }
         r
+    }
+
+    /// Перед вызовом мира: переменные идущего кода — хосту, вложенный запуск этого же кода начнёт с них и поправит их. Итог — переменные кода из строки, они
+    /// остаются здесь; `None` — отдавать нечего. Вернуть — [`Self::unpark`].
+    fn park(&mut self) -> Option<Vec<Var>> {
+        let key = self.key?;
+        let own_from = self.own_from;
+        let table = self.code_table();
+        let own = own_from.map_or_else(Vec::new, |n| table.split_off(n.min(table.len())));
+        let vars = std::mem::take(table);
+        match self.host.park_vars(key, vars) {
+            Ok(()) => Some(own),
+            Err(mut vars) => {
+                vars.extend(own);
+                *self.code_table() = vars;
+                None
+            }
+        }
+    }
+
+    fn unpark(&mut self, parked: Option<Vec<Var>>) {
+        if let Some(own) = parked {
+            let mut vars = self.host.unpark_vars();
+            vars.extend(own);
+            *self.code_table() = vars;
+        }
+    }
+
+    /// Таблица переменных самого кода: внутри функции `block` — её собственная.
+    fn code_table(&mut self) -> &mut Vec<Var> {
+        match &mut self.classes.top {
+            Some((vars, _)) => vars,
+            None => &mut self.block,
+        }
     }
 
     fn execute(&mut self, code: &[Stmt]) -> Result<Flow> {
@@ -373,7 +418,7 @@ impl<'a> Ctx<'a> {
             Stmt::Decl(ty, names) => {
                 for (n, init) in names {
                     if let Some(e) = init {
-                        let value = cast(&default_of(ty), self.eval(e)?);
+                        let value = assigned(&default_of(ty), self.eval(e)?)?;
                         if let Some(slot) = self.var_mut(n) {
                             *slot = value;
                         }
@@ -392,7 +437,7 @@ impl<'a> Ctx<'a> {
                 Ok(Flow::Normal)
             }
             Stmt::If(c, a, b) => {
-                if self.eval(c)?.truthy() {
+                if self.condition(c)? {
                     self.stmt(a)
                 } else if let Some(b) = b {
                     self.stmt(b)
@@ -556,7 +601,7 @@ impl<'a> Ctx<'a> {
             let value = match (vals.next(), &p.default) {
                 // Значение приводится к объявленному виду.
                 (Some(v), _) if p.by_ref() => v,
-                (Some(v), _) => cast(&default_of(&p.ty), v),
+                (Some(v), _) => assigned(&default_of(&p.ty), v)?,
                 (None, Some(e)) => cast(&default_of(&p.ty), self.eval(e)?),
                 (None, None) if p.by_ref() => Value::Kind(10),
                 (None, None) => default_of(&p.ty),
@@ -650,7 +695,12 @@ impl<'a> Ctx<'a> {
         crate::lang::funcs(&code, &mut self.funcs);
         let visible = rest.len() < 2 || (self.classes.init && self.depth == 0);
         let prev = self.string_scope.replace((base, visible));
+        let own_from = self.own_from;
+        if self.classes.top.is_none() {
+            self.own_from = own_from.or(Some(base));
+        }
         let r = self.body(&code);
+        self.own_from = own_from;
         let value = match (&r, &result) {
             (Ok(()), Some(n)) => self.var_mut(n).map_or(Value::Empty, |v| v.share()),
             _ => Value::Empty,
@@ -660,6 +710,15 @@ impl<'a> Ctx<'a> {
         self.funcs.truncate(base_funcs);
         r.map_err(|e| fail(&e))?;
         Ok(value)
+    }
+
+    /// Условие `if`, `while`, `for`; ссылка без цели — ошибка.
+    fn condition(&mut self, e: &Expr) -> Result<bool> {
+        let v = self.eval(e)?;
+        if no_target(&v) {
+            return Err(no_target_error("в условии"));
+        }
+        Ok(v.truthy())
     }
 
     fn looped(
@@ -678,7 +737,7 @@ impl<'a> Ctx<'a> {
                 return Err(ScriptError::Run("слишком много витков цикла".into()));
             }
             if let Some(c) = cond
-                && !self.eval(c)?.truthy()
+                && !self.condition(c)?
             {
                 return Ok(Flow::Normal);
             }
@@ -751,7 +810,11 @@ impl<'a> Ctx<'a> {
                     .ok_or_else(|| ScriptError::Run(format!("нет связи с переменной {n}")))?,
             },
             Expr::Unary(op, a) => {
-                let v = unary(op, self.eval(a)?);
+                let v = self.eval(a)?;
+                if no_target(&v) {
+                    return Err(no_target_error(&format!("под «{op}»")));
+                }
+                let v = unary(op, v);
                 self.temporary(e, v, false)
             }
             Expr::Binary(op, a, b) => {
@@ -777,7 +840,7 @@ impl<'a> Ctx<'a> {
             Expr::Assign(target, value) => {
                 let v = self.eval(value)?;
                 self.edit_cell(target, |slot, owner| {
-                    *slot = no_cycle(cast(slot, v), owner)?;
+                    *slot = no_cycle(assigned(slot, v)?, owner)?;
                     Ok(slot.share())
                 })?
             }
@@ -964,7 +1027,10 @@ impl<'a> Ctx<'a> {
         {
             let desc = desc.clone();
             let (a, _) = self.args(args)?;
-            return self.host.library_call(&desc, &a).map_err(ScriptError::Run);
+            let parked = self.park();
+            let r = self.host.library_call(&desc, &a);
+            self.unpark(parked);
+            return r.map_err(ScriptError::Run);
         }
         if function.is_none()
             && self
@@ -1019,8 +1085,10 @@ impl<'a> Ctx<'a> {
             ("Rnd", [a, b]) => Ok(Value::Int(
                 self.host.rnd(a.as_i64() as i32, b.as_i64() as i32),
             )),
-            ("ArrayDim", [Value::Array(a)]) => Ok(Value::Int(a.len() as i32)),
-            ("ArrayDim", [_]) => Ok(Value::Int(0)),
+            ("ArrayDim", [Value::Array(a), ..]) => Ok(Value::Int(a.len() as i32)),
+            ("ArrayDim", [_, ..]) => {
+                Err(ScriptError::Run("Error.Script ArrayDim - not array".into()))
+            }
             ("ChangeState", [n, rest @ ..]) => {
                 let ship = match rest.first() {
                     Some(s) => s.as_i64() as u32,
@@ -1070,12 +1138,19 @@ impl<'a> Ctx<'a> {
                     self.host.arg_names(names);
                 }
                 let pins = pin_cells(&from, |_| by_ref);
+                let parked = self.park();
                 let r = (self.host)
                     .try_call_vars(name, &vals, self.globals, self.locals)
                     .map_err(crate::host_error)
                     .and_then(|v| v.ok_or_else(|| ScriptError::Run(format!("нет функции {name}"))));
+                self.unpark(parked);
                 unpin_cells(&mut from, pins);
                 for (i, x) in self.host.out_args() {
+                    if !by_ref && vals.get(i).is_some_and(no_target) {
+                        return Err(ScriptError::Run(format!(
+                            "Type error: {name}, ссылка без цели"
+                        )));
+                    }
                     // Функция игры заполняет сам массив-аргумент, где бы он ни лежал: видно всем его владельцам.
                     if !by_ref
                         && let (Some(Value::Array(old)), Value::Array(new)) = (vals.get(i), &x)
@@ -1107,6 +1182,7 @@ impl Ctx<'_> {
 
     fn run_nested_codes(&mut self) -> Result<()> {
         for (cur, code) in self.host.nested() {
+            let parked = self.park();
             let saved_ship = self.host.switch_ship(&cur);
             let saved_cur = self.var_mut("CurShip").map(|v| std::mem::replace(v, cur));
             // Вход в состояние — «состояние выполнено» нет.
@@ -1119,25 +1195,25 @@ impl Ctx<'_> {
             let saved_refs = std::mem::take(&mut self.refs);
             let classes = std::mem::take(&mut self.classes);
             let saved_error = self.caught.take();
-            let key = match code.first() {
-                Some(Stmt::Scope(k)) => Some(*k),
-                _ => None,
-            };
-            let vars = key
-                .and_then(|k| self.host.block_vars(k))
-                .map(std::mem::take)
-                .unwrap_or_default();
+            let key = scope_key(&code);
+            let saved_key = std::mem::replace(&mut self.key, key);
+            let saved_from = self.own_from.take();
+            let vars = key.map_or_else(Vec::new, |k| self.host.load_vars(k));
             self.open_scope(&code, vars);
             // ChangeState может снова войти в код дня до возврата из предыдущего.
             // Учитываем и его в общем пределе глубины исполнения.
             let r = self.inner_body(&code);
             self.temps = outer;
-            if let Some(slot) = key.and_then(|k| self.host.block_vars(k)) {
-                *slot = std::mem::take(&mut self.block);
+            if let Some(k) = key {
+                let vars = std::mem::take(&mut self.block);
+                self.host.store_vars(k, vars);
             }
+            self.key = saved_key;
+            self.own_from = saved_from;
             self.caught = saved_error;
             self.classes = classes;
             self.block = saved_block;
+            self.unpark(parked);
             self.funcs = saved_funcs;
             self.refs = saved_refs;
             if let (Some(v), Some(slot)) = (saved_cur, self.var_mut("CurShip")) {
@@ -1244,8 +1320,9 @@ impl Ctx<'_> {
         }
     }
 
-    /// `ArrayFind(м, знач)` — номер первого равного значения того же вида (целое, dword, строка, дробное), нет — −1;
-    /// `ArrayFindInSorted(м, знач)` — то же в отсортированном массиве целых, пустой массив — ошибка: три шага интерполяции, затем поиск в оставшемся интервале.
+    /// `ArrayFind(м, знач)` — номер первого равного значения, нет — −1: вид сравнения задаёт `знач` (целое, dword, строка,
+    /// дробное), каждый элемент приводится к нему, пустой — 0 и пустая строка; `знач` другого вида — всегда −1. `ArrayFindInSorted(м, знач)` — в отсортированном массиве целых: три
+    /// шага интерполяции, затем поиск в оставшемся интервале; пустой массив — ошибка.
     fn array_find(&mut self, name: &str, args: &[Expr]) -> Result<Value> {
         let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
             return Err(ScriptError::Run(format!(
@@ -1255,19 +1332,19 @@ impl Ctx<'_> {
         let arr = self.eval(a)?;
         let v = self.eval(b)?;
         let Value::Array(list) = arr else {
-            return Ok(Value::Int(-1));
+            return Err(ScriptError::Run(format!("Error.Script {name} - not array")));
         };
         if name == "ArrayFindInSorted" && list.is_empty() {
             return Err(ScriptError::Run("ArrayFindInSorted: пустой массив".into()));
         }
         if name == "ArrayFindInSorted" {
-            return Ok(Value::Int(find_sorted(&list.items(), v.as_i64())));
+            return Ok(Value::Int(find_sorted(&list.items(), to_int(&v).into())));
         }
-        let same = |x: &Value| match (x, &v) {
-            (Value::Int(p), Value::Int(q)) => p == q,
-            (Value::Dword(p), Value::Dword(q)) => p == q,
-            (Value::Str(p), Value::Str(q)) => p == q,
-            (Value::Float(p), Value::Float(q)) => p == q,
+        let same = |x: &Value| match &v {
+            Value::Int(q) => to_int(x) == *q,
+            Value::Dword(q) => to_int(x) as u32 == *q,
+            Value::Str(q) => text(x) == *q,
+            Value::Float(q) => number(x) == *q,
             _ => false,
         };
         let at = list.items().iter().position(|x| same(&x.value));
@@ -1288,6 +1365,7 @@ impl Ctx<'_> {
         // В том числе ArraySort(t['keys'], t['values']). До проверки всех аргументов исходные массивы не трогаем.
         let mut arrs: Vec<Array> = Vec::new();
         let mut seed = None;
+        let mut mismatch = false;
         for (i, a) in args.iter().enumerate().skip(lead) {
             let may_seed = name == "ArrayRandomize" && i + 1 == args.len() && !arrs.is_empty();
             if !matches!(a, Expr::Name(_) | Expr::Index(_, _)) && may_seed {
@@ -1298,12 +1376,10 @@ impl Ctx<'_> {
             match self.eval(a)? {
                 Value::Array(values) => arrs.push(values),
                 v if may_seed => seed = Some(v.as_i64() as u32),
-                _ => {
-                    return Err(ScriptError::Run(format!(
-                        "{name}: аргумент {} — не массив",
-                        i + 1
-                    )));
+                _ if arrs.is_empty() => {
+                    return Err(ScriptError::Run(format!("Error.Script {name} - not array")));
                 }
+                _ => mismatch = true,
             }
         }
         if arrs.is_empty() {
@@ -1312,9 +1388,17 @@ impl Ctx<'_> {
             )));
         }
         let len = arrs[0].len();
+        if len < 2 {
+            return Ok(Value::Empty);
+        }
+        if mismatch {
+            return Err(ScriptError::Run(format!(
+                "Error.Script {name} - type mismatch"
+            )));
+        }
         let ok = arrs.iter().all(|a| a.len() == len);
         if ok {
-            let key = |a: &[Array], i: usize| a[0].items()[i].value.as_i64();
+            let key = |a: &[Array], i: usize| to_int(&a[0].items()[i].value);
             let swap = |a: &[Array], i: usize, j: usize| {
                 for x in a {
                     x.swap(i, j);
@@ -1338,7 +1422,7 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                _ if len >= 2 => {
+                _ => {
                     let hi = (len - 1) as i32;
                     let mut own = seed;
                     for _ in 0..first.max(0) {
@@ -1351,11 +1435,12 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                _ => {}
             }
         }
         if !ok {
-            return Err(ScriptError::Run(format!("{name}: размеры массивов разные")));
+            return Err(ScriptError::Run(format!(
+                "Error.Script {name} - size mismatch"
+            )));
         }
         Ok(Value::Empty)
     }
@@ -1395,8 +1480,34 @@ fn text(v: &Value) -> String {
     }
 }
 
+/// Ссылка без цели: параметр `ref`, которому аргумент не передан, и местная `ref x;`.
+fn no_target(v: &Value) -> bool {
+    matches!(v, Value::Kind(10))
+}
+
+fn no_target_error(place: &str) -> ScriptError {
+    ScriptError::Run(format!("ссылка без цели {place}"))
+}
+
+/// Присваивание `value` в `slot` ([`cast`]); ссылка без цели виду не научит: в пустую переменную — ошибка.
+fn assigned(slot: &Value, value: Value) -> Result<Value> {
+    if matches!(slot, Value::Empty) && no_target(&value) {
+        return Err(no_target_error("в пустую переменную"));
+    }
+    Ok(cast(slot, value))
+}
+
+/// Ключ переменных кода из него самого.
+fn scope_key(code: &[Stmt]) -> Option<usize> {
+    match code.first() {
+        Some(Stmt::Scope(k)) => Some(*k),
+        _ => None,
+    }
+}
+
 fn cast(slot: &Value, value: Value) -> Value {
     match slot {
+        Value::Kind(10) => Value::Kind(10),
         Value::Array(_) if !matches!(value, Value::Array(_)) => Value::array(Vec::new()),
         Value::Instance(_) | Value::Kind(8) if !matches!(value, Value::Instance(_)) => {
             Value::Kind(8)
@@ -1416,7 +1527,8 @@ fn number(v: &Value) -> f64 {
 fn default_of(ty: &str) -> Value {
     match ty {
         "int" => Value::Int(0),
-        "dword" | "ref" => Value::Dword(0),
+        "dword" => Value::Dword(0),
+        "ref" => Value::Kind(10),
         "float" => Value::Float(0.0),
         "str" => Value::Str(String::new()),
         "array" => Value::array(Vec::new()),
@@ -1465,6 +1577,9 @@ fn as_text(v: &Value) -> String {
 /// вида левого, у прочих (сравнения, `%`, битовые, сдвиги, `&&`, `||`) — целое: строка `'0'` / `'1'` → 0 / 1, пустая —
 /// 0, дробное — без дробной части.
 fn binary(op: &str, x: &Value, y: &Value) -> Result<Value> {
+    if no_target(x) {
+        return Err(no_target_error(&format!("слева от «{op}»")));
+    }
     if matches!(x, Value::Empty) {
         return match op {
             "+" | "-" | "*" | "/" => Ok(Value::Empty),
@@ -1595,7 +1710,7 @@ fn int_op(op: &str, a: i64, b: i64) -> Result<i64> {
 }
 
 fn find_sorted(list: &[Var], needle: i64) -> i32 {
-    let val = |i: usize| list[i].value.as_i64();
+    let val = |i: usize| i64::from(to_int(&list[i].value));
     let (mut lo, mut hi) = (0, list.len() - 1);
     let mut last = lo;
     for step in 0..=3 {

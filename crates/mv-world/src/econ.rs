@@ -308,12 +308,12 @@ pub(crate) fn level(w: &World, index: usize) -> i32 {
     i32::from(w.ai.difficulty.get(index).copied().unwrap_or(0))
 }
 
-/// Сжатие вилки цен по уровню.
+/// Сжатие вилки цен по уровню — число `f32` при любом поводе пересчёта.
 fn squeeze(values: &[f64; 5], l: i32) -> f64 {
     match l {
-        ..=0 => values[0],
-        1 => values[1],
-        2 => values[2],
+        ..=0 => r24(values[0]),
+        1 => r24(values[1]),
+        2 => r24(values[2]),
         _ => r24(values[3] + r24(values[4] * f64::from(l - 3))),
     }
 }
@@ -347,9 +347,11 @@ pub struct Bound {
     pub max: i32,
 }
 
-/// Границы всех товаров по номеру дня пересчёта `t` и уровню сложности индекса 1.
+/// Границы всех товаров по номеру дня пересчёта `t` и уровню сложности индекса 1: день 0 и кратный 365 — новая партия
+/// и сутки, прочие — загрузка.
 pub fn bounds(t: u32, difficulty1: i32, rules: &GoodsRules) -> [Bound; GOODS] {
-    bounds_with(&Default::default(), t, difficulty1, rules)
+    let loaded = !t.is_multiple_of(365);
+    bounds_with(&Default::default(), t, difficulty1, rules, loaded)
 }
 
 pub fn bounds_with(
@@ -357,18 +359,26 @@ pub fn bounds_with(
     t: u32,
     difficulty1: i32,
     rules: &GoodsRules,
+    loaded: bool,
 ) -> [Bound; GOODS] {
-    let daily = t != 0 && t.is_multiple_of(365);
-    let r24 = |x: f64| if daily { r24(x) } else { x };
-    let scale = if daily { remap24 } else { remap };
-    let t = f64::from(t);
+    let r24 = |x: f64| if loaded { x } else { r24(x) };
     let (t0, t1) = rules.turns;
-    let kp = scale(t, t0, t1, rules.inflation.0, rules.inflation.1);
-    let ks = scale(t, t0, t1, rules.stock.0, rules.stock.1);
+    let t = f64::from(t);
+    let scale = |base: f64, (low, high): (f64, f64)| {
+        let (low, high) = (r24(base * low), r24(base * high));
+        rd(if t <= t0 {
+            low
+        } else if t >= t1 {
+            high
+        } else {
+            r24(r24(r24(r24(t - t0) / r24(t1 - t0)) * r24(high - low)) + low)
+        })
+    };
+    let price = |base| scale(base, rules.inflation);
     let q = squeeze(&ruleset.squeeze, difficulty1);
     let mut out = [Bound::default(); GOODS];
     for (o, &(stock, min, mid, max)) in out.iter_mut().zip(&ruleset.base) {
-        let (mut lo, md, mut hi) = (rd(r24(kp * min)), rd(r24(kp * mid)), rd(r24(kp * max)));
+        let (mut lo, md, mut hi) = (price(min), price(mid), price(max));
         let d = rd(r24(f64::from(md - lo) * q));
         lo += d;
         if lo >= md - 1 {
@@ -379,7 +389,7 @@ pub fn bounds_with(
             hi = md + 2;
         }
         *o = Bound {
-            stock: rd(r24(ks * stock)),
+            stock: scale(stock, rules.stock),
             min: lo,
             mid: md,
             max: hi,
@@ -908,9 +918,10 @@ struct StarDay {
     tech4: i32,
     has_player: bool,
     faction: bool,
-    dominators: bool,
     days_without_player: i32,
     visible: bool,
+    /// Планеты пишут новости: созвездие видно, коалиция не разгромлена.
+    news: bool,
     constellation: u32,
     /// Торговцы и пираты в космосе звезды — запасённый до первой планеты счёт.
     in_space: [i32; 2],
@@ -962,11 +973,14 @@ impl World {
     }
 
     pub fn price_bounds(&self) -> [Bound; GOODS] {
+        let day = self.price_bounds_day;
         bounds_with(
             &self.rules.balance.economy,
-            self.price_bounds_day,
+            day,
             level(self, 1),
             &self.rules.goods,
+            // В сутках и новой партии день — 0 или кратный 365: другой бывает только от загрузки, и в старых партиях.
+            self.price_bounds_loaded || !day.is_multiple_of(365),
         )
     }
 
@@ -1228,10 +1242,9 @@ impl World {
             .iter()
             .find(|c| c.id == constellation)
             .is_some_and(|c| c.visible);
-        // Один проход по кораблям: есть ли игрок, доминаторы в обычном пространстве звезды, игроки и доминаторы на её
-        // планетах (станции — в [`World::station_turns`]).
+        // Один проход по кораблям: есть ли игрок, игроки и доминаторы на планетах звезды (станции — в
+        // [`World::station_turns`]).
         let has_player = self.ships.values().any(|s| s.human || s.player.is_some());
-        let mut dominators = false;
         let mut landed: Vec<(PlanetId, [i32; GOODS])> = Vec::new();
         let mut dom_landed: Vec<PlanetId> = Vec::new();
         for s in self.ships.in_star(sid) {
@@ -1239,7 +1252,6 @@ impl World {
             if s.hyper {
                 continue;
             }
-            dominators |= s.owner == OWNER_DOMINATORS;
             if let Some(pid) = s.planet {
                 if player && s.ai.days_docked > 1 {
                     landed.push((pid, s.ai.cargo.map(|c| c.count as i32)));
@@ -1249,8 +1261,6 @@ impl World {
                 }
             }
         }
-        // Новость звезды — в начале её суток, до планет.
-        self.star_news(sid);
         let in_space = self.traders_and_pirates(sid);
         // Счётчик «дней без порождения» растёт в начале суток звезды.
         if let Some(st) = self.stars.get_mut(&sid) {
@@ -1264,9 +1274,9 @@ impl World {
             tech4: level(self, 4),
             has_player,
             faction: star.ai.faction,
-            dominators,
             days_without_player: star.days_without_player,
             visible,
+            news: visible && !self.coalition_beaten(),
             constellation,
             in_space,
         };
@@ -1545,7 +1555,9 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
             && (i64::from(sd.day) + i64::from(p.seed))
                 .rem_euclid(w.rules.balance.economy.market.event_period)
                 == 0
-            && !sd.dominators
+            // (б) — готовый счёт звезды по виду «доминатор»: только обычный космос, рождённый у прежней планеты — сразу
+            // +1.
+            && w.stars.get(&p.star).is_none_or(|s| s.ai.ship_counts[0] == 0)
             && sd.days_without_player >= w.rules.balance.economy.market.event_gap
             && !p.ai.main_pirate
             && p.ai.flags & 0b1000 == 0
@@ -1576,15 +1588,17 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
                     );
                     econ.government = new;
                     revolution_relations(w, &mut p.ai.relations, new);
-                    let subs = [("Star", w.star_name(p.star)), ("Planet", p.name.clone())];
-                    let key = format!("GalaxyNews.Planet.Revolution.{new}");
-                    w.galaxy_news(
-                        REVOLUTION_NEWS,
-                        &key,
-                        (sd.day as i32 / 10).wrapping_mul(p.seed),
-                        &subs,
-                        false,
-                    );
+                    if sd.news {
+                        let subs = [("Star", w.star_name(p.star)), ("Planet", p.name.clone())];
+                        let key = format!("GalaxyNews.Planet.Revolution.{new}");
+                        w.galaxy_news(
+                            REVOLUTION_NEWS,
+                            &key,
+                            (sd.day as i32 / 10).wrapping_mul(p.seed),
+                            &subs,
+                            false,
+                        );
+                    }
                 }
                 Pick::Branch(i) => {
                     let br = &BRANCHES[i];
@@ -1604,7 +1618,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
                             Some(sd.event_days),
                         );
                     }
-                    if sd.visible {
+                    if sd.news {
                         let subs = [("Star", w.star_name(p.star)), ("Planet", p.name.clone())];
                         let off = (sd.day as i32 / 10).wrapping_mul(p.seed);
                         w.galaxy_news(br.news, br.key, off, &subs, false);
@@ -1766,9 +1780,15 @@ impl World {
     }
 
     /// Враг станции числится в другой звезде или его нет; корабль в
-    /// гипере уже числится в звезде назначения.
-    fn station_enemy_gone(&self, s: &Ship) -> bool {
-        s.ai.enemy != 0 && self.ships.get(&s.ai.enemy).is_none_or(|e| e.star != s.star)
+    /// гипере уже числится в звезде назначения, ушедший в гарнизон — в звезде своей планеты.
+    pub(crate) fn station_enemy_gone(&self, s: &Ship) -> bool {
+        s.ai.enemy != 0 && self.enemy_star(s.ai.enemy) != Some(s.star)
+    }
+
+    /// Звезда, за которой числится корабль `id`, стоящий и в гарнизоне: ссылка «враг» ведёт и к нему.
+    pub(crate) fn enemy_star(&self, id: ShipId) -> Option<StarId> {
+        let guard = || self.garrison.values().flatten().find(|g| g.id == id);
+        self.ships.get(&id).or_else(guard).map(|e| e.star)
     }
 
     /// Сутки станции до целей орудиям, магазина и рынка, без своих тяг: ветка «раз в ≈ 60 суток»

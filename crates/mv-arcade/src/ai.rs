@@ -822,7 +822,8 @@ fn move_to(b: &mut Battle, i: usize, goal: Pos, zone: usize, route: &mut Option<
     true
 }
 
-/// Стрельба: по каждому врагу, первой группой и второй (без вида 17).
+/// Стрельба: по каждому врагу, первой группой и второй. «Сразу», без условий, вид 17 стреляет только в
+/// первой группе; во второй он — обычное орудие.
 fn shoot(b: &mut Battle, i: usize, enemies: &[u32]) {
     let pos = b.objs[i].pos;
     for &e in enemies {
@@ -842,7 +843,7 @@ fn shoot(b: &mut Battle, i: usize, enemies: &[u32]) {
             let in_range = d <= slot.range;
             let fire = match k {
                 13 => true,
-                17 => g == 0,
+                17 if g == 0 => true,
                 12 | 14 => in_range,
                 _ if a.abs() < 5.0 => {
                     in_range

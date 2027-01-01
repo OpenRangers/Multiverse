@@ -12,6 +12,8 @@ pub(super) struct Sky {
     pub(super) moons: HashMap<(u32, usize), super::moons::MoonClock>,
     visible: Option<(u32, u64)>,
     previous: Option<(u32, u64)>,
+    /// Анимации планет с графикой станции: идут, только пока сцена показана.
+    planet_stations: HashMap<u32, Shown>,
     wind: Vec<Particle>,
     focus: [Focus; 2],
     reference: Option<(f32, f32)>,
@@ -63,7 +65,7 @@ pub(super) struct Pace {
     /// Экран системы открыт (или повтор перешёл к другим суткам) на этом кадре.
     pub(super) opened: bool,
     /// Счётчики планет заводятся заново: открытие и начало плёнки суток.
-    restart: bool,
+    pub(super) restart: bool,
     /// Мс и целых тактов с прошлого кадра.
     ms: u64,
     ticks: u64,
@@ -280,6 +282,13 @@ impl Sky {
         self.live_turns = None;
         self.turn_star = None;
         self.image_ms = 0;
+        self.planet_stations.clear();
+    }
+    /// Мс анимации планеты `id` с графикой станции.
+    pub(super) fn planet_station_ms(&mut self, id: u32, now: u64) -> u64 {
+        let s = self.planet_stations.entry(id).or_default();
+        s.step(self.frame, now, 1);
+        s.elapsed
     }
     /// Экран системы открыт, и окна поверх него нет: сцена идёт.
     pub(super) fn is_shown(&self) -> bool {
@@ -658,11 +667,8 @@ impl Game {
             }
             let system = self.stars.iter().find(|s| s.id == star.id);
             let seed = system.map_or(star.id, |s| s.seed as u32);
-            let radius = system
-                .map(|s| s.map_radius)
-                .filter(|v| *v > 0.)
-                .unwrap_or(r);
-            let n = comet_count(radius, mode, counts, &self.stars);
+            // Своя половина диаметра — пересчитанная, наименьшая и наибольшая — запомненные.
+            let n = comet_count(r, mode, counts, &self.stars);
             for key in comet_styles(&paths, seed, n) {
                 self.sky
                     .comets
@@ -675,9 +681,11 @@ impl Game {
         // `Time = 20` — шаг за такт сцены.
         let steps = self.sky.pace.ticks;
         if steps > 0 {
+            // К планете с графикой станции кометы не тянутся и о неё не взрываются.
             let planets: Vec<_> = star
                 .planets
                 .iter()
+                .filter(|p| !self.scene.planet_stations.contains_key(&p.id))
                 .filter_map(|p| {
                     poses
                         .iter()

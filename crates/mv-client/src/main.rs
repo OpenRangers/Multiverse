@@ -2093,6 +2093,7 @@ impl ApplicationHandler for App {
                     if let Some(w) = &gfx.window {
                         d.focus(w, *on);
                     }
+                    audio::active(*on, d.full());
                     if !on {
                         self.mods = Default::default();
                         match self.mode.as_mut() {
@@ -2865,6 +2866,7 @@ fn log() -> impl tracing_subscriber::util::SubscriberInitExt {
 fn main() -> anyhow::Result<()> {
     // Первым — чтобы освободиться последним: сохранения партий, из которых игрок вышел, доходят и после окна.
     let _leaving = leaving::AtExit;
+    screens::bug_report::started();
     #[cfg(windows)]
     let clicked = detach_console();
     // Обновление с сервера: своя программа — до замены файлов; прежние файлы прошлой замены — прочь.

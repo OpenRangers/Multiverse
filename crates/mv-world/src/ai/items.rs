@@ -130,13 +130,14 @@ pub(crate) fn hook_power(v: &View, s: &Ship) -> i32 {
 }
 
 /// Крюк корабля может поднять предмет и корабль берёт его в учёт: не спутник (вид 73), по силе крюка, не в списке
-/// «недавно выброшенных» этим кораблём; именной предмет скрипта и помеченный «уничтожить» NPC не берёт, как и крюк ([`crate::aim::hook_takes`]).
+/// «недавно выброшенных» этим кораблём; именной предмет скрипта, «пример астероида» и помеченный «уничтожить» NPC не берёт, как и крюк ([`crate::aim::hook_takes`]).
 fn liftable(w: &World, s: &Ship, power: i32, i: &AiItem) -> bool {
     i.kind != 73
         && i.size <= power.max(0)
         && !s.ai.dropped.contains(&i.id)
         && w.ai.space_gear.get(&i.id).is_none_or(|g| g.destroy <= 0)
         && !crate::aim::named_script_item(w, i.id)
+        && !crate::aim::example_asteroid(w, s.star, i.id, i.kind)
 }
 
 /// Предметы звезды, которые крюк может поднять и корабль берёт в учёт: список звезды, потом летящие.
