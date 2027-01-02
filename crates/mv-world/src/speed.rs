@@ -121,9 +121,10 @@ impl World {
         self.item_bonus_for(it, key, bonus_number(key))
     }
 
-    /// [`World::item_bonus`] для корабля `s`: корабль не под расовым ограничением особого модуля — 0.
+    /// [`World::item_bonus`] для корабля `s`: корабль не под расовым ограничением особого модуля или не владеет техникой
+    /// предмета — 0.
     pub(crate) fn worn_bonus(&self, s: &Ship, it: &GearItem, key: &str) -> i32 {
-        if self.module_suits(s, it) {
+        if self.usable_by_tech(s, it) && self.module_suits(s, it) {
             self.item_bonus(it, key)
         } else {
             0
@@ -138,13 +139,28 @@ impl World {
             .sum()
     }
 
+    /// Сумма бонуса `key` всех модулей предмета — особого, обычного и дополнительных с их числом; значения шаблонов как
+    /// есть, без поправки акрина.
+    pub(crate) fn modules_sum(&self, it: &GearItem, key: &str) -> i64 {
+        let number = bonus_number(key);
+        let get = |m: &ModRef| i64::from(self.micro.bonus(m, key, number));
+        let one: i64 = it.special.iter().chain(&it.mm).map(get).sum();
+        let extra: i64 = it.extra.iter().map(|(m, n)| get(m) * i64::from(*n)).sum();
+        one + extra
+    }
+
     fn item_bonus_for(&self, it: &GearItem, key: &str, number: Option<u8>) -> i32 {
         let get = |m: &ModRef| self.micro.bonus(m, key, number);
         let mut b = it.special.as_ref().map_or(0, get);
         for (m, n) in &it.extra {
             b += get(m) * n;
         }
-        // Сами бонусы акрина не пересчитываются.
+        self.akrin_scaled(it, key, b)
+    }
+
+    /// Бонус `b` вида `key` с поправкой бонусов акрина обычного модуля предмета: ухудшение — на `Penalty` %, иначе — на
+    /// `Eff` %. Сами бонусы акрина не пересчитываются.
+    pub(crate) fn akrin_scaled(&self, it: &GearItem, key: &str, b: i32) -> i32 {
         if b != 0
             && !key.starts_with("bonExtraAkrin")
             && let Some(t) = it.mm.as_ref().and_then(|m| self.template(m))
@@ -159,47 +175,69 @@ impl World {
                 })
                 .copied()
                 .unwrap_or(0);
-            b += round_even(f64::from(f) * f64::from(b) * 0.0001) as i32;
+            return b + round_even(f64::from(f) * f64::from(b) * 0.0001) as i32;
         }
         b
     }
 
-    /// Суммарный бонус вида `key` корабля: собственный бонус (первая запись вида), корпус всегда, надетые годные
-    /// предметы и надетые целые артефакты; предмет, под расовое ограничение особого модуля
-    /// которого корабль не подходит, бонусов не даёт ([`World::module_suits`]).
+    /// Вклад надетого предмета снаряжения `it` (не корпуса) в сумму `key` корабля ([`World::ship_bonus`]).
+    pub(crate) fn gear_share(&self, s: &Ship, it: &GearItem, key: &str) -> i32 {
+        self.worn_share(s, it, key, bonus_number(key))
+    }
+
+    fn worn_share(&self, s: &Ship, it: &GearItem, key: &str, number: Option<u8>) -> i32 {
+        // Обычный модуль лишь масштабирует уже имеющийся бонус предмета, а сам даёт кораблю только навыки и вместимость
+        // стимуляторов; массу модуля корпуса прибавляет [`World::ship_mass`].
+        // Урон, дальность и скорость ракет орудия в сумму корабля не идут: они уже в самом орудии.
+        let counts = it.installed
+            && !(it.broken && (TANK..=WEAPON_LAST).contains(&it.kind))
+            && !(matches!(number, Some(9..=12 | 33))
+                && (WEAPON_FIRST..=WEAPON_LAST).contains(&it.kind))
+            && self.usable_by_tech(s, it);
+        if counts {
+            self.any_share(s, it, key, number)
+        } else {
+            0
+        }
+    }
+
+    /// Бонус `key` предмета, который в сумму корабля входит: особый и добавочные модули, у навыков и вместимости
+    /// стимуляторов — и обычный.
+    fn any_share(&self, s: &Ship, it: &GearItem, key: &str, number: Option<u8>) -> i32 {
+        let own = matches!(number, Some(22..=27 | 37));
+        let mm = it.mm.as_ref().filter(|_| own);
+        if it.special.is_none() && it.extra.is_empty() && mm.is_none() || !self.module_suits(s, it)
+        {
+            return 0;
+        }
+        self.item_bonus_for(it, key, number) + mm.map_or(0, |m| self.micro.bonus(m, key, number))
+    }
+
+    /// Суммарный бонус вида `key` корабля: собственный бонус (первая запись вида), корпус (первый в списке, без отметки
+    /// «надет»), надетые предметы — все годные по технике — и надетые целые артефакты, у которых техника не смотрится; предмет, под расовое ограничение особого модуля которого корабль не
+    /// подходит, бонусов не даёт ([`World::module_suits`]).
     pub fn ship_bonus(&self, s: &Ship, key: &str) -> i32 {
         let cfg = &self.rules.balance.propulsion;
         let number = bonus_number(key);
         let mut sum = number
             .and_then(|k| s.gear.bonuses.iter().find(|b| b.0 == k))
             .map_or(0, |b| b.1);
-        // Обычный модуль лишь масштабирует уже имеющийся бонус предмета, а сам даёт кораблю только навыки и вместимость
-        // стимуляторов; массу модуля корпуса прибавляет [`World::ship_mass`].
-        // Урон, дальность и скорость ракет орудия в сумму корабля не идут: они уже в самом орудии.
-        let gun_own = matches!(number, Some(9..=12 | 33));
+        // Модулей у большинства вещей нет: отсеиваем их до проверок техники.
         let own = matches!(number, Some(22..=27 | 37));
-        let module = |it: &GearItem| match &it.mm {
-            Some(m) if own => self.micro.bonus(m, key, number),
-            _ => 0,
-        };
-        let has_bonus =
+        let has_module =
             |it: &&GearItem| it.special.is_some() || !it.extra.is_empty() || own && it.mm.is_some();
-        for it in s.gear.equipment.iter().filter(has_bonus) {
-            let counts = it.kind == HULL
-                || (it.installed
-                    && !(it.broken && (TANK..=WEAPON_LAST).contains(&it.kind))
-                    && self.usable_by_tech(s, it));
-            if counts
-                && !(gun_own && (WEAPON_FIRST..=WEAPON_LAST).contains(&it.kind))
-                && self.module_suits(s, it)
-            {
-                sum += self.item_bonus_for(it, key, number) + module(it);
-            }
+        let gear = &s.gear.equipment;
+        if let Some(h) = gear.iter().find(|i| i.kind == HULL).filter(has_module)
+            && self.usable_by_tech(s, h)
+        {
+            sum += self.any_share(s, h, key, number);
         }
-        for it in s.gear.artifacts.iter().filter(has_bonus) {
-            if it.installed && !it.broken && self.usable_by_tech(s, it) && self.module_suits(s, it)
-            {
-                sum += self.item_bonus_for(it, key, number) + module(it);
+        for it in gear.iter().filter(|i| i.kind != HULL).filter(has_module) {
+            sum += self.worn_share(s, it, key, number);
+        }
+        for it in s.gear.artifacts.iter().filter(has_module) {
+            if it.installed && !it.broken {
+                sum += self.any_share(s, it, key, number);
             }
         }
         // Магнит: при `Round(сила) ≥ 1` — сканер и защита `−м`, дальность оружия `−10м`, радар `−100м`.

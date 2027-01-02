@@ -58,7 +58,25 @@ impl Fold {
                         },
                         "+" if !after_value => continue,
                         "!" | "~" => Unit::Op(op, true),
-                        "-" => Unit::Op(op, !after_value),
+                        "-" => {
+                            let unary = !after_value
+                                || matches!(u.last(), Some(Unit::Val(Expr::Str(_), _)));
+                            if unary
+                                && !matches!(
+                                    it.as_slice().first(),
+                                    Some(
+                                        Tok::Int(_)
+                                            | Tok::Dword(_)
+                                            | Tok::Float(_)
+                                            | Tok::Name(_)
+                                            | Tok::Op("(")
+                                    )
+                                )
+                            {
+                                return bad("нет операнда унарного минуса".into());
+                            }
+                            Unit::Op(op, unary)
+                        }
                         o if o == "=" || LEVELS.iter().any(|l| l.contains(&o)) => {
                             Unit::Op(op, false)
                         }

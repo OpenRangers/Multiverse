@@ -93,6 +93,30 @@ fn parameter_path(dir: &Path, name: &str) -> Option<PathBuf> {
     Some(p)
 }
 
+fn replace_parameters(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(
+        ".mv-settings-{}-{}.tmp",
+        std::process::id(),
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
 fn parameters(dir: &Path, file: &str, key: &str, set: Option<&str>) -> Option<String> {
     if key.is_empty()
         || key.contains(['=', '\n', '\r', '\0'])
@@ -109,31 +133,41 @@ fn parameters(dir: &Path, file: &str, key: &str, set: Option<&str>) -> Option<St
     let src = std::str::from_utf8(&bytes)
         .map(|s| s.trim_start_matches('\u{feff}').to_owned())
         .unwrap_or_else(|_| mv_data::install::decode_text(&bytes));
-    let mut out = Vec::new();
+    let mut data = String::new();
     let mut previous = None;
-    for line in src.lines() {
-        if previous.is_none()
-            && let Some((name, value)) = line.split_once('=')
-            && key == name
-        {
-            previous = Some(value.to_owned());
-            if let Some(new) = set {
-                out.push(format!("{key}={new}"));
-                continue;
-            }
+    let replacement = set.map(|v| format!("{key}={v}"));
+    let mut push = |line: &str| {
+        if !data.is_empty() {
+            data.push_str("\r\n");
         }
-        out.push(line.to_owned());
-    }
-    if let Some(new) = set {
-        if previous.is_none() {
-            out.push(format!("{key}={new}"));
-        }
-        let data = out.join("\r\n") + "\r\n";
-        if data.len() > 1024 * 1024 {
+        // У одного имени бывает много вхождений. Ограничиваем размер в ходе замены.
+        if data.len() + line.len() > 1024 * 1024 {
             return None;
         }
-        std::fs::create_dir_all(dir).ok()?;
-        std::fs::write(p, data).ok()?;
+        data.push_str(line);
+        Some(())
+    };
+    for line in src.lines() {
+        let (name, value) = line.split_once('=').unwrap_or((line, line));
+        if key == name {
+            let Some(new) = &replacement else {
+                return Some(value.to_owned());
+            };
+            previous = Some(value.to_owned());
+            push(new)?;
+        } else if set.is_some() {
+            push(line)?;
+        }
+    }
+    if let Some(new) = replacement {
+        if previous.is_none() {
+            push(&new)?;
+        }
+        use std::io::Write;
+        if let Err(e) = replace_parameters(&p, |file| file.write_all(data.as_bytes())) {
+            eprintln!("Не удалось сохранить параметры мода: {e}");
+            return None;
+        }
     }
     Some(previous.unwrap_or_default())
 }

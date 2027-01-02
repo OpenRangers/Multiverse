@@ -103,20 +103,19 @@ impl World {
         };
         s.ai.prison = 0;
         self.ach_stat(sid, crate::achievements::Stat::PrisonBail, 1);
-        let Some(s) = self.ships.get_mut(&ship) else {
+        let Some(s) = self.ships.get(&ship) else {
             return Err(Reject::NoPlayer);
         };
-        if s.ai.script_absolute == 0 {
-            // Скорость не положительна — приказ снимается, корабль остаётся на планете.
-            s.order = if s.speed <= 0.0 {
-                Order::none()
-            } else {
-                Order {
-                    kind: OrderKind::TakeOff,
-                    ..Order::default()
-                }
-            };
-        }
+        // Обычная выдача учитывает замок, положение планеты, соседей и направление взлёта.
+        let order = if s.speed <= 0.0 || self.day_speed(s) <= 0.0 {
+            Order::none()
+        } else {
+            Order {
+                kind: OrderKind::TakeOff,
+                ..Order::default()
+            }
+        };
+        self.give_order(ship, order);
         Ok(())
     }
 }

@@ -1116,21 +1116,26 @@ impl World {
             let in_hole = call.hole.is_some() || self.arcade_in_hole(call);
             // Счёт и звание предшествуют событиям и наградам. Формулы розыгрыша
             // сами накапливают BK, им нужен счёт на входе.
+            let mut ready = false;
             let before = self.ships.get_mut(&to).map(|s| {
                 let initial = s.ai.special_wins;
                 s.ai.special_wins[0] = s.ai.special_wins[0].saturating_add(r.hk);
                 s.ai.special_wins[1] = s.ai.special_wins[1].saturating_add(r.bk);
-                let points = if hyper {
+                let points = if hyper && !in_hole {
                     (r.hk.max(0) as u32).saturating_mul(self.rules.balance.arena.hyper_rank as u32)
                 } else {
                     0
                 };
-                self.rules
+                ready = self
+                    .rules
                     .balance
                     .rank
                     .add_rank_points(s, points.saturating_add(r.rank_points));
                 initial
             });
+            if ready {
+                self.rank_ready_message(to);
+            }
             self.travel_rewards(&rc, r, None, before, in_hole);
             // Достижения боя: `HOLEMAN` +1 за каждого убитого в дыре или в гипере,
             // `HOLEPEACE` — победа без выстрела.

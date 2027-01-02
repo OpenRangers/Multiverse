@@ -1,5 +1,5 @@
 use crate::ai::rng::ShipRng;
-use crate::ai::view::LABEL_DOMINATOR;
+use crate::ai::view::OWNER_DOMINATORS;
 use crate::econ::remap;
 use crate::model::*;
 use crate::path::r24;
@@ -414,7 +414,7 @@ impl World {
         let spot = self.health_spot(&s);
         let attacker = self
             .health_attacker(&s)
-            .map(|x| x.look.label == LABEL_DOMINATOR);
+            .map(|x| x.owner == OWNER_DOMINATORS);
         let hull = s
             .gear
             .equipment

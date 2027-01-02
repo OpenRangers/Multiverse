@@ -28,6 +28,9 @@ pub const OFFER_WEAPON: u8 = 50;
 /// Проба улучшения предложения «орудие флагмана»: вместо `I[0,100]` — «подвид 3» без тяг.
 pub const UPGRADE_FLAGSHIP: i32 = -3;
 
+/// Пробы улучшения у предложения не было.
+pub(super) const NO_UPGRADE: i32 = -1;
+
 /// Блоки `Items` для `AverageSize` видов 43…49.
 pub const GEAR_BLOCKS: [&str; 7] = [
     "FuelTanks",
@@ -669,6 +672,15 @@ pub fn offer_set(v: &View, s: &Ship, p: &Planet) -> Option<OfferSet> {
     offer_set_at(v, s, p, v.planet_rng(p), v.galaxy_rng(), v.next_item_id())
 }
 
+/// Проба улучшения `I[0,100]`; особый модуль запрещает улучшение — тяги нет, улучшения тоже.
+pub(super) fn improve_roll(tables: &ShopTables, rng: &mut ShipRng, special: Option<ModRef>) -> i32 {
+    if tables.special_blocks_improvement(special) {
+        NO_UPGRADE
+    } else {
+        rng.int(0, 100)
+    }
+}
+
 /// Владелец (производитель) предмета набора, не корпуса: раса населения планеты, а на планете
 /// владельца 7 — пираты.
 pub(super) fn maker_owner(p: &Planet, race: usize) -> u8 {
@@ -702,7 +714,8 @@ pub fn offer_set_at(
             .get(&p.star)
             .is_some_and(|st| st.ai.constellation == TECH_CONSTELLATION);
     let fix = |m: i32| if in20 { m.max(tech) } else { m };
-    let flagship = hull.hull_kind == 10;
+    // Флагман — по подвиду военного: с особым модулем тип его корпуса 9.
+    let flagship = s.is_military_flagship();
     let own_slots = own_slot_bonuses(s);
     let special_ok = can_special(s, tech);
     // Главная пиратская планета: свои правила владельца корпуса, особого модуля орудия и обычный микромодуль.
@@ -717,7 +730,9 @@ pub fn offer_set_at(
 
     // Корпуса.
     for _ in 0..quota[0] {
-        if let Some((mut o, call)) = planet_hull_one(v, hull, p, &mut rng, &mut grng, true) {
+        if let Some((mut o, call)) =
+            planet_hull_one(v, hull, p, &mut rng, &mut grng, true, flagship)
+        {
             series.push(call);
             o.id = take_id();
             offers.push(o);
@@ -758,7 +773,8 @@ pub fn offer_set_at(
                     (roll, pick.map(|m| m as i32))
                 }
             });
-            let upgrade = rng.int(0, 100);
+            let place = special.and_then(|(_, place)| place);
+            let upgrade = improve_roll(tables, &mut rng, place.map(ModRef::at_place));
             let mm = main
                 .then(|| {
                     ordinary_module(
@@ -823,7 +839,8 @@ pub fn offer_set_at(
         let upgrade = if flagship {
             UPGRADE_FLAGSHIP
         } else {
-            rng.int(0, 100)
+            let place = special.and_then(|(_, place)| place);
+            improve_roll(tables, &mut rng, place.map(ModRef::at_place))
         };
         let tokens = v.w.weapon_tokens(k);
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
@@ -875,7 +892,8 @@ pub fn offer_set_at(
 /// Одно предложение корпуса планеты `p` покупателю с корпусом `hull`: тип, владелец, пробы модуля,
 /// серия (генератор галактики `grng`), уровень, размер, проба улучшения (только при `upgrade`), обычный микромодуль
 /// главной пиратской планеты; тяги — генератора планеты `rng`. Тип или владелец не совпали — `None`. Номер предмета
-/// ставит вызывающий. Станция вида 13 зовёт его с опорной планетой и без пробы улучшения.
+/// ставит вызывающий. Станция вида 13 зовёт его с опорной планетой и без пробы улучшения. `flagship` — покупатель
+/// флагман: тип 10 при любом корпусе (п. 2).
 pub(super) fn planet_hull_one(
     v: &View,
     hull: &GearItem,
@@ -883,13 +901,13 @@ pub(super) fn planet_hull_one(
     rng: &mut ShipRng,
     grng: &mut ShipRng,
     upgrade: bool,
+    flagship: bool,
 ) -> Option<(Offer, SeriesCall)> {
     let tables = &v.w.rules.shop;
     let tech = v.tech;
     let race = usize::try_from(p.race).ok().filter(|r| *r < 5)?;
     // У корпуса берётся изобретение планеты. Подъём до ТУ в созвездии 20 относится к прочему снаряжению.
     let m = i32::from(p.econ.inventions[0]);
-    let flagship = hull.hull_kind == 10;
     let main = p.ai.main_pirate;
     let mut x = hull_type(&v.w.rules.balance.stock, rng, p);
     if flagship {
@@ -947,8 +965,12 @@ pub(super) fn planet_hull_one(
     };
     let lv = level(&v.w.rules.balance.stock, rng, m);
     let sz = hull_size(rng, v, hull, x, flagship, tech);
-    let up = if upgrade { rng.int(0, 100) } else { -1 };
     let hull_special = found.or(hull.special);
+    let up = if upgrade {
+        improve_roll(tables, rng, hull_special)
+    } else {
+        NO_UPGRADE
+    };
     let mm = main
         .then(|| {
             ordinary_module(

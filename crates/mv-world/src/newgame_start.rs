@@ -16,7 +16,7 @@ const DEFENSE: u8 = 49;
 
 /// Тип корпуса доминатора (Клиг) и рейнджера.
 const HULL_KLING: u8 = 6;
-const HULL_RANGER: u8 = 0;
+pub(crate) const HULL_RANGER: u8 = 0;
 
 /// Метка корабля игрока (как у вошедшего в партию, `cmd.rs`).
 const LABEL_PLAYER: u8 = 255;
@@ -386,7 +386,9 @@ impl World {
         s.human = true;
         // Нет поля только у старого сохранения. Новый пилот начинает без смен подданства.
         s.ai.nation_days = Some(Vec::new());
-        s.ai.no_player_days = 0;
+        // «Дней без игрока» — 100, как у всякого нового корабля, иммунитет — 50.
+        s.ai.no_player_days = self.rules.balance.birth_scale.unseen;
+        s.ai.health.immunity = self.rules.balance.founding.immunity;
         self.change_home_relation(id, home, self.rules.balance.opening.home);
         self.local_ship = Some(id);
         self.player_ships_free = vec![id];
@@ -397,7 +399,7 @@ impl World {
 
     /// Одни сутки предпрогона. Номер 0 — только сутки галактики: звезда игрока не
     /// идёт, прочие — без своих суток кораблей и планет; номер 1 — так же урезана звезда игрока; дальше — обычные сутки без
-    /// подготовки его звезды.
+    /// подготовки его звезды. Игрок стоит на домашней планете и проходит свои сутки в номерах 2…300.
     pub fn prerun_day(&mut self, brain: &mut dyn crate::sim::Brain) {
         self.ai.prerun = true;
         self.next_day_with(brain);
@@ -491,6 +493,8 @@ impl World {
             .round_ties_even() as i32
             / 100
             * 100;
+        // При малых параметрах округление до сотен не должно дать нулевой корпус.
+        let size = size.max(100);
         let stage = self.rules.balance.opening.stage(e);
         let weapons: &[u8] = match series {
             2 if stage > 1 => &[13, 4, 4, 9, 15],
@@ -914,6 +918,21 @@ pub(crate) fn exchange_sort_by_key<T, K: Ord>(v: &mut [T], key: impl Fn(&T) -> K
 }
 
 impl World {
+    /// Вес корпуса нового рейнджера от размера `size`, с которым он создан: поправка на сложность и запас
+    /// места сверх снаряжения весом `used`. Цена корпуса остаётся от прежнего размера.
+    pub(crate) fn newbie_hull(&self, size: i32, used: i32) -> i32 {
+        let l7 = self.ai.difficulty[7];
+        let kit = &self.rules.balance.starting_kit;
+        let k_task = self.rules.balance.difficulty.term(l7);
+        let k_event = self.rules.balance.difficulty.event(l7);
+        let mut w =
+            round_tens(f64::from(size) * self.rules.hull_average_size / 500.0 / k_task) as i32;
+        while f64::from(w - used) < kit.reserve / k_event {
+            w += self.rules.balance.voyage.increase;
+        }
+        w + kit.extra.get(usize::from(l7)).copied().unwrap_or(0)
+    }
+
     /// Корабль по характеру: снаряжение заново по строке `раса · 5 + характер`, деньги по зерну галактики,
     /// отношения коалиционных планет с событием `GlobalChangeToPlayerReputation`, корпус и его вес, товар на склад.
     fn ship_by_character(&mut self, id: ShipId, c: &StartChoice, place: (u8, u32)) {
@@ -1039,24 +1058,8 @@ impl World {
             // Такой же товар другого новичка на общем складе — одна запись.
             self.merge_stored_goods();
         }
-        // Корпус после строки.
-        let l7 = self.ai.difficulty[7];
-        let k_task = self.rules.balance.difficulty.term(l7);
-        let k_event = self.rules.balance.difficulty.event(l7);
         let used: i32 = eq.iter().filter(|i| i.kind != HULL).map(|i| i.size).sum();
-        let mut w =
-            round_tens(f64::from(size) * self.rules.hull_average_size / 500.0 / k_task) as i32;
-        while f64::from(w - used) < self.rules.balance.starting_kit.reserve / k_event {
-            w += self.rules.balance.voyage.increase;
-        }
-        w += self
-            .rules
-            .balance
-            .starting_kit
-            .extra
-            .get(usize::from(l7))
-            .copied()
-            .unwrap_or(0);
+        let w = self.newbie_hull(size, used);
         if let Some(h) = eq.first_mut() {
             h.size = w;
             h.hp = w;

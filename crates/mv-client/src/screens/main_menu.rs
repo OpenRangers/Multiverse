@@ -239,9 +239,8 @@ pub fn counters(
     let mut c = Counters::default();
     for (name, b) in blocks("RobotsMap") {
         let g = group(&b);
-        let digits: String = name.chars().filter(char::is_ascii_digit).collect();
         c.robot.1 += u32::from((0..=2).contains(&g));
-        c.robot.0 += u32::from(g > -1 && done(robot_done, digits.parse().ok()));
+        c.robot.0 += u32::from(g > -1 && done(robot_done, load_battle::number(&name)));
     }
     for (name, b) in blocks("PlanetQuest.List") {
         let g = group(&b);
@@ -332,15 +331,16 @@ pub fn music_of(main: &BlockPar, cat: &str) -> Vec<(u32, String)> {
     main.block(&format!("Music.{cat}")).map_or(vec![], |b| {
         b.params()
             .filter_map(|(name, p)| {
-                let key = name.split(':').next()?.trim();
-                let mut parts = p.trim().split(['/', '\\']);
-                let weight = if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("Mods")) {
-                    let folder = parts.nth(1)?;
-                    key.strip_prefix(folder).unwrap_or(key)
-                } else {
-                    key
-                };
-                let w = weight.parse::<u32>().ok()?;
+                if p.trim().is_empty() {
+                    return None;
+                }
+                let digits: String = name
+                    .split(':')
+                    .next()?
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect();
+                let w = digits.parse::<u32>().unwrap_or(0);
                 Some((w, mv_data::cfg::to_vfs_path(p.trim())))
             })
             .collect()
@@ -366,12 +366,7 @@ impl Reel {
         let start = mv_media::decode(&first_path, &first).ok()?;
         let g = mv_media::gai::Gai::parse(&gai).ok()?;
         let (sl, st) = mv_media::gi::frame(&first).map_or((g.l, g.t), |r| (r.0, r.1));
-        let order = g
-            .seqs
-            .first()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| (0..g.frames() as u32).map(|f| (f, 50)).collect());
+        let order = Self::order(&g)?;
         let off = (g.l - sl, g.t - st);
         Some(Self {
             start,
@@ -379,6 +374,19 @@ impl Reel {
             off,
             order,
         })
+    }
+
+    fn order(g: &mv_media::gai::Gai<'_>) -> Option<Vec<(u32, u32)>> {
+        if g.frames() == 0 {
+            return None;
+        }
+        let order = g
+            .seqs
+            .first()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| (0..g.frames() as u32).map(|f| (f, 50)).collect());
+        Some(order)
     }
 
     fn period(&self) -> u64 {
@@ -717,6 +725,8 @@ enum Ask {
     Mods,
     /// Исправить порядок модов и записать; «Отмена» — просто закрыть.
     ModsOrder,
+    /// Повторить запись скачанного набора или оставить прежний выбор.
+    RetryMods,
     /// Нужен одноимённый мод: «ОК» — список вариантов, «Отмена» — отказ.
     ModsDep,
     /// В сохранении партии нет своего рейнджера: «ОК» — список, за кого продолжить.
@@ -735,7 +745,29 @@ enum QuestRun {
     Net(Box<mv_proto::QuestScreen>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum QuestKey {
+    Exit,
+    Replay,
+    Answer(i32),
+}
+
 impl QuestRun {
+    /// После чата сочетания с Ctrl, Shift, Alt экран квеста не обрабатывает.
+    fn hotkey(&self, code: &str, mods: bool) -> Option<QuestKey> {
+        if mods {
+            return None;
+        }
+        match code {
+            "Escape" => Some(QuestKey::Exit),
+            "KeyR" if matches!(self, Self::Net(_)) => Some(QuestKey::Replay),
+            _ => {
+                let d = code.strip_prefix("Digit")?.parse().ok()?;
+                super::pquest::answer_by_key(self.screen(), d).map(QuestKey::Answer)
+            }
+        }
+    }
+
     fn screen(&self) -> &mv_proto::QuestScreen {
         match self {
             QuestRun::Local(q) => &q.screen,
@@ -881,7 +913,11 @@ impl MainMenu {
             }
             let key = crate::forms::layout::key_of(form.nodes[id].param("Image")?).to_string();
             let src = res.rgba(&key)?;
-            (src.w == 1024 && src.h == 768).then(|| anim_main_grid(&src, w, h))
+            (src.w == 1024 && src.h == 768).then(|| {
+                let mut grid = anim_main_grid(&src, w, h);
+                mv_media::gi::repack(&mut grid);
+                grid
+            })
         });
         Self {
             ships,
@@ -977,7 +1013,7 @@ impl MainMenu {
         self.version = new.version;
         self.version_shown = new.version_shown;
         if let Some(m) = self.msg.as_mut() {
-            m.fit_screen(size);
+            m.fit_screen(res, size);
         }
         *form = f;
     }
@@ -1060,7 +1096,8 @@ impl MainMenu {
                     self.msg = MsgBox::open(
                         res,
                         form.size,
-                        "Готовлю планетарные бои…",
+                        "Готовлю планетарные бои из данных вашей игры. Обычно это меньше минуты.\n\nОкно можно закрыть: \
+                         подготовка не прервётся.",
                         Icon::Info,
                         false,
                         false,
@@ -1151,7 +1188,7 @@ impl MainMenu {
     pub fn draw(&mut self, form: &mut Form, res: &mut Res, gfx: &mut Gfx, now: u64) -> Vec<Draw> {
         self.robot_poll(form, res);
         self.launcher_poll(form, res);
-        self.mod_sync(form);
+        self.mod_sync(form, res);
         if self.download_all
             && self.msg.is_none()
             && self.dep_win.is_none()
@@ -1318,7 +1355,10 @@ impl MainMenu {
                 g.tick(f, now);
                 g.help(f, res);
             }
-            if let Some(m) = self.mods.as_mut() {
+            if self.msg.is_none()
+                && self.dep_win.is_none()
+                && let Some(m) = self.mods.as_mut()
+            {
                 m.tick(f, now);
             }
             if let Some(s) = self.save.as_mut() {
@@ -1386,7 +1426,7 @@ impl MainMenu {
         let room = self.tq.as_ref().is_some_and(|t| t.room().is_some());
         if self.chat_room != room {
             self.chat_room = room;
-            self.chat.set_log(true, vec![]);
+            self.chat.reset_room();
         }
         if let Some(t) = self.tq.as_mut().filter(|_| room) {
             for l in t.take_lines() {
@@ -1512,17 +1552,15 @@ impl MainMenu {
                 self.press(form, res, "Mods", 0);
             }
             Out::UseMods(mods) => {
+                if let Err(e) = crate::modsync::use_set(&mods) {
+                    self.notice_error(form, res, &e);
+                    return;
+                }
                 println!("лобби партий: включён набор партии, модов {}", mods.len());
-                crate::modsync::use_set(&mods);
                 self.close_sub(form);
                 self.restart = true;
             }
-            Out::Fresh => {
-                if crate::modsync::take_fresh() {
-                    self.close_sub(form);
-                    self.restart = true;
-                }
-            }
+            Out::Fresh => self.apply_download(form, res, false),
             Out::Back => self.close_sub(form),
             Out::Direct { addr, name } => {
                 self.close_sub(form);
@@ -2003,17 +2041,13 @@ impl MainMenu {
         // Квест: `1`…`9` — ответ по порядку, `Esc` — вопрос о выходе; в комнате `R` у создателя —
         // вопрос «заново».
         if let Some((q, _)) = &self.quest {
-            let net = matches!(q, QuestRun::Net(_));
-            if code == "Escape" {
-                self.ask_quest_exit(res);
-            } else if code == "KeyR" && net && self.tq.as_ref().is_some_and(|t| t.host()) {
-                self.ask_quest_replay(res);
-            } else if let Some(d) = code
-                .strip_prefix("Digit")
-                .and_then(|d| d.parse::<usize>().ok())
-                && let Some(id) = super::pquest::answer_by_key(q.screen(), d)
-            {
-                self.quest_answer(form, res, id);
+            match q.hotkey(code, mods) {
+                Some(QuestKey::Exit) => self.ask_quest_exit(res),
+                Some(QuestKey::Replay) if self.tq.as_ref().is_some_and(|t| t.host()) => {
+                    self.ask_quest_replay(res);
+                }
+                Some(QuestKey::Answer(id)) => self.quest_answer(form, res, id),
+                _ => {}
             }
             return;
         }
@@ -2079,7 +2113,7 @@ impl MainMenu {
         }
         // Поле строки настроек в работе забирает клавиши.
         if let (Some(f), Some(s)) = (self.sub.as_mut(), self.settings.as_mut())
-            && s.edit_key(f, code, text, mods && !code.starts_with("Shift"))
+            && s.edit_key(f, code, text, self.ctrl)
         {
             return;
         }
@@ -2309,13 +2343,22 @@ impl MainMenu {
             }
             return;
         }
-        // Порядок модов: «ОК» — запись, оба ответа закрывают окно.
+        if ask == Ask::RetryMods {
+            if a == Answer::Yes {
+                self.apply_download(form, res, self.party.is_none());
+            } else {
+                crate::modsync::keep_choice();
+            }
+            return;
+        }
+        // Если запись не удалась, окно и сделанный выбор остаются для повтора.
         if ask == Ask::ModsOrder {
             if let (Some(m), Answer::Yes) = (self.mods.as_ref(), a) {
-                m.write();
-                self.restart = true;
+                let out = m.write();
+                self.mods_out(form, res, Some(out));
+            } else {
+                self.close_sub(form);
             }
-            self.close_sub(form);
             return;
         }
         if a != Answer::Yes {
@@ -2324,7 +2367,7 @@ impl MainMenu {
         match ask {
             Ask::Exit => self.quit = true,
             Ask::Notice | Ask::Update | Ask::UpdateRestart | Ask::CancelPrepare => {}
-            Ask::ModsOrder | Ask::ModsDep | Ask::Pilot => {}
+            Ask::ModsOrder | Ask::ModsDep | Ask::Pilot | Ask::RetryMods => {}
             Ask::Mods => {
                 if let (Some(f), Some(m)) = (self.sub.as_mut(), self.mods.as_mut()) {
                     m.confirm(f);
@@ -2394,11 +2437,8 @@ impl MainMenu {
                 if self.robot.is_some() {
                     return;
                 }
-                let block = id.trim().parse::<usize>().is_ok().then_some(id.as_str());
                 let started = match &self.game {
-                    Some((dir, lang)) => {
-                        super::robot_battle::start(res, dir, lang, block, &map, dif)
-                    }
+                    Some((dir, lang)) => super::robot_battle::start(res, dir, lang, &id, &map, dif),
                     None => Err("Нет папки установки игры.".to_string()),
                 };
                 match started {
@@ -2658,6 +2698,7 @@ impl MainMenu {
             },
             font.as_deref(),
             qfont.as_deref(),
+            res.font("Font.2Fix").as_deref(),
         );
         super::pquest::prepare(qf, res);
         if let Some(t) = &mut self.tq
@@ -2668,15 +2709,9 @@ impl MainMenu {
                 let Some(line) = qf.find(&format!("PQLine{i}")) else {
                     continue;
                 };
-                let y = qf.nodes[line].pos.1;
                 for (n, id) in a.voters.iter().take(3).enumerate() {
                     if let Some(p) = members.iter().find(|p| p.id == *id) {
-                        let slot = qf.add_child(
-                            pa,
-                            crate::forms::Kind::Panel,
-                            crate::forms::Rect::new(n as i32 * 32, y, 40, 36),
-                            2.0,
-                        );
+                        let slot = super::pquest::voter_slot(qf, pa, line, n);
                         t.voters.add(qf, slot, 36, &p.face);
                     }
                 }
@@ -2810,7 +2845,7 @@ impl MainMenu {
         // Имя виджета и имя последнего входа в чужую партию: рейнджера там могли назвать иначе.
         let joined = new_game::saved_join().1.unwrap_or_default();
         if let Some(p) = own_pilot(&names, &head, &[&crate::profile::get().name, &joined]) {
-            self.launch_saved(path, p);
+            self.launch_saved(res, size, path, p);
             return;
         }
         self.whose = Some((path, names));
@@ -2837,7 +2872,11 @@ impl MainMenu {
         self.dep_win = super::script_ask::ScriptWin::open(res, size, PILOT_ID, &ask);
     }
 
-    fn launch_saved(&mut self, path: PathBuf, pilot: String) {
+    fn launch_saved(&mut self, res: &mut Res, size: (i32, i32), path: PathBuf, pilot: String) {
+        if let Err(e) = crate::modsync::use_saved(&path) {
+            self.error_box(res, size, &e);
+            return;
+        }
         self.launch = Some(Launch {
             what: LaunchKind::Sav(path),
             pilot,
@@ -2852,8 +2891,11 @@ impl MainMenu {
                 return;
             }
             Some(save_load::Out::Load(path)) => {
-                crate::modsync::use_saved(&path);
-                let lacks = super::mods::save_lacks(&path);
+                let lacks = if crate::modsync::saved_choice(&path).is_some() {
+                    vec![]
+                } else {
+                    super::mods::save_lacks(&path)
+                };
                 if lacks.is_empty() {
                     self.load_saved(res, form.size, path);
                     return;
@@ -2861,10 +2903,12 @@ impl MainMenu {
                 println!("загрузка из меню: не включены моды {}", lacks.join(", "));
                 (super::mods::lacks_text(&lacks), Ask::SaveLacks)
             }
-            Some(save_load::Out::AskDelete) => (
-                build::lang(&res.cfg, "FormSaveManager.QueryDelete").unwrap_or_default(),
-                Ask::SaveDelete,
-            ),
+            Some(save_load::Out::AskDelete) => {
+                let Some(s) = self.save.as_ref() else {
+                    return;
+                };
+                (s.delete_text(res), Ask::SaveDelete)
+            }
             // Сохранять из главного меню нечего: окно здесь только в режиме «загрузить».
             Some(save_load::Out::Save { .. }) | None => return,
         };
@@ -3131,6 +3175,7 @@ impl MainMenu {
                     &|_| String::new(),
                     font.as_deref(),
                     qfont.as_deref(),
+                    res.font("Font.2Fix").as_deref(),
                 );
                 super::pquest::prepare(qf, res);
                 super::pquest::hover(qf);
@@ -3188,6 +3233,7 @@ impl MainMenu {
                     &|_| String::new(),
                     font.as_deref(),
                     qfont.as_deref(),
+                    res.font("Font.2Fix").as_deref(),
                 );
                 super::pquest::prepare(&qf, res);
                 println!("квест из меню: {id}");
@@ -3270,12 +3316,14 @@ impl MainMenu {
     /// Игрок в самом меню или в настройках: предложение обновиться его не прервёт.
     fn may_offer(&self) -> bool {
         (self.sub.is_none() || self.settings.is_some())
+            && !self.badge.as_ref().is_some_and(|b| b.modal())
+            && !self.settings.as_ref().is_some_and(|s| s.editing())
             && self.quest.is_none()
             && self.launcher.is_none()
             && !self.robot_running()
     }
 
-    fn mod_sync(&mut self, form: &mut Form) {
+    fn mod_sync(&mut self, form: &mut Form, res: &mut Res) {
         let text = (crate::selfupdate::progress_line())
             .or_else(crate::modsync::progress_line)
             .unwrap_or_else(|| self.version.clone());
@@ -3289,8 +3337,45 @@ impl MainMenu {
             && self.launch.is_none()
             && !self.robot_running();
         // Набор партии — только для неё: из лобби вышли, не войдя, — снова свой.
-        if idle && !self.restart && (crate::modsync::own_set() || crate::modsync::take_idle()) {
-            self.restart = true;
+        if idle && !self.restart {
+            if crate::modsync::own_set() {
+                self.restart = true;
+            } else {
+                self.apply_download(form, res, true);
+            }
+        }
+    }
+
+    fn apply_download(&mut self, form: &mut Form, res: &mut Res, idle: bool) {
+        let result = if idle {
+            crate::modsync::take_idle()
+        } else {
+            crate::modsync::take_fresh()
+        };
+        match result {
+            Ok(true) => {
+                if !idle {
+                    self.close_sub(form);
+                }
+                self.restart = true;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.msg = MsgBox::open(
+                    res,
+                    form.size,
+                    &format!("{e} Повторить запись набора модов?"),
+                    Icon::Error,
+                    true,
+                    true,
+                );
+                if self.msg.is_some() {
+                    self.ask = Ask::RetryMods;
+                } else {
+                    eprintln!("{e}");
+                    crate::modsync::keep_choice();
+                }
+            }
         }
     }
 
@@ -3342,7 +3427,7 @@ impl MainMenu {
             if let Some((path, names)) = self.whose.take()
                 && let Some(pilot) = n.and_then(|n| names.get(n))
             {
-                self.launch_saved(path, pilot.clone());
+                self.launch_saved(res, form.size, path, pilot.clone());
             }
             return;
         }

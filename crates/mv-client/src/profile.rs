@@ -235,13 +235,31 @@ pub fn name() -> String {
     get().name
 }
 
-/// Запомнить и записать (в проверках — ничего: профиль общий на все тесты процесса).
-pub fn set(p: Profile) {
+/// Обновлять только поле, которое изменил игрок. В виджете могут оставаться имя гостя
+/// после ошибки чтения, временный портрет из окружения или замена отсутствующего портрета.
+pub fn update(change: impl FnOnce(&mut Profile)) {
     if cfg!(test) {
         return;
     }
-    write(&p);
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let current = g.get_or_insert_with(load);
+    let read = file().map_or(Ok(None), |f| crate::safe_file::read(&f));
+    if merge_change(current, read, change) {
+        write(current);
+    }
+}
+
+fn merge_change(
+    current: &mut Profile,
+    read: std::io::Result<Option<Vec<u8>>>,
+    change: impl FnOnce(&mut Profile),
+) -> bool {
+    let readable = read.is_ok();
+    if let Ok(Some(data)) = read {
+        *current = Profile::parse(&String::from_utf8_lossy(&data));
+    }
+    change(current);
+    readable
 }
 
 /// Портрет 48×48 PNG для комнат MatrixNet (`AvatarB64` лаунчера): квадрат от верха портрета (лицо — вверху), в base64.

@@ -201,9 +201,28 @@ struct Ahead {
     planet: Option<(PathPlanet, f32)>,
 }
 
+/// Каждый запрос наведения получает ровно один ответ. После входа в повтор
+/// ответы на прежние запросы не годятся даже при наведении на тот же объект.
+#[derive(Default)]
+struct HoverWait {
+    sent: usize,
+    stale: usize,
+}
+
+impl HoverWait {
+    fn received(&mut self) -> bool {
+        self.sent = self.sent.saturating_sub(1);
+        let fresh = self.stale == 0;
+        self.stale = self.stale.saturating_sub(1);
+        fresh
+    }
+}
+
 /// Что показывает клиент.
 #[derive(Default)]
 pub(super) struct Paths {
+    ships_wait: HoverWait,
+    rocks_wait: HoverWait,
     // Указатель до прихода ответа мира. Не изменяет принятый маршрут.
     serial: u64,
     pending: Option<(u64, [f32; 2], [f32; 2])>,
@@ -230,6 +249,18 @@ pub(super) struct Paths {
 }
 
 impl Paths {
+    /// У записанной плёнки нет прогноза маршрутов. Вернувшись, запросим актуальные.
+    pub(super) fn enter_replay(&mut self) {
+        self.day_start();
+        self.hover = PathHover::Empty;
+        self.line = Line::None;
+        self.ast_want = None;
+        self.ast = None;
+        self.again = false;
+        self.ships_wait.stale = self.ships_wait.sent;
+        self.rocks_wait.stale = self.rocks_wait.sent;
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -541,8 +572,15 @@ impl Game {
     pub(super) fn path_reply(&mut self, p: ShipPath, lead: i32) {
         let me = self.me.as_ref().map(|m| m.ship);
         if Some(p.ship) != me {
-            self.paths.ship_reply(p, self.flow.on.then_some(lead));
-        } else if self.flow.on {
+            if self.paths.ships_wait.received() && self.replay.is_none() {
+                self.paths.ship_reply(p, self.flow.on.then_some(lead));
+            }
+            return;
+        }
+        if self.replay.is_some() {
+            return;
+        }
+        if self.flow.on {
             renew(&mut self.paths.own, p, lead);
         } else {
             self.paths.own =
@@ -610,7 +648,10 @@ impl Game {
 
     /// Ответ сервера: путь и карточка астероида — если он всё ещё под мышью.
     pub(super) fn asteroid_reply(&mut self, a: AsteroidPath) {
-        if self.paths.ast_want == Some(a.id) {
+        if self.paths.rocks_wait.received()
+            && self.replay.is_none()
+            && self.paths.ast_want == Some(a.id)
+        {
             self.paths.ast = (!a.refused).then_some(a);
         }
     }
@@ -632,6 +673,11 @@ impl Game {
 
     fn path_ask(&mut self, t: PathTarget) {
         self.log_line(&format!("→ путь {t:?}"));
+        match t {
+            PathTarget::Ship(_) => self.paths.ships_wait.sent += 1,
+            PathTarget::Asteroid(_) => self.paths.rocks_wait.sent += 1,
+            PathTarget::Own => {}
+        }
         let _ = self.cmd.send(ClientMsg::Path(t));
     }
 
@@ -646,6 +692,9 @@ impl Game {
 
     /// Кадр: вход в режим приказов — запрос своего пути; под мышью другой чужой корабль или астероид — запрос его пути.
     pub(super) fn paths_tick(&mut self, hover: PathHover) {
+        if self.replay.is_some() {
+            return;
+        }
         let actual = crate::screens::settings::live().actual_paths;
         if self.paths.actual != actual {
             self.paths.actual = actual;

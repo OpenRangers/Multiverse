@@ -4,8 +4,17 @@
 #[cfg(windows)]
 const CF_UNICODETEXT: u32 = 13;
 
+/// Буфер обмена держит другая программа (менеджер буфера, удалённый рабочий стол): что в нём, неизвестно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
+
 /// Текст из буфера обмена (нет текста или буфер занят — `None`).
 pub fn get_text() -> Option<String> {
+    read().ok().flatten()
+}
+
+/// Текст из буфера обмена: `Ok(None)` — текста в нём нет, `Err` — буфер занят.
+pub fn read() -> Result<Option<String>, Busy> {
     system_get()
 }
 
@@ -15,14 +24,20 @@ pub fn set_text(s: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn system_get() -> Option<String> {
+fn system_get() -> Result<Option<String>, Busy> {
     use windows::Win32::Foundation::{HGLOBAL, HWND};
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     // SAFETY: буфер открыт на время чтения и закрывается на всех путях; указатель блока читается до нуля в пределах
     // блока, который держит система, пока буфер открыт.
     unsafe {
-        OpenClipboard(HWND::default()).ok()?;
+        OpenClipboard(HWND::default()).map_err(|_| Busy)?;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            let _ = CloseClipboard();
+            return Ok(None);
+        }
         let text = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
             let g = HGLOBAL(h.0);
@@ -39,7 +54,8 @@ fn system_get() -> Option<String> {
             Some(s)
         })();
         let _ = CloseClipboard();
-        text
+        // Текст обещан, а владелец буфера его не отдал — это не пустой буфер.
+        text.map(Some).ok_or(Busy)
     }
 }
 
@@ -75,8 +91,8 @@ fn system_set(s: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn system_get() -> Option<String> {
-    None
+fn system_get() -> Result<Option<String>, Busy> {
+    Ok(None)
 }
 
 #[cfg(not(windows))]

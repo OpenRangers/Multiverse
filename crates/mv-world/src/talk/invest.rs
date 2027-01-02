@@ -575,6 +575,8 @@ impl World {
         match o.kind {
             0..=5 => {
                 let id = self.place_station(6 + o.kind as u8, o.star, home);
+                let bank_seed = self.ships.get(&st).map_or(0, |b| b.seed);
+                self.station_news(id, o.star, bank_seed as i32);
                 self.recount_ship_types();
                 self.recount_quest_ships();
                 let (sname, seed) = self

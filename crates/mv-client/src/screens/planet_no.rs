@@ -37,6 +37,7 @@ pub enum WildCmd {
     ToOrbit {
         item: u32,
         orbit: u8,
+        target: Option<u32>,
     },
     FromOrbit {
         orbit: u8,
@@ -46,8 +47,11 @@ pub enum WildCmd {
         from: u8,
         to: u8,
         item: u32,
+        target: Option<u32>,
     },
     Take {
+        planet: u32,
+        item: u32,
         col: u8,
         row: u8,
     },
@@ -59,6 +63,14 @@ pub enum WildCmd {
     Back {
         item: u32,
     },
+}
+
+/// В одном кадре могут прийти и промежуточный вид от напарника, и ответ, и новый вид.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingProbe {
+    Sent(u32),
+    Accepted,
+    Updated,
 }
 
 /// Состояние экрана необитаемой планеты.
@@ -73,6 +85,9 @@ pub struct Wild {
     pub hold: Vec<ItemInfo>,
     /// Места зондов в полосе. Во время работы панели возможны свободные ячейки.
     slots: Vec<Option<u32>>,
+    /// До ответа о переносе не начинаем другой перенос. Вытесненный попадает в руку только из нового трюма.
+    pending: Option<PendingProbe>,
+    take_displaced: bool,
     /// Место для зонда с орбиты после подтверждения сервером.
     pending_slot: Option<(u32, usize)>,
     /// Место вытесненного с орбиты зонда, когда он ляжет в трюм.
@@ -95,8 +110,13 @@ pub struct Wild {
     hand_node: Option<NodeId>,
     /// Орбита под курсором — картинка `…A`.
     lit: Option<u8>,
+    /// Оценка клада планеты анализатором — из описания звезды.
+    pub treasure: Option<u8>,
     /// Предмет карточки `PII` под мышью (номер предмета).
     card: Option<u32>,
+    /// Предмет под мышью сейчас и предмет, о показе которого надо сказать скриптам.
+    over: Option<u32>,
+    news: Option<u32>,
     /// Когда гаснет карточка, с которой ушла мышь, мс.
     card_off: Option<u64>,
 }
@@ -117,12 +137,9 @@ impl Wild {
         if !same {
             self.open = false;
             self.page = 0;
-            self.hand = None;
             self.slots.clear();
-            self.pending_slot = None;
-            self.seat = None;
             self.starts.clear();
-            self.dropped = None;
+            self.forget();
         }
         let fresh = same
             && self.open
@@ -139,6 +156,24 @@ impl Wild {
             .cloned()
             .collect();
         self.set_order(&me.hold, false);
+        if self.pending == Some(PendingProbe::Updated) {
+            self.pending = None;
+            if std::mem::take(&mut self.take_displaced)
+                && let Some((old, _)) = self.seat
+                && self.hold.iter().any(|g| g.id == old)
+            {
+                self.hand = Some(Hand::Hold(old));
+            }
+            self.seat = self
+                .seat
+                .filter(|&(id, _)| self.hold.iter().any(|g| g.id == id));
+            self.dropped = self.dropped.filter(|&(id, k, _)| {
+                self.view
+                    .as_ref()
+                    .and_then(|v| probe_on(v, k))
+                    .is_some_and(|p| p.item.id == id)
+            });
+        }
         for slot in &mut self.slots {
             if slot.is_some_and(|id| !self.hold.iter().any(|g| g.id == id)) {
                 *slot = None;
@@ -162,11 +197,11 @@ impl Wild {
             }
             self.slots[at] = Some(item.id);
         }
-        if let Some((id, at)) = self.pending_slot
+        if self.pending.is_none()
+            && let Some((id, at)) = self.pending_slot.take()
             && self.hold.iter().any(|g| g.id == id)
         {
             self.place_in_strip(id, at);
-            self.pending_slot = None;
         }
         while self.slots.last() == Some(&None) {
             self.slots.pop();
@@ -174,14 +209,7 @@ impl Wild {
         self.page = self.page.min(self.slots.len().saturating_sub(STRIP));
         // Рука держит то, чего уже нет, — пусто.
         let gone = match self.hand {
-            // Вытесненный с орбиты зонд в руке, пока мир не переложил его в трюм, — ещё на орбите.
-            Some(Hand::Hold(id)) => {
-                !self.hold.iter().any(|g| g.id == id)
-                    && !self
-                        .view
-                        .as_ref()
-                        .is_some_and(|v| v.probes.iter().any(|p| p.item.id == id))
-            }
+            Some(Hand::Hold(id)) => !self.hold.iter().any(|g| g.id == id),
             Some(Hand::Orbit(k, id)) => !(self.view.as_ref())
                 .is_some_and(|v| probe_on(v, k).is_some_and(|p| p.item.id == id)),
             None => false,
@@ -190,6 +218,38 @@ impl Wild {
             self.hand = None;
         }
         fresh
+    }
+
+    /// Мир или планета другие: рука пуста, ответа на прежний перенос не будет.
+    pub fn forget(&mut self) {
+        self.hand = None;
+        self.pending = None;
+        self.pending_slot = None;
+        self.take_displaced = false;
+        self.seat = None;
+        self.dropped = None;
+    }
+
+    pub fn probe_result(&mut self, id: u32, ok: bool) {
+        if self.pending != Some(PendingProbe::Sent(id)) {
+            return;
+        }
+        if ok {
+            self.pending = Some(PendingProbe::Accepted);
+        } else {
+            self.pending = None;
+            self.pending_slot = None;
+            self.seat = None;
+            self.take_displaced = false;
+            self.dropped = None;
+        }
+    }
+
+    /// Первый Me после подтверждения. До перерисовки общий зонд могут переставить ещё раз.
+    pub fn probe_snapshot(&mut self) {
+        if self.pending == Some(PendingProbe::Accepted) {
+            self.pending = Some(PendingProbe::Updated);
+        }
     }
 
     /// Петля сигнала: число зондов на орбитах при открытой панели — своих и общих; 0 — нет.
@@ -217,8 +277,7 @@ impl Wild {
             return;
         };
         let (x, y) = f.mouse;
-        let find = cell_at(f, x, y)
-            .and_then(|(c, r)| v.finds.iter().find(|g| g.open && (g.col, g.row) == (c, r)));
+        let find = cell_at(f, x, y).and_then(|cell| open_find(&v, cell));
         let orbit = if find.is_some() {
             None
         } else {
@@ -240,6 +299,12 @@ impl Wild {
                 .cloned(),
             _ => None,
         };
+        let over = under.as_ref().map(|it| it.id);
+        // Товар на поверхности события не даёт.
+        if over != self.over {
+            self.news = under.as_ref().filter(|it| it.kind > 7).map(|it| it.id);
+        }
+        self.over = over;
         let Some(it) = under.as_ref() else {
             // Ушла — карточка ещё видна, гасит её [`Self::animate`].
             if self.card.is_some() && self.card_off.is_none() {
@@ -252,6 +317,7 @@ impl Wild {
             return;
         }
         self.hide_card(f);
+        self.over = over;
         self.card = Some(it.id);
         let (window, ..) = super::shop_form::fill_card(
             f,
@@ -271,7 +337,18 @@ impl Wild {
         f.set_active(window, true);
     }
 
+    /// Предмет, карточка которого показана впервые под этим наведением (`OnShowingItemInfo`), — один раз.
+    pub fn take_shown(&mut self) -> Option<u32> {
+        self.news.take()
+    }
+
+    /// Карточка на экране, и мышь на её предмете.
+    pub fn card_held(&self) -> bool {
+        self.card.is_some() && self.card == self.over
+    }
+
     pub(super) fn hide_card(&mut self, f: &mut Form) {
+        self.over = None;
         self.card = None;
         self.card_off = None;
         f.set_active("PII", false);
@@ -286,15 +363,18 @@ impl Wild {
         }
         let Some(v) = &self.view else { return false };
         let (x, y) = f.mouse;
+        if cell_at(f, x, y).is_some_and(|cell| open_find(v, cell).is_some()) {
+            return true;
+        }
+        if self.pending.is_some() {
+            return false;
+        }
         if let Some(i) = slot_at(f, x, y) {
             return self.strip_item(self.page + i).is_some();
         }
-        cell_at(f, x, y)
-            .is_some_and(|cell| v.finds.iter().any(|g| g.open && (g.col, g.row) == cell))
-            || self
-                .orbit_at(f, x, y)
-                .and_then(|k| probe_on(v, k))
-                .is_some_and(|p| !p.locked)
+        self.orbit_at(f, x, y)
+            .and_then(|k| probe_on(v, k))
+            .is_some_and(|p| !p.locked)
     }
 
     /// Зонды — по порядку ячеек полосы трюма экрана корабля `cells`, чего в ней нет — в конец. `renumber` —
@@ -362,11 +442,13 @@ impl Wild {
     /// Зонд из руки — обратно: снятый с орбиты — на неё же, взятый из трюма или вытесненный — в трюм; команда миру.
     /// Рука пуста — ничего.
     pub fn give_back(&mut self) -> Option<WildCmd> {
+        self.take_displaced = false;
         Some(match self.hand.take()? {
             Hand::Orbit(k, item) => WildCmd::Swap {
                 from: k,
                 to: k,
                 item,
+                target: Some(item),
             },
             Hand::Hold(item) => WildCmd::Back { item },
         })
@@ -376,7 +458,6 @@ impl Wild {
     pub fn toggle(&mut self, on: bool) -> Option<WildCmd> {
         self.open = on;
         let back = self.give_back();
-        self.pending_slot = None;
         // При открытии зонды — в случайных узлах своих орбит.
         self.starts.clear();
         self.dropped = None;
@@ -385,6 +466,7 @@ impl Wild {
             self.page = self.page.min(self.slots.len().saturating_sub(STRIP));
         }
         self.lit = None;
+        self.over = None;
         self.card = None;
         self.card_off = None;
         back
@@ -416,34 +498,47 @@ impl Wild {
         }
     }
 
+    pub(super) fn too_heavy(&self, cmd: &WildCmd, free: i64) -> bool {
+        let WildCmd::Take { col, row, .. } = *cmd else {
+            return false;
+        };
+        self.view
+            .as_ref()
+            .and_then(|v| open_find(v, (col, row)))
+            .is_some_and(|g| i64::from(g.item.size) > free)
+    }
+
     /// Щелчок по панели в точке экрана; `None` — щелчок не по панели.
     pub fn click(&mut self, f: &Form, x: i32, y: i32) -> Option<Vec<WildCmd>> {
         if !self.open {
             return None;
         }
         let v = self.view.clone()?;
-        if let Some((col, row)) = cell_at(f, x, y)
-            && self.hand.is_none()
-            && v.finds
-                .iter()
-                .any(|g| g.open && (g.col, g.row) == (col, row))
-        {
-            return Some(vec![WildCmd::Take { col, row }]);
+        if let Some(g) = cell_at(f, x, y).and_then(|cell| open_find(&v, cell)) {
+            // У открытой находки приоритет над орбитой и с занятым курсором.
+            if self.hand.is_some() {
+                return Some(vec![]);
+            }
+            return Some(vec![WildCmd::Take {
+                planet: v.planet,
+                item: g.item.id,
+                col: g.col,
+                row: g.row,
+            }]);
+        }
+        if self.pending.is_some() {
+            return (slot_at(f, x, y).is_some() || self.orbit_at(f, x, y).is_some()).then(Vec::new);
         }
         if let Some(i) = slot_at(f, x, y) {
             return Some(match self.hand.take() {
                 Some(Hand::Orbit(k, id)) => {
+                    self.pending = Some(PendingProbe::Sent(id));
                     self.pending_slot = Some((id, self.page + i));
                     vec![WildCmd::FromOrbit { orbit: k, item: id }]
                 }
                 Some(Hand::Hold(id)) => {
                     let at = self.page + i;
-                    // Вытесненный, которого мир ещё не переложил в трюм, займёт ячейку, когда ляжет.
-                    if self.hold.iter().any(|g| g.id == id) {
-                        self.place_in_strip(id, at);
-                    } else {
-                        self.pending_slot = Some((id, at));
-                    }
+                    self.place_in_strip(id, at);
                     vec![WildCmd::Lay { item: id }]
                 }
                 None => {
@@ -471,17 +566,30 @@ impl Wild {
                     Hand::Orbit(from, _) => Some(usize::from(from)),
                 };
                 self.seat = Some((id, seat.unwrap_or(self.slots.len())));
-                self.hand = Some(Hand::Hold(id));
+                self.take_displaced = true;
             }
             return Some(match hand {
                 Some(Hand::Hold(id)) => {
+                    self.pending = Some(PendingProbe::Sent(id));
                     self.dropped = start.map(|x0| (id, k, x0));
-                    vec![WildCmd::ToOrbit { item: id, orbit: k }]
+                    vec![WildCmd::ToOrbit {
+                        item: id,
+                        orbit: k,
+                        target: there,
+                    }]
                 }
                 // На ту же орбиту — зонд вернулся (в конец списка зондов).
                 Some(Hand::Orbit(from, item)) => {
+                    if from != k {
+                        self.pending = Some(PendingProbe::Sent(item));
+                    }
                     self.dropped = start.map(|x0| (item, k, x0));
-                    vec![WildCmd::Swap { from, to: k, item }]
+                    vec![WildCmd::Swap {
+                        from,
+                        to: k,
+                        item,
+                        target: there,
+                    }]
                 }
                 None => {
                     self.hand = there.map(|id| Hand::Orbit(k, id));
@@ -698,6 +806,11 @@ fn cell_at(f: &Form, x: i32, y: i32) -> Option<(u8, u8)> {
     ((0..COLS).contains(&c) && (0..ROWS).contains(&w)).then_some((c as u8, w as u8))
 }
 
+/// Из нескольких находок в одной клетке видна для подбора только первая открытая.
+fn open_find(v: &WildView, cell: (u8, u8)) -> Option<&mv_proto::FindView> {
+    v.finds.iter().find(|g| g.open && (g.col, g.row) == cell)
+}
+
 /// Ячейка полосы зондов под точкой экрана.
 fn slot_at(f: &Form, x: i32, y: i32) -> Option<usize> {
     (0..STRIP).find(|i| {
@@ -706,19 +819,32 @@ fn slot_at(f: &Form, x: i32, y: i32) -> Option<usize> {
     })
 }
 
-/// Значок зонда без окончания: `Bm.Items.2Satellite<тип>_` (в реестре ресурсов — `…_s` значок и `…_a` анимация).
+/// Значок зонда без окончания: свой — от сервера, иначе `Bm.Items.2Satellite<тип>_` (в реестре ресурсов — `…s` значок и
+/// `…a` анимация).
 pub fn probe_key(it: &ItemInfo) -> String {
-    format!("Bm.Items.2Satellite{}_", it.probe.unwrap_or(0))
+    (it.icon.clone()).unwrap_or_else(|| format!("Bm.Items.2Satellite{}_", it.probe.unwrap_or(0)))
+}
+
+/// Картинка зонда на орбите и анимация ли это: при включённой анимации предметов — `…a`, иначе значок `…s`. По
+/// окончанию ключа анимацию не узнать: у значка своего блока подчёркивания нет.
+fn orbit_image(base: String, anim_on: bool, exists: &dyn Fn(&str) -> bool) -> (String, bool) {
+    let anim = format!("{base}a");
+    if anim_on && exists(&anim) {
+        return (anim, true);
+    }
+    let still = format!("{base}s");
+    (if exists(&still) { still } else { base }, false)
 }
 
 /// Значок находки: открытая — малый `…s` (у товара — значок товара), иначе `…i`; закрытая при анализаторе —
 /// силуэт `…ab`.
 pub fn find_key(it: &ItemInfo, open: bool, exists: &dyn Fn(&str) -> bool) -> Option<String> {
     if it.kind <= 7 {
-        if open {
-            return super::planet_ui::goods_icon_key(it.kind);
-        }
-        return Some("Bm.Items.2Artefact_ab".into());
+        return if open {
+            super::planet_ui::goods_icon_key(it.kind)
+        } else {
+            None
+        };
     }
     let base = if it.kind == SATELLITE {
         probe_key(it)
@@ -738,7 +864,9 @@ pub fn find_key(it: &ItemInfo, open: bool, exists: &dyn Fn(&str) -> bool) -> Opt
     cand.into_iter().find(|k| exists(k))
 }
 
-/// Заполнить форму; `rng` — генератор интерфейса.
+/// Заполнить форму; `rng` — генератор интерфейса; `measure(текст, ширина)` — строк и высота строки
+/// `Font.2Small`.
+#[allow(clippy::too_many_arguments)]
 pub fn fill(
     f: &mut Form,
     w: &mut Wild,
@@ -747,6 +875,7 @@ pub fn fill(
     lang: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str) -> bool,
     frame: &FrameOf<'_>,
+    measure: &dyn Fn(&str, i32) -> (i32, i32),
 ) {
     let Some(v) = w.view.clone() else {
         return;
@@ -790,7 +919,7 @@ pub fn fill(
             "-".to_string()
         }
     };
-    let text: Vec<String> = (0..)
+    let mut text: Vec<String> = (0..)
         .map_while(|i| lang(&format!("Planet.NotCivil.Info.TextAboutPlanet:{i}")))
         .map(|l| {
             l.replace("<Water>", &left(0))
@@ -798,12 +927,39 @@ pub fn fill(
                 .replace("<Hill>", &left(2))
         })
         .collect();
-    f.set_text("PanelInfo_Text", &text.join("\n"));
-    // Окно «о планете» — в `(W − 10 − ширина, 10)`.
-    if let Some(id) = f.find("PanelInfo") {
-        let pw = f.nodes[id].size.0;
-        f.move_to("PanelInfo", f.size.0 - 10 - pw, 10);
+    // Оценка клада — та же строка, что в карточке космоса.
+    text.extend(
+        w.treasure
+            .and_then(|t| super::infoship::treasure_line(t, lang)),
+    );
+    let text = text.join("\n");
+    f.set_text("PanelInfo_Text", &text);
+    // Размер — правило `InfoStd`: текст с переносом по центру рабочей области, заголовок —
+    // ширина окна − 72; место `(W − 10 − ширина, 10)` — последним.
+    let (pw, ph) = super::infoship::std_size(&|tw| {
+        let (n, lh) = measure(&text, tw);
+        n * lh
+    });
+    if let Some(id) = f.find("PanelInfo_Text") {
+        let n = &mut f.nodes[id];
+        n.pos = (16, 65);
+        n.size = (pw - 28, ph - 80);
+        for (k, v) in [
+            ("AlignX", "Center"),
+            ("AlignY", "CenterEx"),
+            ("WordWrap", "True"),
+        ] {
+            n.p.insert(k.into(), v.into());
+        }
     }
+    if let Some(id) = f.find("PanelInfo_Name") {
+        f.nodes[id].size.0 = pw - 72;
+    }
+    if let Some(id) = f.find("PanelInfo") {
+        f.nodes[id].size = (pw, ph);
+    }
+    f.relayout();
+    f.move_to("PanelInfo", f.size.0 - 10 - pw, 10);
     f.set_active("PanelResearch", w.open);
     f.clear_added("PanelItems");
     f.clear_added("PanelSatellite");
@@ -871,19 +1027,12 @@ pub fn fill(
     }
     // Зонды на орбитах (не тот, что в руке).
     for p in &v.probes {
-        if w.hand == Some(Hand::Orbit(p.orbit, p.item.id)) || w.hand == Some(Hand::Hold(p.item.id))
-        {
+        if w.hand == Some(Hand::Orbit(p.orbit, p.item.id)) {
             w.starts.remove(&p.orbit);
             continue;
         }
         let base = probe_key(&p.item);
-        let anim = format!("{base}a");
-        let key = if super::settings::live().anim_item && exists(&anim) {
-            anim
-        } else {
-            let still = format!("{base}s");
-            if exists(&still) { still } else { base }
-        };
+        let (key, moving) = orbit_image(base, super::settings::live().anim_item, exists);
         let (fw, fh) = frame(&key).map_or((32, 32), |(_, _, w, h)| (w as i32, h as i32));
         let path = w
             .paths
@@ -898,7 +1047,7 @@ pub fn fill(
             Rect::new(at.0 - fw / 2, at.1 - fh / 2, fw, fh),
             0.0,
         ) {
-            if key.ends_with("_a") {
+            if moving {
                 f.nodes[id].kind = crate::forms::Kind::Gai;
             }
             w.sats.push((id, p.orbit, x0, since));
@@ -919,11 +1068,7 @@ pub fn fill(
     f.set_disabled("ButRight", w.page + STRIP >= w.slots.len());
     // Рука — значок у курсора.
     let held = match w.hand {
-        // Вытесненный, пока мир не переложил его в трюм, — ещё на орбите.
-        Some(Hand::Hold(id)) => (w.hold.iter())
-            .chain(v.probes.iter().map(|p| &p.item))
-            .find(|g| g.id == id)
-            .cloned(),
+        Some(Hand::Hold(id)) => w.hold.iter().find(|g| g.id == id).cloned(),
         Some(Hand::Orbit(_, id)) => (v.probes.iter())
             .find(|p| p.item.id == id)
             .map(|p| p.item.clone()),

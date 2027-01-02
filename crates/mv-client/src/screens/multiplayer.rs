@@ -277,6 +277,7 @@ pub struct Multiplayer {
     server: String,
     game: Option<PathBuf>,
     kit: Result<Kit, String>,
+    kit_edit: String,
     /// Свой портрет для комнат (base64 PNG 48×48, `AVATAR`).
     avatar: String,
     lobby: Option<Lobby>,
@@ -286,7 +287,7 @@ pub struct Multiplayer {
     /// Место игрока, которого пересаживают.
     move_from: usize,
     /// Бой ждёт закрытия прошлого окна движка.
-    pending: Option<crate::matrixnet::lobby::Launch>,
+    pending: Option<(i32, crate::matrixnet::lobby::Launch)>,
     rows: Vec<Row>,
     row_nodes: Vec<(NodeId, NodeId)>,
     act_nodes: Vec<NodeId>,
@@ -300,6 +301,8 @@ pub struct Multiplayer {
     pass: String,
     chat: String,
     map_tab: i32,
+    /// Карта под редактором правил и её вкладка. Если карта исчезнет, ждём явного выбора другой.
+    rules_map: Option<(i32, Act)>,
     map_for: MapFor,
     picture: Option<Rgba>,
     pic_of: String,
@@ -331,7 +334,7 @@ pub struct Multiplayer {
     deco_seen: (Option<usize>, Option<usize>, u32),
     logs_seen: Option<(u32, u32)>,
     seen: (u32, u32, Page),
-    last_click: Option<(usize, Instant)>,
+    last_click: Option<(Page, Act, Instant)>,
     rooms_asked: Instant,
     sb: Sb,
     msg_sb: Sb,
@@ -473,9 +476,18 @@ impl Multiplayer {
                          Потом укажите папку здесь: строка «Папка MatrixNet»."
                 .to_string()),
         };
-        if let (Ok(k), true) = (&kit, set.kit.is_empty()) {
-            set.kit = k.root.display().to_string();
+        let mut notices = Vec::new();
+        if let Ok(k) = &kit {
+            if let Some(note) = kit_notice(saved.as_deref(), k) {
+                notices.push(note);
+            }
+            if set.kit.is_empty() {
+                set.kit = k.root.display().to_string();
+            }
         }
+        let kit_edit = kit
+            .as_ref()
+            .map_or_else(|_| set.kit.clone(), |k| k.root.display().to_string());
         let mut s = Self {
             page: Page::Home,
             set,
@@ -483,6 +495,7 @@ impl Multiplayer {
             server: kit::server(),
             game: game.map(Path::to_path_buf),
             kit,
+            kit_edit,
             avatar,
             lobby: None,
             battle: None,
@@ -501,6 +514,7 @@ impl Multiplayer {
             pass: String::new(),
             chat: String::new(),
             map_tab: 0,
+            rules_map: None,
             map_for: MapFor::Create,
             picture: None,
             pic_of: String::new(),
@@ -533,7 +547,7 @@ impl Multiplayer {
                 .filter_map(|k| res.frame(k).map(|r| (k.to_string(), r)))
                 .collect(),
             font: textscroll::font_key(form, &textscroll::MESSAGE).and_then(|k| res.font(&k)),
-            notices: vec![],
+            notices,
             rules: Rules::default(),
             no_manual: false,
             room_pass: String::new(),
@@ -553,6 +567,9 @@ impl Multiplayer {
             mods: Mods::default(),
             mods_edit: vec![],
         };
+        if let Some(e) = &s.set.read_error {
+            s.notices.push(e.clone());
+        }
         s.mods = s.mods_new();
         s.prepare(form);
         s.goto(form, res, Page::Home);
@@ -641,17 +658,43 @@ impl Multiplayer {
         )
     }
 
+    fn reset_kit_edit(&mut self) {
+        self.kit_edit = self
+            .kit_ok()
+            .map_or_else(|| self.set.kit.clone(), |k| k.root.display().to_string());
+    }
+
+    fn change_kit(&mut self) {
+        self.set.kit = self.kit_edit.trim().to_string();
+        self.kit = open_kit(Path::new(&self.set.kit));
+        self.mods = self.mods_new();
+        self.mod_maps.clear();
+        self.row_imgs.clear();
+        // В другом комплекте та же карта по имени может иметь другую миниатюру.
+        for (_, version) in self.row_tex.values_mut() {
+            *version = u32::MAX;
+        }
+        self.pic_of.clear();
+        self.reset_kit_edit();
+    }
+
     fn kit_ok(&self) -> Option<&Kit> {
         self.kit.as_ref().ok()
     }
 
-    fn save(&self) {
-        self.set.save();
+    fn save(&mut self) {
+        if let Err(e) = self.set.save() {
+            self.notices.push(e);
+        }
     }
 
     // ------------------------------------------------------------------ страницы
 
     fn goto(&mut self, form: &mut Form, res: &Res, page: Page) {
+        if !matches!(page, Page::Maps | Page::Rules) {
+            self.rules_map = None;
+        }
+        self.last_click = None;
         self.page = page;
         self.sel = None;
         self.hover = None;
@@ -667,14 +710,28 @@ impl Multiplayer {
 
     /// Всё на форме — по состоянию страницы и лобби.
     fn refresh(&mut self, form: &mut Form, res: &Res) {
+        if self.page == Page::Home && self.focus != Some(Field::Kit) {
+            self.reset_kit_edit();
+        }
         let rows = self.build_rows(res);
         let keep = self
             .sel
             .and_then(|i| self.rows.get(i))
             .map(|r| r.act.clone());
+        let previous = self.sel;
         self.rows = rows;
-        self.sel = keep.and_then(|a| self.rows.iter().position(|r| r.act == a && r.enabled));
-        if self.sel.is_none() {
+        let keep = keep.or_else(|| {
+            self.rules_map
+                .as_ref()
+                .filter(|(tab, _)| self.page == Page::Maps && self.map_tab == *tab)
+                .map(|(_, a)| a.clone())
+        });
+        self.sel = keep
+            .as_ref()
+            .and_then(|a| self.rows.iter().position(|r| &r.act == a && r.enabled));
+        if self.page == Page::Maps && self.sel.is_none() && self.rules_map.is_some() {
+            self.maps_note = "Выбранной карты больше нет. Выберите другую карту.".into();
+        } else if self.sel.is_none() {
             self.sel = match self.page {
                 Page::Rooms | Page::Maps | Page::Rules | Page::GenSet => {
                     self.rows.iter().position(|r| r.enabled)
@@ -691,6 +748,9 @@ impl Multiplayer {
                 Page::Lobby => self.lobby.as_ref().and_then(|l| l.my_slot),
             };
         }
+        if self.page == Page::Maps && self.sel.is_some() && self.rules_map.take().is_some() {
+            self.maps_note.clear();
+        }
         if self.page == Page::Maps
             && let Some(Act::Map(f)) = self
                 .sel
@@ -699,6 +759,13 @@ impl Multiplayer {
         {
             self.set.map = f;
         }
+        if let Some(i) = self.sel.filter(|&i| i < self.rows.len())
+            && (previous != Some(i) || keep.as_ref() != Some(&self.rows[i].act))
+        {
+            let top = ROW_STEP * i as i32;
+            self.scroll = self.scroll.clamp(top + ROW_H - LIST_H, top);
+        }
+        self.scroll = self.scroll.clamp(0, self.max_scroll());
         self.draw_rows(form);
         self.row_images(res);
         self.buttons(form, res);
@@ -976,7 +1043,7 @@ impl Multiplayer {
         };
         let what = self.pick_for.take();
         match (r, what) {
-            (Ok(map), Some(MapFor::Create)) => {
+            (Ok(map), Some(MapFor::Create)) if self.page == Page::Maps => {
                 let t = self.title.clone();
                 let pass = std::mem::take(&mut self.room_pass);
                 if let Some(l) = self.lobby.as_mut() {
@@ -1022,7 +1089,7 @@ impl Multiplayer {
                 // «Мультиплеер», «Модификации»; справа у строки сервера — его адрес из настроек.
                 let stamp = self.kit_ok().map_or("-".to_string(), |k| k.stamp.clone());
                 let mut v = vec![
-                    field(Field::Kit, "Папка MatrixNet", &self.set.kit, 34),
+                    field(Field::Kit, "Папка MatrixNet", &self.kit_edit, 34),
                     Row::new("Сборка движка", stamp, Act::None),
                     Row::new(
                         "Играть на сервере",
@@ -1925,8 +1992,24 @@ impl Multiplayer {
         s
     }
 
+    fn cancel_create(&mut self) {
+        if self.pick_for == Some(MapFor::Create) {
+            self.pick_for = None;
+            if let Some(l) = self.lobby.as_mut() {
+                l.community_pick_cancel();
+            }
+        }
+    }
+
     /// На страницу правил: для новой комнаты — текущие, для своей — из `STATE` комнаты.
     fn open_rules(&mut self, form: &mut Form, res: &Res, what: RulesFor, back: Page) {
+        // Уход с карты отменяет создание: редактор ещё не подтвердил правила и пароль.
+        self.cancel_create();
+        if back == Page::Maps
+            && let a @ (Act::Map(_) | Act::Community(_)) = self.sel_act()
+        {
+            self.rules_map = Some((self.map_tab, a));
+        }
         if what == RulesFor::Room
             && let Some(l) = &self.lobby
         {
@@ -3216,7 +3299,9 @@ impl Multiplayer {
             if l.logs.pid_new {
                 l.logs.pid_new = false;
                 self.set.playerid = l.logs.player_id.clone();
-                self.set.save();
+                if let Err(e) = self.set.save() {
+                    self.notices.push(e);
+                }
             }
             if self.page == Page::Rooms
                 && l.connected
@@ -3240,10 +3325,7 @@ impl Multiplayer {
             if let Some(why) = l.gone.take() {
                 let mode = l.mode;
                 let had_room = l.in_room;
-                l.close();
-                let logs = std::mem::take(&mut l.logs);
-                self.logs_keep = Some(logs);
-                self.lobby = None;
+                self.leave_lobby();
                 match mode {
                     Mode::Server if had_room => {
                         // Из комнаты — снова к списку комнат.
@@ -3286,14 +3368,13 @@ impl Multiplayer {
         if let Some(l) = self.lobby.as_mut()
             && let Some(a) = l.launch.take()
         {
+            self.pending = Some((l.room_id, a));
             if self.battle.is_some() {
-                self.pending = Some(a);
                 l.status = "Игра ещё открыта — закройте её окно, и матч запустится сам.".into();
                 l.rev += 1;
-            } else {
-                self.start_battle(a);
             }
         }
+        self.run_pending(|k, args, l| engine::launch_with(&k.exe, &k.root, args, &l.avatars));
         if matches!(self.page, Page::Rooms | Page::Lobby) {
             let p = self.logs_progress();
             if p != self.logs_seen {
@@ -3320,26 +3401,37 @@ impl Multiplayer {
         out
     }
 
-    fn start_battle(&mut self, a: crate::matrixnet::lobby::Launch) {
-        let Some(k) = self.kit_ok() else {
+    /// И ожидающий, и немедленный запуск требуют того же лобби и того же матча.
+    fn run_pending(
+        &mut self,
+        launch: impl FnOnce(&Kit, Vec<String>, &Lobby) -> Result<engine::Battle, String>,
+    ) {
+        let Some((room, a)) = self.pending.take() else {
             return;
         };
-        let (exe, root) = (k.exe.clone(), k.root.clone());
-        let stamp = k.stamp.clone();
+        let (Ok(k), Some(l)) = (&self.kit, &mut self.lobby) else {
+            return;
+        };
+        if !l.in_room
+            || !l.connected
+            || l.room_id != room
+            || l.kit_root != k.root
+            || !l.launch_current(&a)
+        {
+            return;
+        }
+        if self.battle.is_some() {
+            self.pending = Some((room, a));
+            return;
+        }
+        let stamp = &k.stamp;
         let args = a.args.clone();
-        let avatars = self
-            .lobby
-            .as_ref()
-            .map(|l| l.avatars.clone())
-            .unwrap_or_default();
-        let r = engine::launch_with(&exe, &root, a.args, &avatars);
-        let Some(l) = self.lobby.as_mut() else {
-            return;
-        };
+        l.logs.before_launch(&args);
+        let r = launch(k, a.args, l);
         match r {
             Ok(b) => {
                 self.battle = Some(b);
-                l.logs.stamps = format!("{stamp} build={}", l.mods.engine_stamp(&stamp));
+                l.logs.stamps = format!("{stamp} build={}", l.mods.engine_stamp(stamp));
                 l.logs.launched(&args, l.mode == Mode::Server);
                 l.game_alive = true;
                 l.status = "Бой идёт в окне MatrixGame. После боя — снова здесь.".into();
@@ -3372,9 +3464,6 @@ impl Multiplayer {
             let words = o.words_with(l.verdict);
             l.battle_over(&words);
         }
-        if let Some(a) = self.pending.take() {
-            self.start_battle(a);
-        }
     }
 
     // ------------------------------------------------------------------ ввод
@@ -3405,15 +3494,33 @@ impl Multiplayer {
         }
     }
 
+    fn max_scroll(&self) -> i32 {
+        (ROW_STEP * self.rows.len() as i32 - (ROW_STEP - ROW_H) - LIST_H).max(0)
+    }
+
     fn scroll_by(&mut self, form: &mut Form, dy: i32) {
-        let max = (ROW_STEP * self.rows.len() as i32 - (ROW_STEP - ROW_H) - LIST_H).max(0);
-        self.scroll = (self.scroll + dy).clamp(0, max);
+        self.scroll = (self.scroll + dy).clamp(0, self.max_scroll());
         self.restyle(form);
+    }
+
+    fn double_row(&mut self, n: usize, now: Instant) -> bool {
+        let act = &self.rows[n].act;
+        if self.last_click.take().is_some_and(|(page, prev, time)| {
+            self.page == page && prev == *act && now.duration_since(time).as_millis() < 500
+        }) {
+            return true;
+        }
+        self.last_click = Some((self.page, act.clone(), now));
+        false
     }
 
     /// Нажатие (кнопки формы нажал владелец): полосы, строка списка (выбор сразу; поле — ввод), окно описания (поле
     /// названия или пароля).
     pub fn mouse_down(&mut self, form: &mut Form, res: &Res) {
+        self.mouse_down_at(form, res, Instant::now());
+    }
+
+    fn mouse_down_at(&mut self, form: &mut Form, res: &Res, now: Instant) {
         if let Some(dy) = self
             .sb
             .down(form, "Battle", self.scroll, (ROW_STEP, LIST_H))
@@ -3433,11 +3540,7 @@ impl Multiplayer {
         }
         let (x, y) = form.mouse;
         if let Some(n) = self.row_at(form, x, y).filter(|&n| self.rows[n].enabled) {
-            let now = Instant::now();
-            let double = self
-                .last_click
-                .is_some_and(|(r, t)| r == n && now.duration_since(t).as_millis() < 500);
-            self.last_click = Some((n, now));
+            let double = self.double_row(n, now);
             self.sel = Some(n);
             match self.rows[n].act.clone() {
                 // Номер случайной карты правит только тот, кто задаёт настройки.
@@ -3503,7 +3606,16 @@ impl Multiplayer {
             if let Act::Map(f) = &self.rows[n].act {
                 self.set.map = f.clone();
             }
-            if double && !matches!(self.rows[n].act, Act::Field(_) | Act::Seat(_) | Act::GenMap) {
+            if double
+                && matches!(
+                    (self.page, &self.rows[n].act),
+                    (Page::Home, Act::Server | Act::Lan | Act::Replays)
+                        | (Page::Lan, Act::LanHost | Act::LanJoin)
+                        | (Page::Rooms, Act::Room(_))
+                        | (Page::Maps, Act::Map(_) | Act::Community(_))
+                        | (Page::Replays, Act::Replay(_))
+                )
+            {
                 self.activate(form, res);
                 return;
             }
@@ -3572,7 +3684,7 @@ impl Multiplayer {
     fn tab(&mut self, form: &mut Form, res: &Res, k: i32) -> Option<Out> {
         match (self.page, k) {
             (Page::Home, 0) => {
-                let saved = (!self.set.kit.is_empty()).then(|| PathBuf::from(&self.set.kit));
+                let saved = self.kit_ok().map(|k| k.root.clone());
                 let found = kit::candidates(None, self.game.as_deref());
                 // По кругу: следующая найденная после текущей.
                 let next = match saved.and_then(|s| found.iter().position(|p| *p == s)) {
@@ -3581,8 +3693,8 @@ impl Multiplayer {
                 };
                 match next {
                     Some(p) => {
-                        self.set.kit = p.display().to_string();
-                        self.kit = open_kit(&p);
+                        self.kit_edit = p.display().to_string();
+                        self.change_kit();
                         self.save();
                     }
                     None => {
@@ -3621,6 +3733,7 @@ impl Multiplayer {
                 }
             }
             (Page::Maps, k) => {
+                self.rules_map = None;
                 self.map_tab = [0, 1, kit::GROUP_CUSTOM][k.clamp(0, 2) as usize];
                 self.sel = None;
                 self.scroll = 0;
@@ -3709,6 +3822,11 @@ impl Multiplayer {
         }
         self.mod_maps = maplib::local_mod_maps(self.mods_cat());
         self.maps_note.clear();
+        if let Some((tab, _)) = &self.rules_map {
+            self.map_tab = *tab;
+            self.goto(form, res, Page::Maps);
+            return;
+        }
         let found = self
             .kit_ok()
             .and_then(|k| k.map(&self.set.map))
@@ -3743,6 +3861,7 @@ impl Multiplayer {
             }
             ACT_EDITOR => self.start_editor(),
             ACT_COMMUNITY => {
+                self.rules_map = None;
                 self.map_tab = kit::GROUP_CLOUD;
                 self.mod_maps = maplib::local_mod_maps(self.mods_cat());
                 self.sel = None;
@@ -4078,9 +4197,15 @@ impl Multiplayer {
         }
     }
 
-    /// Лобби уходит: журналы боёв остаются экрану.
-    fn keep_logs(&mut self, l: &mut Lobby) {
-        self.logs_keep = Some(std::mem::take(&mut l.logs));
+    /// При разрыве и при выходе оставляем только очередь журналов.
+    fn leave_lobby(&mut self) {
+        self.pending = None;
+        self.chat.clear();
+        self.pick_for = None;
+        if let Some(mut l) = self.lobby.take() {
+            l.close();
+            self.logs_keep = Some(std::mem::take(&mut l.logs));
+        }
     }
 
     fn connect_server(&mut self, form: &mut Form, res: &Res) {
@@ -4109,19 +4234,11 @@ impl Multiplayer {
             }
             Page::Lan => self.goto(form, res, Page::Home),
             Page::Rooms => {
-                if let Some(mut l) = self.lobby.take() {
-                    l.close();
-                    self.keep_logs(&mut l);
-                }
+                self.leave_lobby();
                 self.goto(form, res, Page::Home);
             }
             Page::Maps => {
-                if self.pick_for == Some(MapFor::Create) {
-                    self.pick_for = None;
-                    if let Some(l) = self.lobby.as_mut() {
-                        l.community_pick_cancel();
-                    }
-                }
+                self.cancel_create();
                 let to = match self.map_for {
                     MapFor::Create => Page::Rooms,
                     MapFor::LanHost => Page::Lan,
@@ -4148,13 +4265,11 @@ impl Multiplayer {
                 return self.back(form, res);
             }
             Page::Lobby => {
-                let Some(mut l) = self.lobby.take() else {
+                let mode = self.lobby.as_ref().map(|l| l.mode);
+                self.leave_lobby();
+                if mode.is_none() {
                     self.goto(form, res, Page::Home);
-                    return None;
-                };
-                l.close();
-                self.keep_logs(&mut l);
-                if l.mode == Mode::Server {
+                } else if mode == Some(Mode::Server) {
                     self.connect_server(form, res);
                 } else {
                     self.goto(form, res, Page::Lan);
@@ -4166,10 +4281,7 @@ impl Multiplayer {
 
     /// Закрыть сеть (бой, если идёт, остаётся своим окном).
     pub fn close(&mut self) {
-        if let Some(mut l) = self.lobby.take() {
-            l.close();
-            self.keep_logs(&mut l);
-        }
+        self.leave_lobby();
         self.save();
     }
 
@@ -4197,7 +4309,7 @@ impl Multiplayer {
                         Field::RoomPass | Field::GenSeed => self.focus = None,
                         Field::Rgb => return self.activate(form, res),
                         Field::Kit => {
-                            self.kit = open_kit(Path::new(self.set.kit.trim()));
+                            self.change_kit();
                             self.focus = None;
                             self.save();
                         }
@@ -4214,10 +4326,11 @@ impl Multiplayer {
                         self.chat.clear();
                     } else {
                         if f == Field::Kit {
-                            self.kit = open_kit(Path::new(self.set.kit.trim()));
+                            self.reset_kit_edit();
+                        } else {
+                            self.save();
                         }
                         self.focus = None;
-                        self.save();
                     }
                     self.refresh(form, res);
                     return None;
@@ -4248,13 +4361,15 @@ impl Multiplayer {
                             Field::Rgb => 6,
                             _ => 64,
                         };
-                        self.pass_dirty |= f == Field::RoomPass;
                         let s = self.field_mut(f);
+                        let before = s.len();
                         for c in add.chars().filter(|c| !"|;<>".contains(*c)) {
                             if s.chars().count() < max {
                                 s.push(c);
                             }
                         }
+                        let accepted = s.len() != before;
+                        self.pass_dirty |= f == Field::RoomPass && accepted;
                         self.refresh(form, res);
                         return None;
                     }
@@ -4289,7 +4404,7 @@ impl Multiplayer {
 
     fn field_mut(&mut self, f: Field) -> &mut String {
         match f {
-            Field::Kit => &mut self.set.kit,
+            Field::Kit => &mut self.kit_edit,
             Field::LanIp => &mut self.set.lan_ip,
             Field::Title => &mut self.title,
             Field::Pass => &mut self.pass,
@@ -4326,10 +4441,23 @@ fn take_clicks(f: &mut Form) -> Vec<String> {
     out
 }
 
-/// Превью карты `Matrix\Map\<имя>.jpg` из данных игры, 145×145 (как на экране боёв).
-/// Открыть комплект, как загружает список карт лаунчер: сначала старые случайные и полученные карты сверх 20
-/// (`PruneGenMaps`), потом список.
+/// Приоритет поиска задан комплектом поставки и переменными среды.
+fn kit_notice(saved: Option<&Path>, kit: &Kit) -> Option<String> {
+    let saved = saved.filter(|p| *p != kit.root)?;
+    Some(format!(
+        "Вместо сохранённой папки MatrixNet «{}» открыта «{}». Проверьте папку перед запуском боя или записи.",
+        saved.display(),
+        kit.root.display()
+    ))
+}
+
+/// Открыть комплект и убрать старые случайные и полученные карты сверх 20 — как лаунчер при каждой загрузке списка карт. Не открылся комплект или идёт проверка —
+/// ничего не удаляется; не прочиталась запись боя — уборка откладывается ([`kit::prune_gen_maps`]).
 fn open_kit(root: &Path) -> Result<Kit, String> {
+    let mut kit = Kit::open(root)?;
+    if cfg!(test) {
+        return Ok(kit);
+    }
     let dirs = crate::matrixnet::replays::dirs(engine::out_dir().map(|d| d.join("replays")), root);
     let gone = kit::prune_gen_maps(root, &dirs);
     if gone > 0 {
@@ -4338,8 +4466,9 @@ fn open_kit(root: &Path) -> Result<Kit, String> {
              записями боёв)",
             kit::KEEP_GEN_MAPS
         );
+        kit.rescan();
     }
-    Kit::open(root)
+    Ok(kit)
 }
 
 /// Ключ картинки страницы: эмблема вместо карты.

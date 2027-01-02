@@ -25,6 +25,10 @@ pub struct ShipLook {
     pub chameleon: bool,
     pub chameleon_series: u8,
     pub chameleon_kind: u8,
+    /// Картинка корабля в космосе построена при этих «включён» и виде хамелеона, а поля с тех пор сменил скрипт; `None` — по самим полям. В сейве игры
+    /// этого нет: после её загрузки картинка — по полям.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_mask: Option<(bool, u8)>,
     /// Скриптовый хамелеон.
     pub script_chameleon: bool,
     /// Доминатор (метка 0): вид 0–7 и серия, в этом порядке.
@@ -42,6 +46,7 @@ impl Default for ShipLook {
             chameleon: false,
             chameleon_series: 0,
             chameleon_kind: 0,
+            drawn_mask: None,
             script_chameleon: false,
             dominator: None,
             pirate_kind: 0,
@@ -51,6 +56,22 @@ impl Default for ShipLook {
 }
 
 impl ShipLook {
+    /// Хамелеон, с которым нарисован корабль в космосе: включён и вид.
+    pub fn mask(&self) -> (bool, u8) {
+        self.drawn_mask
+            .unwrap_or((self.chameleon, self.chameleon_kind))
+    }
+
+    /// Скрипт сменил поля хамелеона (`PlayerChameleonCurType`): картинка — прежняя.
+    pub(crate) fn mask_by_script(&mut self, on: bool, series: Option<u8>) {
+        let drawn = self.mask();
+        self.chameleon = on;
+        if let Some(s) = series {
+            self.chameleon_series = s;
+        }
+        self.drawn_mask = Some(drawn).filter(|d| *d != (on, self.chameleon_kind));
+    }
+
     /// Станция (метки 6–13): рисуется в родном холсте без поворота.
     pub fn is_station(&self) -> bool {
         (6..=13).contains(&self.label)
@@ -88,13 +109,14 @@ pub fn size_class(
         return (50, 80);
     }
     let hull = look.hull.unwrap_or_default();
-    if look.hull.is_some() && hull.kind == 9 && !look.chameleon {
+    let (masked, mask_kind) = look.mask();
+    if look.hull.is_some() && hull.kind == 9 && !masked {
         return (50, 80);
     }
     // Хамелеон игрока или доминатор: размер по таблице доминаторов.
     // Таблица одна для серий 0, 1, 2, поэтому нужен только вид.
-    let dom_kind = if look.chameleon {
-        Some(look.chameleon_kind)
+    let dom_kind = if masked {
+        Some(mask_kind)
     } else if look.label == 0 {
         look.dominator.map(|(kind, _series)| kind)
     } else {
@@ -195,7 +217,7 @@ impl crate::model::World {
             self.graph_sizes.get(&s.graph.to_lowercase()).copied()
         };
         let look = &s.look;
-        if !look.chameleon
+        if !look.mask().0
             && !look.script_chameleon
             && look.hull.is_some_and(|h| h.kind == 9)
             && let Some(r) = s

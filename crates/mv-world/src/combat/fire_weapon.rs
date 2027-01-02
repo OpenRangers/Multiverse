@@ -11,6 +11,7 @@ pub(crate) struct FireFrame {
     star: StarId,
     k: usize,
     steps: usize,
+    between_player_days: bool,
     /// Сделанные проходы разлёта ([`Fight::passes`]).
     passes: usize,
     out: CombatDay,
@@ -25,14 +26,18 @@ pub(crate) struct FireFrame {
     replan: BTreeMap<ShipId, Plan>,
     /// Путь кораблей с этого шага: для старта снаряда, пущенного кодом (`LaunchMissile`).
     ways: BTreeMap<ShipId, Way>,
+    /// Разбитые этим кодом ([`World::forget_broken`]).
+    forget: Vec<ShipId>,
 }
 
-/// Путь корабля суток с идущего шага: курс, последний узел, если узлы ещё остались, и остаток от следующего узла.
+/// Путь корабля суток с идущего шага: курс, последний узел, если узлы ещё остались, остаток от следующего узла и ушёл ли
+/// корабль со сцены — сел, пристыковался, улетел в гипер или в дыру.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Way {
     pub(crate) heading: f64,
     pub(crate) last: Option<(f64, f64)>,
     pub(crate) rest: f64,
+    pub(crate) away: bool,
 }
 
 impl FireFrame {
@@ -55,6 +60,7 @@ impl Fight<'_> {
             star: self.star,
             k: self.step.get(),
             steps: self.steps,
+            between_player_days: self.between_player_days,
             passes: self.passes.get(),
             ways: self.ways_now(),
             ..Default::default()
@@ -64,7 +70,7 @@ impl Fight<'_> {
         let r = run(self.w);
         let mut frame = std::mem::replace(&mut self.w.fire_frame, prev).expect("кадр боя");
         frame.exchange(self);
-        for (id, plan) in frame.replan {
+        for (id, plan) in std::mem::take(&mut frame.replan) {
             if !self.work.contains_key(&id)
                 && let Some(s) = self.w.ships.get(&id)
             {
@@ -73,9 +79,11 @@ impl Fight<'_> {
             }
             self.hooks.out.idle_at.remove(&id);
             self.hooks.out.idle.remove(&id);
+            self.moved.remove(&id);
             self.plans.to_mut().insert(id, plan.clone());
             self.out.reconnected.insert(id, plan);
         }
+        self.forgotten.append(&mut frame.forget);
         r
     }
 
@@ -92,6 +100,25 @@ impl Fight<'_> {
 }
 
 impl World {
+    /// `HullHP` разбил корабль `id`: посреди суток его звезды, пишущей плёнку, ссылки
+    /// на него снимаются, как при гибели; в прочих случаях остаются до удаления корабля.
+    pub(crate) fn forget_broken(&mut self, id: ShipId) {
+        let Some(star) = self.ships.get(&id).map(|s| s.star) else {
+            return;
+        };
+        if self.filming == Some((star, true))
+            && let Some(f) = self.fire_frame.as_mut().filter(|f| f.star == star)
+        {
+            f.forget.push(id);
+        }
+    }
+
+    /// Корабль `id` раньше в эти же сутки звезды `star` сел или ушёл: в мире он до конца её суток ещё «в космосе».
+    pub(crate) fn off_stage(&self, star: StarId, id: ShipId) -> bool {
+        (self.fire_frame.as_ref())
+            .is_some_and(|a| a.star == star && a.ways.get(&id).is_some_and(|w| w.away))
+    }
+
     pub(crate) fn item_gone_in_battle(&self, z: StarId, id: u32) -> bool {
         self.fire_frame
             .as_ref()
@@ -101,7 +128,9 @@ impl World {
     pub(crate) fn detach_battle_item(&mut self, z: StarId, id: u32) {
         if let Some(a) = self.fire_frame.as_mut().filter(|a| a.star == z) {
             a.gone.push(id);
-            a.planned.retain(|_, t| *t != (TARGET_ITEM, id));
+            for t in a.planned.values_mut().filter(|t| **t == (TARGET_ITEM, id)) {
+                *t = (0, 0);
+            }
         }
     }
 
@@ -239,11 +268,15 @@ impl World {
         } else {
             None
         };
-        // Вне суток звезды проходов разлёта нет: выпавшее сразу ложится в точку назначения.
+        // Вне суток звезды проходов разлёта нет: выпавшее ждёт её следующих суток ([`World::launch_drops`]).
         let (k, steps, passes) = (frame.as_ref()).map_or((0, 1, 1), |a| (a.k, a.steps, a.passes));
         let ids = self.ships.in_star(star).map(|s| s.id).collect::<Vec<_>>();
         let plans = BTreeMap::new();
         let mut f = Fight::new(self, star, &ids, &plans, steps);
+        f.between_player_days = frame.as_ref().map_or_else(
+            || f.w.ships.in_star(star).any(|s| f.w.is_player_ship(s)),
+            |a| a.between_player_days,
+        );
         // Ссылки скрипта не проходят отбор плана (в том числе по звезде и посадке).
         for id in extra.into_iter().flatten() {
             if let std::collections::btree_map::Entry::Vacant(e) = f.work.entry(id)
@@ -303,6 +336,9 @@ impl World {
                 crate::missiles::finish(flights, &dead, |m| self.missile_track(m));
             out.next_missile = next_missile;
             out.rocks = Some((rocks.list, rocks.rng.0));
+            // Выпавшее вне суток звезды летит её следующие сутки.
+            let drops = take(&mut out.drops);
+            self.launch_drops(star, drops);
             // Убитые остаются в списке звезды разбитыми: убирает их конец её суток, до него корабль может поднять ремонт.
             self.apply_combat(star, &out, |_| 0, &mut Vec::new(), &mut []);
         }

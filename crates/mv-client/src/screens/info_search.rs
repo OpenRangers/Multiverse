@@ -20,6 +20,10 @@ pub struct Search {
     /// Последняя выдача: исход и записи.
     pub result: Option<(u8, Vec<SearchEntry>)>,
     waiting: bool,
+    /// Число запросов без ответа в этом соединении. Сервер отвечает по порядку.
+    unanswered: usize,
+    /// Пары «квадратик, надпись» текущей страницы.
+    check_labels: Vec<(usize, usize)>,
     help: bool,
     pub top: i32,
 }
@@ -149,6 +153,8 @@ impl Search {
         if !self.ribbon || self.cat == 14 {
             if c != 0 && c != self.prev {
                 self.has = false;
+                self.waiting = false;
+                self.result = None;
             }
             self.cat = c;
         }
@@ -204,6 +210,7 @@ impl Search {
         self.top = 0;
         self.result = None;
         self.waiting = true;
+        self.unanswered += 1;
         q
     }
 
@@ -290,9 +297,11 @@ impl Search {
         crate::clipboard::set_text(&t);
     }
 
-    /// Вставка из буфера обмена.
+    /// Вставка из буфера обмена; буфер занят другой программой — поле как было.
     pub fn paste(&mut self, f: &mut Form, name: &str) {
-        self.paste_text(f, name, crate::clipboard::get_text());
+        if let Ok(t) = crate::clipboard::read() {
+            self.paste_text(f, name, t);
+        }
     }
 
     /// Текст буфера `t` в поле: заменяет весь, без предела набора в 30 знаков, каретка — в начало; тот же текст —
@@ -393,22 +402,14 @@ impl Search {
             if c.is_control() {
                 return None;
             }
-            crate::forms::edit::insert(text, &mut self.pos, c, 30)
+            if !crate::forms::edit::insert(text, &mut self.pos, c, 30) {
+                // Поле заполнено, но знак адресован ему, а не горячей клавише раздела.
+                return Some(None);
+            }
+            true
         } else {
             crate::forms::edit::key(text, &mut self.pos, k, shift)
         };
-        // Знаки поля — в журнал.
-        if k.chars().count() == 1 {
-            eprintln!(
-                "поиск инфоцентра: «{k}» (U+{:04X}) — {}",
-                k.chars().next().map_or(0, u32::from),
-                if changed {
-                    "в поле"
-                } else {
-                    "не принят"
-                }
-            );
-        }
         if !changed
             && !matches!(
                 k,
@@ -422,21 +423,91 @@ impl Search {
         Some(None)
     }
 
-    /// Ответ сервера.
-    pub fn set_result(&mut self, outcome: u8, entries: Vec<SearchEntry>) {
+    /// Мир заменён: ответ на запрос прежнего придёт, но выдачи из него не будет.
+    pub fn forget(&mut self) {
+        self.waiting = false;
+        self.result = None;
+        self.has = false;
+        self.ribbon = false;
+    }
+
+    /// Из ответов в пути нужен последний, и лишь пока не сменили режим поиска.
+    /// При возврате к фильтрам запись доступна через «Вперед», не открываем её сами.
+    pub fn set_result(&mut self, outcome: u8, entries: Vec<SearchEntry>) -> bool {
+        if self.unanswered == 0 {
+            return false;
+        }
+        self.unanswered -= 1;
+        if self.unanswered != 0 || !self.waiting {
+            return false;
+        }
         self.result = Some((outcome, entries));
         self.waiting = false;
-        self.ribbon = true;
-        self.top = 0;
+        self.ribbon && !self.help
+    }
+
+    fn label_check(&self, f: &Form) -> Option<usize> {
+        let (x, y) = f.mouse;
+        self.check_labels.iter().find_map(|&(button, label)| {
+            (f.shown(label)
+                && f.shown(button)
+                && !f.nodes[button].btn.disable
+                && f.nodes[label].clip.has(x, y))
+            .then_some(button)
+        })
+    }
+
+    pub fn label_hover(&self, f: &mut Form) {
+        let hit = self.label_check(f);
+        for &(button, _) in &self.check_labels {
+            f.nodes[button].btn.hover = Some(button) == hit || f.hover == Some(button);
+        }
+    }
+
+    pub fn label_release(&mut self, f: &mut Form) -> bool {
+        let Some(button) = self.label_check(f) else {
+            return false;
+        };
+        f.swallow_up();
+        f.nodes[button].btn.down = !f.nodes[button].btn.down;
+        self.sync(f);
+        true
     }
 
     /// Видимость страниц и кнопок, каретка поля с фокусом.
-    pub fn show(&self, f: &mut Form) {
+    pub fn show(&mut self, f: &mut Form) {
         for c in 0..=15u8 {
             let on = !self.ribbon && c == self.cat;
             f.set_active(&page_name(c), on);
         }
         f.set_active("PanelInfo", self.ribbon);
+        self.check_labels.clear();
+        if !self.ribbon
+            && self.cat != 0
+            && let Some(root) = f.find(&page_name(self.cat))
+        {
+            // Скрытые до этого страницы ещё не имели экранных координат.
+            f.relayout();
+            let ids = under(f, root);
+            for &button in &ids {
+                let n = &f.nodes[button];
+                if f.is_fix(button)
+                    && n.param("ImageNormal")
+                        .is_some_and(|v| v.contains("2MCheck"))
+                {
+                    let r = n.rect;
+                    if let Some(&label) = ids.iter().find(|&&id| {
+                        let l = &f.nodes[id];
+                        l.kind == Kind::Label
+                            && !is_edit(f, id)
+                            && f.shown(id)
+                            && l.rect.has(r.x + r.w + 20, r.y + r.h / 2)
+                    }) {
+                        self.check_labels.push((button, label));
+                    }
+                }
+            }
+        }
         for b in ["ButPrev", "ButNext"] {
             f.set_active(b, true);
         }

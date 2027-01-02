@@ -97,17 +97,20 @@ impl Host<'_> {
                 } else {
                     id
                 };
-                let it = self
+                let star = self
                     .w
                     .stars
                     .values_mut()
-                    .flat_map(|z| z.items.iter_mut())
-                    .find(|i| i.id == item && item != 0)?;
+                    .find(|z| z.items.iter().any(|i| i.id == item && item != 0))?;
+                let it = star.items.iter_mut().find(|i| i.id == item)?;
                 let old = pick((it.x, it.y));
                 if let Some(n) = set {
                     let mut p = (it.x, it.y);
                     put(&mut p, n);
                     (it.x, it.y) = p;
+                    if let Some(ai) = star.ai.items.iter_mut().find(|i| i.id == item) {
+                        (ai.x, ai.y) = p;
+                    }
                 }
                 Some(old)
             }
@@ -166,8 +169,12 @@ impl Host<'_> {
             "PlanetSetGoods" => {
                 let p = a.first().and_then(|v| Self::obj(v, REF_PLANET))?;
                 let k = usize::try_from(Self::arg_i(a, 1)).ok().filter(|k| *k < 8)?;
-                let n = Self::arg_i(a, 2).clamp(0, i64::from(i32::MAX)) as i32;
-                self.w.planets.get_mut(&p)?.econ.market[k].count = n;
+                let n = Self::arg_i(a, 2) as i32;
+                let count = &mut self.w.planets.get_mut(&p)?.econ.market[k].count;
+                if n < 0 && n < *count {
+                    self.w.script_flow.oversold |= 1 << k;
+                }
+                *count = n;
                 Value::Empty
             }
             "GoodsRuinsForBuy" => {
@@ -299,8 +306,8 @@ impl Host<'_> {
             }
             "ShipSetCoords" => {
                 let s = self.w.ships.get_mut(&Self::ship_arg(a, 0)?)?;
-                s.x = a.get(1).map_or(s.x, Value::as_f64);
-                s.y = a.get(2).map_or(s.y, Value::as_f64);
+                s.x = a.get(1).and_then(super::finite_number).unwrap_or(s.x);
+                s.y = a.get(2).and_then(super::finite_number).unwrap_or(s.y);
                 Value::Empty
             }
             "CoordX" | "CoordY" => {
@@ -452,48 +459,6 @@ impl Host<'_> {
                 });
                 Value::Int(i32::from(old))
             }
-            "UselessItemCreate" => {
-                let cfg = text(a.first());
-                let i = usize::try_from(a.get(1).and_then(|v| Self::obj(v, REF_SITEM))?).ok()?;
-                let place = a.get(2).and_then(|v| match v {
-                    Value::Dword(x) if x & REF_MASK == REF_PLACE => {
-                        let k = (x & !REF_MASK) as usize;
-                        let r = self.w.place_def(self.script, k).map_or(0, |p| p.radius);
-                        self.place_pos(k).map(|p| (p, r))
-                    }
-                    v => self.position(v).map(|p| ((p.0, p.1, p.2), 0)),
-                });
-                let ((star, x, y), radius) = place?;
-                let id = self.w.ai.next_item_id;
-                self.w.ai.next_item_id += 1;
-                let seed = self.w.stars.get(&star).map_or(0, |s| s.seed) as u32;
-                let deg = f64::from(id.wrapping_mul(seed) % 360);
-                let (x, y) = (
-                    x + deg.to_radians().sin() * f64::from(radius),
-                    y - deg.to_radians().cos() * f64::from(radius),
-                );
-                let it = crate::look::SpaceItem {
-                    id,
-                    kind: USELESS,
-                    x,
-                    y,
-                    size: 1,
-                    owner: 6,
-                    count: 1,
-                    config_name: cfg.clone(),
-                    ..crate::look::SpaceItem::default()
-                };
-                if let Some(st) = self.w.stars.get_mut(&star) {
-                    st.items.push(it);
-                }
-                if let Some(rec) = self.w.ai.scripts.scripts.get_mut(self.script)
-                    && let Some(r) = rec.items.get_mut(i)
-                {
-                    r.id = id;
-                    r.name = cfg;
-                }
-                Value::Dword(REF_ITEM | id)
-            }
             "ItemExist" => {
                 let id = self.item_or_record(a.first()).unwrap_or_default();
                 let w = &*self.w;
@@ -586,6 +551,8 @@ impl World {
             return;
         };
         let (fx, fy) = (z.x as f32, z.y as f32);
+        // Скрипт может передвинуть звезду ещё до первого расчёта суток.
+        self.prepare_distances();
         let (nx, ny) = (x as f32, y as f32);
         for c in &mut self.ai.constellations {
             for l in &mut c.links {
@@ -771,8 +738,8 @@ impl World {
         rec.items.get(k).map(|it| it.id).filter(|id| *id != 0)
     }
 
-    /// «Корабль в точке»: от центра точки — в обычном космосе звезды точки и не дальше радиуса; у вида 2 —
-    /// корабль стоит на её планете.
+    /// «Корабль в точке»: в обычном космосе не дальше радиуса от центра точки — звезда не проверяется, годится и
+    /// другая система; у вида 2 — корабль стоит на её планете.
     pub(crate) fn ship_in_place(&self, script: usize, i: usize, s: &Ship) -> bool {
         let Some(p) = self.place_def(script, i) else {
             return false;
@@ -782,12 +749,11 @@ impl World {
                 .script_place_planet(script, i)
                 .is_some_and(|q| s.planet == Some(q));
         }
-        let Some((z, x, y)) = self.script_place(script, i) else {
+        let Some((_, x, y)) = self.script_place(script, i) else {
             return false;
         };
         let r = f64::from(p.radius);
-        s.star == z
-            && !s.hyper
+        !s.hyper
             && s.planet.is_none()
             && s.docked.is_none()
             && (s.x - x).powi(2) + (s.y - y).powi(2) <= r * r
@@ -974,11 +940,15 @@ impl Host<'_> {
     /// Функции, у которых неверный вызов — исключение скрипта, а не пропуск;
     /// `None` — вызов не отсюда.
     pub(super) fn strict_api(&mut self, name: &str, a: &[Value]) -> Option<Result<Value, String>> {
+        if name == "UselessItemCreate" {
+            return Some(self.create_useless_item(a));
+        }
         let few = match name {
             "ShipJoin" | "TransferShip" | "BuildRuins" => a.len() < 2,
             // Остальное — в таблице ниже ([`Self::tutorial_api`]).
             "ShipSetPartner" if a.len() == 3 => return None,
             "ShipSetPartner" => true,
+            "ShipCanJump" => false,
             _ => return None,
         };
         if few {
@@ -987,8 +957,70 @@ impl Host<'_> {
         Some(match name {
             "ShipJoin" => self.ship_join(a).map(|()| Value::Empty),
             "TransferShip" => self.transfer_call(a),
+            "ShipCanJump" => self.can_jump(a).map(|r| Value::Int(i32::from(r))),
             _ => Ok(self.build_ruins(a)),
         })
+    }
+
+    fn create_useless_item(&mut self, a: &[Value]) -> Result<Value, String> {
+        let bad = || "Error.Script UselessItemCreate: неверный предмет или место".to_owned();
+        let cfg = text(a.first());
+        let i = a
+            .get(1)
+            .and_then(|v| Self::obj(v, REF_SITEM))
+            .ok_or_else(bad)? as usize;
+        if self.rec().is_none_or(|rec| i >= rec.items.len()) {
+            return Err(bad());
+        }
+        if let Some(k) = a.get(2).and_then(|v| Self::obj(v, REF_PLACE))
+            && self
+                .w
+                .place_def(self.script, k as usize)
+                .is_some_and(|p| matches!(p.kind, 2 | 4))
+        {
+            return Err(bad());
+        }
+        let place = a.get(2).and_then(|v| match v {
+            Value::Dword(x) if x & REF_MASK == REF_PLACE => {
+                let k = (x & !REF_MASK) as usize;
+                let r = self.w.place_def(self.script, k).map_or(0, |p| p.radius);
+                self.place_pos(k).map(|p| (p, r))
+            }
+            v => self.position(v).map(|p| ((p.0, p.1, p.2), 0)),
+        });
+        let ((star, x, y), radius) = place.ok_or_else(bad)?;
+        if !self.w.stars.contains_key(&star) {
+            return Err(bad());
+        }
+        let id = self.w.ai.next_item_id;
+        self.w.ai.next_item_id = id.checked_add(1).ok_or_else(bad)?;
+        let seed = self.w.stars.get(&star).map_or(0, |s| s.seed) as u32;
+        let deg = f64::from(id.wrapping_mul(seed) % 360);
+        let (x, y) = (
+            x + deg.to_radians().sin() * f64::from(radius),
+            y - deg.to_radians().cos() * f64::from(radius),
+        );
+        let it = crate::look::SpaceItem {
+            id,
+            kind: USELESS,
+            x,
+            y,
+            size: 1,
+            owner: 6,
+            count: 1,
+            config_name: cfg.clone(),
+            ..crate::look::SpaceItem::default()
+        };
+        if let Some(st) = self.w.stars.get_mut(&star) {
+            st.items.push(it);
+        }
+        if let Some(rec) = self.w.ai.scripts.scripts.get_mut(self.script)
+            && let Some(r) = rec.items.get_mut(i)
+        {
+            r.id = id;
+            r.name = cfg;
+        }
+        Ok(Value::Empty)
     }
 
     /// `TransferShip(корабль, куда)`: корабль 0 или `куда` 0 — ничего; не звезда, не планета и не корабль — исключение.

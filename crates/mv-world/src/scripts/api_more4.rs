@@ -408,8 +408,7 @@ impl Host<'_> {
         })
     }
 
-    /// `OrderForsage(к[, вкл])`: 1/0 форсаж; запись — включить, если есть место форсажа и двигатель годен
-    /// (состояние выше 10 %, как у ИИ), иначе выключить; пересчёт показателей корабля — без нормализации мест: снаряжение не
+    /// `OrderForsage(к[, вкл])`: 1/0 форсаж; запись — включить, если есть место форсажа и двигатель годен, иначе выключить; пересчёт показателей корабля — без нормализации мест: снаряжение не
     /// менялось.
     fn order_forsage(&mut self, a: &[Value]) -> Res {
         let sid = self.ship4(a, "OrderForsage")?;
@@ -417,7 +416,7 @@ impl Host<'_> {
         let old = i32::from(s.afterburner);
         if let Some(v) = a.get(1) {
             let engine_ok = s.gear.equipment.iter().any(|i| {
-                i.kind == ENGINE && i.installed && i.condition > self.w.rules.balance.conduct.engine
+                i.kind == ENGINE && i.installed && !i.broken && self.w.usable_by_tech(s, i)
             });
             let on = v.truthy() && engine_ok && crate::shopdata::forsage_slot(self.w, s);
             let day = i32::try_from(self.w.day).unwrap_or(i32::MAX);
@@ -435,8 +434,9 @@ impl Host<'_> {
 
     /// `HullHP(объект[, знач])`: прочность корпуса корабля или корпуса-предмета; иначе 0. Запись числом —
     /// прочность := число; строкой — ключ (`UpTo`, `DownTo`, `To`, `Plus`, `Minus`) и проценты `v` веса корпуса, `a =
-    /// Round(v · 0,01 · вес)`; иной ключ — ошибка кода. Корабль был жив, стал разбит и не в очереди на гибель — событие
-    /// 61 без объектов.
+    /// Round(v · 0,01 · вес)`; иной ключ — ошибка кода. Корабль этого корпуса был жив, стал разбит и не в очереди на гибель
+    /// — событие 61 без объектов, и при аргументе-корпусе тоже; посреди плёнки его звезды ссылки на
+    /// него снимаются.
     fn hull_hp(&mut self, a: &[Value]) -> Res {
         let v = a.first().ok_or_else(|| few("HullHP"))?;
         let hull = match (Self::obj(v, REF_SHIP), Self::obj(v, REF_ITEM)) {
@@ -480,19 +480,29 @@ impl Host<'_> {
             Some(x) => h.hp = x.as_i64() as i32,
             None => {}
         }
-        let now = h.hp;
-        if let Some(sid) = Self::obj(v, REF_SHIP)
-            && old > 0
+        let (now, hull) = (h.hp, h.id);
+        let owner = Self::obj(v, REF_SHIP).or_else(|| {
+            self.w
+                .ships
+                .values()
+                .find(|s| crate::shipcmd::own_hull(&s.gear.equipment) == Some(hull))
+                .map(|s| s.id)
+        });
+        if let Some(sid) = owner
+            && a.len() > 1
             && now <= 0
-            && !self
+            && self
                 .w
                 .ships
                 .get(&sid)
-                .is_some_and(crate::dom_program::doomed)
+                .is_some_and(|s| crate::combat::broken(s) && !crate::dom_program::doomed(s))
         {
-            let none = Value::Dword(0);
-            self.w
-                .ship_event(sid, super::events::ON_DEATH, none.clone(), none, 0);
+            if old > 0 {
+                let none = Value::Dword(0);
+                self.w
+                    .ship_event(sid, super::events::ON_DEATH, none.clone(), none, 0);
+            }
+            self.w.forget_broken(sid);
         }
         Ok(Value::Int(old))
     }

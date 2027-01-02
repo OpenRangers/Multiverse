@@ -1,6 +1,6 @@
 use crate::ai::buy::{self, Shot};
 use crate::combat_events::mark;
-use crate::custom_weapons::{parse_flags, parse_shot};
+use crate::custom_weapons::{parse_shot, stock_flags};
 use crate::speed::WEAPON_FIRST;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,7 +50,8 @@ impl From<Texts> for StockGuns {
                 *shot = Shot::named(&name, n);
             }
             if let Some(text) = set {
-                *marks = parse_flags(text);
+                // Слепок сохраняет уже разобранную маску числом.
+                *marks = text.parse().unwrap_or_else(|_| stock_flags(text));
             }
         }
         guns

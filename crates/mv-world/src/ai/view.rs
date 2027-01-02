@@ -66,6 +66,23 @@ impl Lists {
     }
 }
 
+/// Порядок звёзд сейва для решений и обменной сортировки. Добавленные идут в конце.
+pub(crate) fn saved_star_order(w: &World) -> Vec<StarId> {
+    let mut remaining = w
+        .stars
+        .keys()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut ids: Vec<_> =
+        w.ai.star_order
+            .iter()
+            .copied()
+            .filter(|id| remaining.remove(id))
+            .collect();
+    ids.extend(remaining);
+    ids
+}
+
 /// Карта расстояний общая для кораблей. Кэш живёт только в памяти.
 #[derive(Debug)]
 pub(crate) struct Distances {
@@ -82,12 +99,13 @@ struct Row {
 
 impl Distances {
     fn fits(&self, w: &World) -> bool {
-        self.coords.len() == w.stars.len()
-            && self
-                .coords
-                .iter()
-                .zip(&w.stars)
-                .all(|(&(id, x, y), (&k, s))| id == k && x == s.x.to_bits() && y == s.y.to_bits())
+        self.coords.iter().map(|c| &c.0).eq(w.stars.keys())
+    }
+
+    fn position(&self, id: StarId) -> Option<(f64, f64)> {
+        let i = self.coords.binary_search_by_key(&id, |p| p.0).ok()?;
+        let (_, x, y) = self.coords[i];
+        Some((f64::from_bits(x), f64::from_bits(y)))
     }
 
     fn new(w: &World) -> Self {
@@ -96,10 +114,18 @@ impl Distances {
             .iter()
             .map(|(&id, s)| (id, s.x.to_bits(), s.y.to_bits()))
             .collect::<Vec<_>>();
+        // На больших картах оставляем только исходные координаты, без квадратичной таблицы.
+        if coords.len() > 512 {
+            return Self {
+                coords,
+                rows: BTreeMap::new(),
+            };
+        }
+        let order = saved_star_order(w);
         let rows = crate::parallel::ordered(&coords, 4, |&(from, _, _)| {
-            let mut keys: Vec<_> = coords
+            let mut keys: Vec<_> = order
                 .iter()
-                .map(|&(to, _, _)| {
+                .map(|&to| {
                     let d = if from == to {
                         0
                     } else {
@@ -108,7 +134,10 @@ impl Distances {
                     (d, to)
                 })
                 .collect();
-            let rounded = keys.iter().map(|&(d, _)| d).collect();
+            let mut rounded = vec![0; keys.len()];
+            for &(d, id) in &keys {
+                rounded[coords.binary_search_by_key(&id, |p| p.0).unwrap()] = d;
+            }
             exchange_sort(&mut keys);
             let by_exchange = keys.iter().map(|&(_, id)| id).collect();
             keys.sort_unstable();
@@ -134,10 +163,8 @@ impl Distances {
 
 impl World {
     pub(crate) fn prepare_distances(&mut self) {
-        // Ограничиваем квадратный объём для больших пользовательских карт.
-        if self.stars.len() > 512 {
-            self.distances = None;
-        } else if !self.distances.as_ref().is_some_and(|d| d.fits(self)) {
+        // До новой загрузки порядок и ключи сохраняются даже при движении звезды.
+        if !self.distances.as_ref().is_some_and(|d| d.fits(self)) {
             self.distances = Some(std::sync::Arc::new(Distances::new(self)));
         }
     }
@@ -166,6 +193,8 @@ pub struct View<'w> {
     live: Option<&'w BTreeMap<ShipId, Ship>>,
     /// Сдвиг количества товаров планет от сделок кораблей, решивших раньше (поверх мира).
     stock_over: BTreeMap<PlanetId, [i32; 8]>,
+    /// Уже применённые в дереве решений поправки «Бой рядом» у родных планет.
+    home_relations: BTreeMap<(PlanetId, usize), u8>,
     /// Состояния генераторов планет и галактики после наборов предложений кораблей, решивших раньше (поверх мира).
     planet_rng_over: BTreeMap<PlanetId, u32>,
     galaxy_rng_over: Option<u32>,
@@ -229,6 +258,7 @@ impl<'w> View<'w> {
             over: BTreeMap::new(),
             live: None,
             stock_over: BTreeMap::new(),
+            home_relations: BTreeMap::new(),
             planet_rng_over: BTreeMap::new(),
             galaxy_rng_over: None,
             star_rng_over: BTreeMap::new(),
@@ -244,6 +274,20 @@ impl<'w> View<'w> {
             avg_strength: w.ai.avg_strength,
             max_strength: w.ai.max_strength,
         }
+    }
+
+    pub(super) fn planet_attitude(&self, p: &Planet, i: usize) -> Option<u8> {
+        self.home_relations
+            .get(&(p.id, i))
+            .or_else(|| p.ai.relations.get(i))
+            .copied()
+    }
+
+    pub(super) fn change_home_attitude(&mut self, home: PlanetId, i: usize, d: i32) -> Option<i32> {
+        let old = self.planet_attitude(self.w.planets.get(&home)?, i)?;
+        let now = (i32::from(old) + d).clamp(0, 100);
+        self.home_relations.insert((home, i), now as u8);
+        Some(now)
     }
 
     /// Показатели корабля с нынешними знаменателями слоя.
@@ -394,7 +438,7 @@ impl<'w> View<'w> {
             self.put(t);
         }
         if let Some(last) = x.items.last() {
-            self.item_counter = Some(last.id.wrapping_add(1));
+            self.set_item_counter(last.id.wrapping_add(1));
             self.flying_over
                 .entry(x.star)
                 .or_default()
@@ -444,7 +488,7 @@ impl<'w> View<'w> {
 
     /// Учесть сброс при перегрузе (`super::overload`): счётчик номеров и выброшенное — для решающих позже.
     pub fn apply_overload(&mut self, o: &super::overload::Overload) {
-        self.item_counter = Some(o.next_id);
+        self.set_item_counter(o.next_id);
         self.flying_over
             .entry(o.star)
             .or_default()
@@ -547,9 +591,9 @@ impl<'w> View<'w> {
         }
     }
 
-    /// Учесть счётчик номеров предметов после покупки снаряжения.
+    /// Части одного решения записываются не обязательно в порядке выдачи номеров.
     pub fn set_item_counter(&mut self, next: u32) {
-        self.item_counter = Some(next);
+        self.item_counter = Some(self.next_item_id().max(next));
     }
 
     /// Учесть предметы, взятые из магазина покупкой (правило «ИИ покупает в магазинах»).
@@ -660,8 +704,7 @@ impl<'w> View<'w> {
 
     /// Расстояние между звёздами, округлённое до целого (до чётного при .5).
     fn table(&self) -> Option<&'w Distances> {
-        // Скрипт мог поменять карту посреди суток. Проверяем все координаты
-        // один раз на неизменном виде, при несовпадении считаем напрямую.
+        // Проверяем состав звёзд один раз на неизменном виде.
         let d = self.w.distances.as_deref()?;
         self.distances.get_or_init(|| d.fits(self.w)).then_some(d)
     }
@@ -672,6 +715,11 @@ impl<'w> View<'w> {
             && let Ok(i) = d.coords.binary_search_by_key(&b, |p| p.0)
         {
             return row.rounded[i];
+        }
+        if let Some(d) = self.table()
+            && let (Some((x, y)), Some((u, v))) = (d.position(a), d.position(b))
+        {
+            return round_even(((x - u).powi(2) + (y - v).powi(2)).sqrt()) as i64;
         }
         self.w
             .star_dist(a, b)
@@ -708,10 +756,9 @@ impl<'w> View<'w> {
         if let [only] = from {
             return self.stars_by_dist(*only);
         }
-        let mut v: Vec<(i64, StarId)> = self
-            .star_ids
-            .iter()
-            .map(|&s| {
+        let mut v: Vec<(i64, StarId)> = saved_star_order(self.w)
+            .into_iter()
+            .map(|s| {
                 let d = from
                     .iter()
                     .map(|&f| if s == f { 0 } else { self.dist_round(f, s) })
@@ -728,10 +775,9 @@ impl<'w> View<'w> {
         if let Some(row) = self.table().and_then(|d| d.rows.get(&from)) {
             return row.by_exchange.clone();
         }
-        let mut v: Vec<(i64, StarId)> = self
-            .star_ids
-            .iter()
-            .map(|&s| {
+        let mut v: Vec<(i64, StarId)> = saved_star_order(self.w)
+            .into_iter()
+            .map(|s| {
                 (
                     if s == from {
                         0

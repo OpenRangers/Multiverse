@@ -12,7 +12,7 @@ const CONNECT: Duration = Duration::from_secs(5);
 const REPLY: Duration = Duration::from_secs(20);
 /// Срок одного куска (до 1 МБ): хватает линии от 7 КБ/с.
 const CHUNK_WAIT: Duration = Duration::from_secs(150);
-/// Попыток раздачи подряд, не давших ни байта.
+/// Попыток раздачи подряд без продвижения дальше прежнего максимума.
 const TRIES: u32 = 5;
 /// Все места раздачи сервера заняты: это не неудача, а очередь — ждём, сколько нужно, спрашивая раз в [`BUSY_WAIT`].
 const BUSY: &str = "раздаёт файлы другим";
@@ -547,7 +547,7 @@ pub fn accept() {
             Err(e) => {
                 set_state(State::Idle);
                 push(Event::Failed(format!(
-                    "Обновить Multiverse не удалось.\n\n{e}\n\nСкачанное сохранено: загрузка продолжится с того же места."
+                    "Обновить Multiverse не удалось.\n\n{e}\n\nПовторите проверку обновлений. Сохранившиеся файлы будут проверены перед загрузкой."
                 )));
             }
         }
@@ -798,7 +798,7 @@ pub async fn download_all(offer: &Offer, kit: &Path, report: Report<'_>) -> Resu
             left.push(f.clone());
         }
     }
-    let (mut done, mut fails) = (0usize, 0u32);
+    let (mut done, mut fails, mut high) = (0usize, 0u32, 0u64);
     while done < left.len() {
         // Сначала — что уже лежит кусками: полоса не прыгает назад при повторе.
         let from: Vec<u64> = left[done..]
@@ -814,6 +814,10 @@ pub async fn download_all(offer: &Offer, kit: &Path, report: Report<'_>) -> Resu
             report((base + parts + k).min(total), total);
         };
         let (n, bytes, err) = download(offer, &staging, (&left[done..], &from), &count).await;
+        let reached = base + parts + fresh.load(Ordering::Relaxed);
+        if n > 0 {
+            fails = 0;
+        }
         done += n;
         base += bytes;
         let Some(e) = err else {
@@ -826,19 +830,51 @@ pub async fn download_all(offer: &Offer, kit: &Path, report: Report<'_>) -> Resu
             tokio::time::sleep(BUSY_WAIT).await;
             continue;
         }
-        // Испорченный файл качается с начала — и он не должен крутиться без конца.
-        fails = if fresh.load(Ordering::Relaxed) > 0 && !e.contains(SPOILED) {
-            1
-        } else {
-            fails + 1
-        };
+        // Сервер без докачки каждый раз присылает начало файла. Один и тот же кусок не даёт новых попыток.
+        if reached > high && !e.contains(SPOILED) {
+            high = reached;
+            fails = 0;
+        }
+        fails += 1;
         if fails >= TRIES {
             return Err(e);
         }
         eprintln!("обновление: {e} — повтор");
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        if !cfg!(test) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
     Ok(())
+}
+
+// По одному запросу на соединение, с нулевого номера файла. В postcard
+// резервируем 10 байт на каждую длину и смещение, 20 на вариант и число файлов.
+fn update_request(files: &[UpdateFile], from: &[u64], resume: bool) -> (usize, ClientMsg) {
+    let mut space = mv_proto::CLIENT_FRAME_MAX - 20;
+    let n = files
+        .iter()
+        .position(|f| {
+            let len = f.path.len() + 20;
+            if len > space {
+                return true;
+            }
+            space -= len;
+            false
+        })
+        .unwrap_or(files.len())
+        .max(1);
+    let files = &files[..n];
+    let paths = files.iter().map(|f| f.path.clone());
+    let ask = if resume {
+        ClientMsg::UpdateGetFrom {
+            files: paths.zip(from.iter().copied()).collect(),
+        }
+    } else {
+        ClientMsg::UpdateGet {
+            files: paths.collect(),
+        }
+    };
+    (n, ask)
 }
 
 /// Одна раздача файлов `files` по порядку, каждого — с байта `from`: (докачано файлов, их байт, ошибка, если раздача
@@ -853,16 +889,8 @@ async fn download(
         Ok(s) => s,
         Err(e) => return (0, 0, Some(e)),
     };
-    let paths = files.iter().map(|f| f.path.clone());
-    let ask = if offer.resume {
-        ClientMsg::UpdateGetFrom {
-            files: paths.zip(from.iter().copied()).collect(),
-        }
-    } else {
-        ClientMsg::UpdateGet {
-            files: paths.collect(),
-        }
-    };
+    let (n_files, ask) = update_request(files, from, offer.resume);
+    let files = &files[..n_files];
     if let Err(e) = write_msg(&mut s, &ask).await {
         return (0, 0, Some(e.to_string()));
     }
@@ -948,24 +976,177 @@ async fn receive(
     std::fs::rename(&part, &dst).map_err(|e| format!("{}: {e}", dst.display()))
 }
 
-/// Опись и подпись сервера — в папку `kit` (через временный файл).
+/// Опись и подпись сервера — в папку `kit` (через временные файлы: сперва готовы оба). Встал только один — прежний назад.
 fn write_manifest(kit: &Path, offer: &Offer) -> Result<(), String> {
     let sig: [u8; 64] = offer
         .sig
         .as_slice()
         .try_into()
         .map_err(|_| "подпись не той длины".to_string())?;
-    for (name, data) in [
-        (update::SIGNATURE, update::sig_to_text(&sig).into_bytes()),
-        (update::MANIFEST, offer.text.clone()),
-    ] {
-        let tmp = kit.join(format!("{name}.tmp"));
-        std::fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(&data).and_then(|()| f.sync_all()))
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, kit.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    let tmp = |name: &str| kit.join(format!("{name}.tmp"));
+    let put = |name: &str, data: &[u8]| {
+        std::fs::File::create(tmp(name))
+            .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
+            .map_err(|e| format!("{}: {e}", tmp(name).display()))
+    };
+    let set =
+        |name: &str| std::fs::rename(tmp(name), kit.join(name)).map_err(|e| format!("{name}: {e}"));
+    let (sign, text) = (update::SIGNATURE, update::MANIFEST);
+    let was = match std::fs::read(kit.join(sign)) {
+        Ok(d) => Some(d),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("не удалось прочитать прежнюю подпись: {e}")),
+    };
+    let done = put(sign, update::sig_to_text(&sig).as_bytes())
+        .and_then(|()| put(text, &offer.text))
+        .and_then(|()| set(sign))
+        .and_then(|()| {
+            set(text).map_err(|cause| {
+                let path = kit.join(sign);
+                let restored = match &was {
+                    Some(d) => put(sign, d).and_then(|()| set(sign)).and_then(|()| {
+                        if std::fs::read(&path).as_ref().ok() == Some(d) {
+                            Ok(())
+                        } else {
+                            Err("подпись после возврата не совпала".into())
+                        }
+                    }),
+                    None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
+                };
+                match restored {
+                    Ok(()) => cause,
+                    Err(e) => format!("{cause}. Требуется восстановление подписи: {e}"),
+                }
+            })
+        });
+    if done.is_err() {
+        for name in [sign, text] {
+            let _ = std::fs::remove_file(tmp(name));
+        }
     }
-    Ok(())
+    done
+}
+
+/// Старое имя работающей программы должно оставаться доступным и во время замены.
+/// Второе имя сохраняет прежнюю версию, переименование нового файла переключает путь запуска за один шаг.
+/// Второго имени файловая система не даёт (exFAT, FAT32) — прежний файл уходит под него сам, как и остальные. Итог — осталось ли прежнее имя.
+fn backup(dst: &Path, old: &Path, program: bool) -> std::io::Result<bool> {
+    backup_with(dst, old, program, |a, b| std::fs::hard_link(a, b))
+}
+
+fn backup_with(
+    dst: &Path,
+    old: &Path,
+    program: bool,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if program && link(dst, old).is_ok() {
+        return Ok(true);
+    }
+    std::fs::rename(dst, old).map(|()| false)
+}
+
+/// Что уже поменялось на диске. У прежнего файла сохраняем также сумму для проверки отката.
+struct Change {
+    dst: PathBuf,
+    old: Option<(PathBuf, [u8; 32])>,
+    staged: Option<PathBuf>,
+    /// Прежний файл сохранён вторым именем: своё место он освободил, только когда на него встал новый.
+    linked: bool,
+}
+
+fn replace_one(
+    kit: &Path,
+    staging: &Path,
+    f: &UpdateFile,
+    moved: &mut Vec<Change>,
+) -> Result<(), String> {
+    let dst = kit.join(&f.path);
+    let program = update::path_key(&f.path) == PROGRAM;
+    let error = |e| format!("«{}»: {e}", f.path);
+    let mut linked = false;
+    let old = if dst.try_exists().map_err(error)? {
+        let to = with_suffix(&dst, update::OLD);
+        let hash = sha256_file(&dst).map_err(error)?;
+        if to.try_exists().map_err(error)? {
+            std::fs::remove_file(&to).map_err(error)?;
+        }
+        linked = backup(&dst, &to, program).map_err(|e| format!(
+            "Не удалось сохранить прежний «{}» ({e}). Закройте программы из папки Multiverse и повторите.",
+            f.path
+        ))?;
+        Some((to, hash))
+    } else {
+        None
+    };
+    let src = staging.join(&f.path);
+    let mut r = dst
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::rename(&src, &dst));
+    // Заменить работающую программу разом даёт не всякая Windows: тогда — прежним путём, в два имени.
+    if r.is_err()
+        && linked
+        && let Some((to, _)) = &old
+        && std::fs::remove_file(to).is_ok()
+    {
+        std::fs::rename(&dst, to).map_err(error)?;
+        linked = false;
+        r = std::fs::rename(&src, &dst);
+    }
+    moved.push(Change {
+        dst,
+        old,
+        staged: r.is_ok().then_some(src),
+        linked,
+    });
+    r.map_err(error)
+}
+
+fn rollback(moved: &[Change], cause: String) -> String {
+    let mut errors = vec![];
+    for change in moved.iter().rev() {
+        let dst = &change.dst;
+        if let Some(new) = &change.staged {
+            // Как и при установке, не оставлять ярлык без программы между двумя операциями.
+            if let Err(e) = backup(dst, new, change.linked) {
+                errors.push(format!(
+                    "{}: не удалось вернуть загрузку ({e})",
+                    dst.display()
+                ));
+            }
+        }
+        if let Some((old, hash)) = &change.old {
+            let restore = if change.linked && change.staged.is_none() {
+                // Новое имя не встало, прежний файл ещё на месте.
+                std::fs::remove_file(old)
+            } else {
+                std::fs::rename(old, dst)
+            };
+            if let Err(e) = restore {
+                errors.push(format!(
+                    "{}: не удалось вернуть прежний файл ({e})",
+                    dst.display()
+                ));
+            }
+            if !sha256_file(dst).is_ok_and(|h| h == *hash) {
+                errors.push(format!(
+                    "{}: прежний файл не прошёл проверку",
+                    dst.display()
+                ));
+            }
+        } else if dst.try_exists().unwrap_or(true) {
+            errors.push(format!("{}: новый файл остался на месте", dst.display()));
+        }
+    }
+    if errors.is_empty() {
+        cause
+    } else {
+        format!(
+            "{cause}\nТребуется восстановление комплекта:\n{}",
+            errors.join("\n")
+        )
+    }
 }
 
 /// Замена: файл за файлом — свой в `*.mvold`, докачанный на его место, программа комплекта последней, затем опись; что-то
@@ -973,56 +1154,21 @@ fn write_manifest(kit: &Path, offer: &Offer) -> Result<(), String> {
 pub fn apply(kit: &Path, offer: &Offer) -> Result<(), String> {
     let _swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
     let staging = kit.join(update::STAGING);
-    // Место файла, прежний файл (если был), новый (если уже встал).
-    let mut moved: Vec<(PathBuf, Option<PathBuf>, Option<PathBuf>)> = vec![];
-    let undo = |moved: &[(PathBuf, Option<PathBuf>, Option<PathBuf>)]| {
-        for (dst, old, new) in moved.iter().rev() {
-            if let Some(new) = new {
-                let _ = std::fs::rename(dst, new);
-            }
-            if let Some(old) = old {
-                let _ = std::fs::rename(old, dst);
-            }
-        }
-    };
+    let mut moved = vec![];
     let mut order: Vec<&UpdateFile> = offer.need.iter().collect();
     order.sort_by_key(|f| update::path_key(&f.path) == PROGRAM);
     for f in order {
-        let dst = kit.join(&f.path);
-        let mut old = None;
-        if dst.exists() {
-            let to = with_suffix(&dst, update::OLD);
-            let _ = std::fs::remove_file(&to);
-            if let Err(e) = std::fs::rename(&dst, &to) {
-                undo(&moved);
-                return Err(format!(
-                    "«{}» занят ({e}). Закройте программы из папки Multiverse (сервер, бой MatrixNet) и повторите.",
-                    f.path
-                ));
-            }
-            old = Some(to);
-        }
-        let src = staging.join(&f.path);
-        let r = dst
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::rename(&src, &dst));
-        let new = r.is_ok().then_some(src);
-        moved.push((dst, old, new));
-        if let Err(e) = r {
-            undo(&moved);
-            return Err(format!("«{}»: {e}", f.path));
-        }
+        replace_one(kit, &staging, f, &mut moved).map_err(|e| rollback(&moved, e))?;
     }
     // Новая версия — только если на месте и правда новые файлы.
     if let Some(f) = offer.need.iter().find(|f| !same(kit, f)) {
-        undo(&moved);
-        return Err(format!(
-            "«{}» после замены остался прежним или пропал — так бывает из-за антивируса. Добавьте папку Multiverse в его исключения и повторите.",
-            f.path
+        return Err(rollback(
+            &moved,
+            format!("«{}» после замены остался прежним или пропал.", f.path),
         ));
     }
-    write_manifest(kit, offer)?;
+    // Опись не записалась — и файлы прежние: новые рядом со старой описью проверка сочла бы испорченными.
+    write_manifest(kit, offer).map_err(|e| rollback(&moved, e))?;
     let _ = std::fs::remove_dir_all(&staging);
     eprintln!(
         "обновление: версия {} — файлов заменено {}",
@@ -1045,7 +1191,8 @@ pub fn cleanup(kit: &Path) -> usize {
         if !old.is_file() {
             continue;
         }
-        if std::fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == f.size) {
+        // По содержимому: недописанный или чужой файл бывает и той же длины.
+        if same(kit, f) {
             gone += usize::from(std::fs::remove_file(&old).is_ok());
         } else {
             let r = std::fs::rename(&old, &dst);

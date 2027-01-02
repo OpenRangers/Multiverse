@@ -15,6 +15,7 @@ pub mod modlib;
 pub mod modrules;
 pub mod mods;
 pub mod party;
+pub mod prepare;
 pub mod replays;
 pub mod stamp;
 pub mod wire;

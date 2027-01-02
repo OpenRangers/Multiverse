@@ -234,6 +234,41 @@ fn own_files(dir: &Path, pre: &str, suf: &str, since: SystemTime) -> Vec<PathBuf
     v
 }
 
+/// Снимок до запуска: размер и время изменения каждого возможного источника.
+/// Если каталог не удалось прочитать, файлы запуска безопаснее не отправлять.
+type Sources = BTreeMap<PathBuf, (u64, SystemTime)>;
+
+fn sources(root: &Path, out: &Path, args: &[String]) -> std::io::Result<Sources> {
+    let mut files = Sources::new();
+    let mut remember = |path: PathBuf| -> std::io::Result<()> {
+        match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(m) => {
+                files.insert(path, (m.len(), m.modified()?));
+            }
+        }
+        Ok(())
+    };
+    match std::fs::read_dir(out) {
+        Ok(rd) => {
+            for item in rd {
+                remember(item?.path())?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let side = arg_of(args, "-side");
+    remember(root.join(format!("fightslab_hash_side{side}.log")))?;
+    remember(root.join("fightslab_hash_spectator.log"))?;
+    let rec = arg_of(args, "-record");
+    if !rec.is_empty() {
+        remember(root.join(rec))?;
+    }
+    Ok(files)
+}
+
 /// Бой, журналы которого ждёт сервер: id, наш токен, куда кладётся.
 #[derive(Clone, Debug)]
 struct Battle {
@@ -243,6 +278,7 @@ struct Battle {
     dir: PathBuf,
     since: SystemTime,
     parts: u32,
+    before: Option<Sources>,
     args: Vec<String>,
     at: SystemTime,
     lan: bool,
@@ -298,7 +334,7 @@ pub struct Logs {
 
 impl Logs {
     pub fn new(on: bool, root: &Path, out: &Path, player_id: &str) -> Self {
-        Self {
+        let logs = Self {
             on,
             root: root.to_path_buf(),
             out: out.to_path_buf(),
@@ -306,7 +342,11 @@ impl Logs {
             client: format!("Multiverse {}", env!("CARGO_PKG_VERSION")),
             pats: profile_patterns(),
             ..Self::default()
+        };
+        if on && !root.as_os_str().is_empty() {
+            logs.trim();
         }
+        logs
     }
 
     fn queue(&self) -> PathBuf {
@@ -356,6 +396,7 @@ impl Logs {
             dir: self.queue().join(format!("{id}.{}", &token[..8])),
             since: SystemTime::now(),
             parts: 0,
+            before: None,
             args: vec![],
             at: SystemTime::now(),
             lan: false,
@@ -386,6 +427,7 @@ impl Logs {
             server: "lan".into(),
             since: SystemTime::now(),
             parts: 0,
+            before: None,
             args: vec![],
             at: SystemTime::now(),
             lan: true,
@@ -432,6 +474,21 @@ impl Logs {
             );
         }
         std::fs::write(b.dir.join("ticket.txt"), t).is_ok()
+    }
+
+    /// До создания процесса: он может записать журнал ещё до возврата из launch_with.
+    pub fn before_launch(&mut self, args: &[String]) {
+        if self.armed
+            && let Some(b) = &mut self.battle
+        {
+            let out = arg_of(args, "-outdir");
+            let dir = if out.is_empty() {
+                self.out.as_path()
+            } else {
+                Path::new(&out)
+            };
+            b.before = sources(&self.root, dir, args).ok();
+        }
     }
 
     /// Движок запущен с ключами `args` (`LogsLaunched`): бой сервера — `-join`, LAN — `-join` или `-host`.
@@ -566,6 +623,7 @@ impl Logs {
             b.id,
             code.unwrap_or(-1)
         ));
+        self.trim();
         self.kick();
     }
 
@@ -575,7 +633,13 @@ impl Logs {
             return 0;
         };
         if m.len() == 0
-            || since.is_some_and(|s| m.modified().is_ok_and(|t| t < s - Duration::from_secs(2)))
+            || since.is_some_and(|s| {
+                let (Some(before), Ok(modified)) = (&b.before, m.modified()) else {
+                    return true;
+                };
+                modified < s - Duration::from_secs(2)
+                    || before.get(src) == Some(&(m.len(), modified))
+            })
         {
             return 0;
         }
@@ -672,6 +736,10 @@ impl Logs {
 
     /// Очередь не растёт: бои других серверов ждут 7 дней, вся — до 256 МБ (`LogsTrim`).
     fn trim(&self) {
+        self.trim_to(Q_MAX);
+    }
+
+    fn trim_to(&self, limit: u64) {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.queue())
             .into_iter()
             .flatten()
@@ -679,20 +747,18 @@ impl Logs {
             .map(|e| e.path())
             .filter(|p| p.is_dir())
             .collect();
-        dirs.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-        dirs.reverse();
         let mine = |d: &Path| {
-            [&self.battle, &self.run]
-                .iter()
-                .any(|b| b.as_ref().is_some_and(|b| b.dir == d))
+            self.send.as_ref().is_some_and(|s| s.dir == d)
+                || [&self.battle, &self.run]
+                    .iter()
+                    .any(|b| b.as_ref().is_some_and(|b| b.dir == d))
         };
+        // Сначала учесть объём защищённых папок, затем оставлять самые свежие.
+        dirs.sort_by_key(|p| std::cmp::Reverse((mine(p), p.file_name().map(|n| n.to_owned()))));
         let now = SystemTime::now();
         let mut total = 0;
         for d in dirs {
-            if mine(&d) {
-                continue;
-            }
-            let (mut size, mut gz) = (0, 0);
+            let (mut size, mut gz) = (0u64, 0);
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 size += e.metadata().map_or(0, |m| m.len());
                 gz += usize::from(e.path().extension().is_some_and(|x| x == "gz"));
@@ -702,17 +768,17 @@ impl Logs {
             let age = mtime(if ticket { &tf } else { &d })
                 .and_then(|t| now.duration_since(t).ok())
                 .map_or(0, |a| a.as_secs() / 3600);
-            total += size;
-            if age > Q_DAYS * 24
-                || total > Q_MAX
-                || (!ticket && age >= 1)
-                || (gz == 0 && age > Q_EMPTY_H)
-            {
-                // Папку, которую шлёт другой лаунчер, держит его замок: она остаётся.
-                if lock(&d).is_some() {
-                    let _ = std::fs::remove_dir_all(&d);
-                }
+            // Проверяем замок до удаления: на Windows сам открытый файл блокирует удаление папки.
+            let remove = !mine(&d)
+                && (age > Q_DAYS * 24
+                    || total + size > limit
+                    || (!ticket && age >= 1)
+                    || (gz == 0 && age > Q_EMPTY_H))
+                && lock(&d).is_some();
+            if remove && std::fs::remove_dir_all(&d).is_ok() {
+                continue;
             }
+            total += size;
         }
     }
 

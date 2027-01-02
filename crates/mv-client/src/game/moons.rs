@@ -117,6 +117,11 @@ fn sample(
     })
 }
 
+/// Середина шара диаметра `d` от точки спутника: левый верхний пиксель шара — в точке `+ 1 − Trunc(d/2)`.
+fn disk_center(d: i32) -> f32 {
+    (1 - d / 2) as f32 + d as f32 / 2.
+}
+
 impl Game {
     pub(super) fn draw_moons(
         &mut self,
@@ -168,21 +173,18 @@ impl Game {
                     .insert(key.clone(), (want, std::time::Instant::now()));
             }
             if let Some(&(tex, _)) = self.p_tex.get(&key) {
+                let shift = disk_center(p.d) * self.zoom;
+                let first = mv_media::planet::DISK_SHIFT as f32 / (p.d + 1) as f32;
                 out.push(Draw {
                     tex,
                     pipe: Pipe::Sprite,
                     inst: Inst {
-                        center: [x, y],
+                        center: [x + shift, y + shift],
                         half: [p.d as f32 * self.zoom / 2.; 2],
                         rot: 0.,
                         color: [1.; 4],
                         extra: [0.; 4],
-                        uv: [
-                            0.,
-                            0.,
-                            p.d as f32 / (p.d + 1) as f32,
-                            p.d as f32 / (p.d + 1) as f32,
-                        ],
+                        uv: [first, first, 1., 1.],
                     },
                 });
             }

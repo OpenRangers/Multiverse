@@ -75,12 +75,33 @@ pub struct ArenaLink {
     pub addr: String,
 }
 
-/// Адрес этой машины в локальной сети (по пути к частному адресу: пакетов не шлёт); нет — `None`.
-pub(crate) fn local_ip() -> Option<String> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("10.255.255.255:1").ok()?;
-    let ip = s.local_addr().ok()?.ip();
-    (!ip.is_unspecified()).then(|| ip.to_string())
+/// Адреса своего сервера: для создателя и для приглашения остальных.
+/// При явной привязке оба используют тот интерфейс, который слушает сервер.
+pub(crate) fn host_addresses(bind: std::net::IpAddr, port: u16) -> (String, String) {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    let local = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    // По пути к частному адресу, без отправки пакетов. Нет маршрута — адрес этой машины.
+    let lan = || {
+        let socket = UdpSocket::bind((bind, 0)).ok()?;
+        let peer = if bind.is_ipv4() {
+            "10.255.255.255:1"
+        } else {
+            "[fd00::1]:1"
+        };
+        socket.connect(peer).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    };
+    let invite = if bind.is_unspecified() {
+        lan().unwrap_or(local)
+    } else {
+        bind
+    };
+    let address = |ip| SocketAddr::new(ip, port).to_string();
+    (address(local), address(invite))
 }
 
 impl ArenaLink {
@@ -108,8 +129,9 @@ impl ArenaLink {
             port,
             Some(mv_data::install::network_mods(game)),
         )?;
+        let (local, addr) = host_addresses(bind, host.port);
         let net = crate::net::start_with(
-            format!("127.0.0.1:{}", host.port),
+            local,
             ClientMsg::Arena {
                 protocol: PROTOCOL,
                 name: name.to_string(),
@@ -118,12 +140,6 @@ impl ArenaLink {
                 face: crate::profile::get().code(),
             },
         );
-        let ip = if bind.is_loopback() {
-            bind.to_string()
-        } else {
-            local_ip().unwrap_or_else(|| "127.0.0.1".into())
-        };
-        let addr = format!("{ip}:{}", host.port);
         println!("бой арены: свой сервер, адрес для входа {addr}");
         Ok(Self {
             net,

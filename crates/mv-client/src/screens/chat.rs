@@ -540,6 +540,21 @@ impl Chat {
         self.touch();
     }
 
+    /// Вышли из комнаты или вошли в другую: черновик и нажатия остаются в прежней.
+    pub fn reset_room(&mut self) {
+        self.open = false;
+        self.focus = false;
+        self.input.clear();
+        (self.pos, self.sel, self.first) = (0, None, 0);
+        self.pending.clear();
+        self.hov = None;
+        self.down = None;
+        self.link_hits.clear();
+        self.hover_link = None;
+        self.scroll_limit = 0;
+        self.set_log(true, vec![]);
+    }
+
     /// Журнал от сервера (вход в партию): строки заменяются, непрочитанных нет.
     pub fn set_log(&mut self, on: bool, lines: Vec<Line>) {
         self.on = on;
@@ -928,8 +943,10 @@ impl Chat {
                         }
                     }
                     "x" | "ч" => {
-                        if let Some(s) = self.selected() {
-                            crate::clipboard::set_text(&s);
+                        // Буфер занят — вырезанное пропало бы.
+                        if let Some(s) = self.selected()
+                            && crate::clipboard::set_text(&s)
+                        {
                             self.cut_sel();
                         }
                     }
@@ -1296,6 +1313,9 @@ impl Chat {
             let mut last = chars.len();
             while last > pos && self.text_w(&str_of(first, last)) > room {
                 last -= 1;
+            }
+            while first > 0 && self.text_w(&str_of(first - 1, last)) <= room {
+                first -= 1;
             }
             self.first = first;
             self.input_x = pad;

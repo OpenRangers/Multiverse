@@ -210,8 +210,10 @@ impl World {
             .filter_map(|p| Some((p.id, p.ship, p.screens.place?)))
             .collect();
         for (player, sid, form) in open {
+            // Взлёт под замком приказов — тоже отлёт: «экран при этом не остаётся».
             let leaving = (self.ships.get(&sid)).is_some_and(|s| {
-                (s.planet.is_some() || s.docked.is_some()) && s.order.kind == OrderKind::TakeOff
+                (s.planet.is_some() || s.docked.is_some())
+                    && (s.order.kind == OrderKind::TakeOff || self.locked_takeoff(sid))
             });
             if leaving || form != FORM_INFO_CENTER && !self.at_place(sid) {
                 self.place_screen_shut(player, sid);
@@ -491,28 +493,87 @@ impl World {
         self.ship_event(sid, ev, o1, none(), param)
     }
 
-    /// Карточка под курсором: до построения текста, итог отбрасывается.
-    pub(crate) fn card_event(&mut self, sid: ShipId, kind: u8, id: u32, ship: ShipId, place: u32) {
-        if !self.act_ready() {
-            return;
+    /// Предмет именно показанного экрана. При смене владельца старая карточка уже недействительна.
+    fn card_item(&self, sid: ShipId, ship: ShipId, place: u32, id: u32) -> Option<(u8, String)> {
+        if id == 0 {
+            return None;
         }
+        let me = self.ships.get(&sid)?;
+        let item = match (ship, place & MASK) {
+            (_, _) if ship != 0 && place == 0 => self.screen_item(sid, ship, id)?,
+            (0, REF_STAR) if place == REF_STAR | me.star && crate::targets::in_space(me) => {
+                let i = self
+                    .stars
+                    .get(&me.star)?
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)?;
+                return Some((i.kind, i.config_name.clone()));
+            }
+            (0, REF_PLANET) if me.planet == Some(place & !MASK) => {
+                let pid = place & !MASK;
+                let planet = self.planets.get(&pid)?;
+                if self.wild_planet(sid) == Ok(pid) {
+                    self.finds_for(sid, pid)
+                        .into_iter()
+                        .map(|f| &planet.finds[f.index].item)
+                        .chain(self.probes_over(sid, pid).into_iter().map(|(_, _, i)| i))
+                        .chain(
+                            me.gear
+                                .equipment
+                                .iter()
+                                .filter(|i| i.kind == crate::storage_page::SATELLITE),
+                        )
+                        .find(|i| i.id == id)?
+                } else {
+                    planet.shop.iter().find(|i| i.id == id)?
+                }
+            }
+            (0, REF_SHIP) if me.docked == Some(place & !MASK) => self
+                .ships
+                .get(&(place & !MASK))?
+                .shop
+                .iter()
+                .find(|i| i.id == id)?,
+            _ => return None,
+        };
+        Some((item.kind, item.name.clone()))
+    }
+
+    /// Карточка под курсором: до построения текста, итог отбрасывается.
+    fn card_event(
+        &mut self,
+        sid: ShipId,
+        kind: u8,
+        id: u32,
+        ship: ShipId,
+        place: u32,
+    ) -> Result<(), Reject> {
         match kind {
             CARD_ITEM => {
-                let Some((k, name)) = self.item_meta(id) else {
-                    return;
-                };
+                let (k, name) = self
+                    .card_item(sid, ship, place, id)
+                    .ok_or(Reject::NoTarget)?;
                 let f = Fire::new(ON_SHOWING_ITEM_INFO, Value::Dword(place), none(), 0);
                 self.link_event(id, ship, f.clone());
                 self.data_event((k, &name, id), ship, f);
             }
             CARD_INFO => {
+                if place != 0
+                    || !self
+                        .ships
+                        .get(&ship)
+                        .is_some_and(|s| s.ai.infos.iter().any(|i| i.id == id && !i.deleted))
+                {
+                    return Err(Reject::NoTarget);
+                }
                 let f = Fire::bare(ON_SHOWING_ITEM_INFO, 0);
                 self.info_event(ship, id, f);
             }
             CARD_SHIP if self.ships.contains_key(&id) => {
                 self.ship_event(id, ON_SHOWING_SHIP_INFO, none(), none(), 0);
             }
-            CARD_STAR => {
+            CARD_STAR if self.stars.contains_key(&id) => {
                 self.ship_event(
                     sid,
                     ON_SHOWING_STAR_INFO,
@@ -521,8 +582,9 @@ impl World {
                     0,
                 );
             }
-            _ => {}
+            _ => return Err(Reject::NoTarget),
         }
+        Ok(())
     }
 
     /// Подсветка целей экрана корабля `ship`: в руке предмет `hand` или товар `goods` (`kind`, число). Каждый код
@@ -730,8 +792,7 @@ impl World {
                     if !mine {
                         return Err(Reject::NoTarget);
                     }
-                    w.card_event(sid, kind, id, ship, place);
-                    Ok(())
+                    w.card_event(sid, kind, id, ship, place)
                 })
             }
             C::Usability {
@@ -740,23 +801,26 @@ impl World {
                 goods,
                 count,
             } => {
-                let h = (hand != 0).then(|| self.item_meta_full(hand)).flatten();
-                let g = (hand == 0 && count > 0).then_some((goods, count));
-                // В проверке подсветки скрипт тоже видит взятый предмет (ExpArts).
-                // Станция и чужой скан не дают права взять предмет по его номеру.
-                let lit = if ship == sid && hand != 0 {
-                    self.with_hand(sid, mv_core::ml::ShipHand::Item(hand), |w| {
+                use mv_core::ml::ShipHand;
+                // Сканер не даёт руки. На экране станции берём предмет с неё или с местного склада игрока.
+                let lit = if ship != sid && self.station_screen(sid) != Some(ship) {
+                    Vec::new()
+                } else if hand != 0 {
+                    self.with_hand_of(sid, ship, ShipHand::Item(hand), |w| {
                         if w.ui_hand
                             .as_ref()
-                            .is_some_and(|h| h.hand == mv_core::ml::ShipHand::Item(hand))
+                            .is_some_and(|h| h.hand == ShipHand::Item(hand))
                         {
-                            w.usable_targets(ship, h, g)
+                            let item = w.ai.script_items.get(&hand).cloned();
+                            w.usable_targets(ship, item, None)
                         } else {
                             Vec::new()
                         }
                     })
-                } else if self.screen_ship(player, sid, ship) {
-                    self.usable_targets(ship, h, g)
+                } else if self.hand_cost(ship, goods, count, false).is_some()
+                    || self.hand_cost(sid, goods, count, true).is_some()
+                {
+                    self.usable_targets(ship, None, Some((goods, count)))
                 } else {
                     Vec::new()
                 };
@@ -890,17 +954,6 @@ impl World {
             self.storage_screen_closed(sid);
         }
         Ok(())
-    }
-
-    /// Предмет по номеру — где бы он ни лежал (корабль, склад, вне кораблей).
-    fn item_meta_full(&self, id: u32) -> Option<GearItem> {
-        self.ships
-            .values()
-            .flat_map(|s| s.gear.equipment.iter().chain(&s.gear.artifacts))
-            .chain(self.stored_items.iter().map(|x| &x.item))
-            .chain(self.ai.script_items.values())
-            .find(|i| i.id == id)
-            .cloned()
     }
 
     /// Положение объекта своей цели (ссылка скрипта) в звезде `star`: корабль, ракета, астероид, предмет, планета, дыра;

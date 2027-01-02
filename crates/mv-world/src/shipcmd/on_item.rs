@@ -357,14 +357,12 @@ impl World {
         Ok(())
     }
 
-    /// Из трюма корабля `sid` израсходовано до `n` единиц товара `kind`: суммы — в доле остатка.
+    /// Из трюма корабля `sid` израсходовано до `n` единиц товара `kind`: сумма стоимости убывает на их цену.
     fn spend_cargo(&mut self, sid: ShipId, kind: u8, n: u32) -> Result<(), Reject> {
         let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
         let c = &mut s.ai.cargo[usize::from(kind)];
         let n = n.min(c.count);
-        let keep = f64::from(c.count - n) / f64::from(c.count.max(1));
-        c.cost = (f64::from(c.cost) * keep).round_ties_even() as i32;
-        c.count -= n;
+        crate::death::take_cargo(c, n);
         s.gear.cargo = s.gear.cargo.saturating_sub(n);
         self.refresh(sid);
         Ok(())

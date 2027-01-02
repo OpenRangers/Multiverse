@@ -94,14 +94,7 @@ pub fn settle(s: &Ship, order: &Order, x: &Extortion, patch: &mut Patch) -> u32 
 
 /// Следующий номер предмета с учётом выпавшего в этом ходу, но ещё не учтённого в слое.
 pub fn next_id(v: &View, patch: &Patch) -> u32 {
-    patch
-        .extortions
-        .iter()
-        .filter(|x| !x.applied)
-        .flat_map(|x| x.items.last())
-        .map(|i| i.id.wrapping_add(1))
-        .next_back()
-        .unwrap_or_else(|| v.next_item_id())
+    patch.next_item_id(v)
 }
 
 /// Доля богатства `ДБ(k)` цели: `v = round(Б·d_k)`, при `v ≥ 5000` — `round((v − 5000)·0,3 + 5000)`.
@@ -338,7 +331,7 @@ pub fn attempt(v: &View, a: &Ship, t: &Ship, rng: &mut ShipRng, next_id: u32) ->
         refused(&mut x, trng);
         return Some(x);
     }
-    let wealth = v.w.ship_wealth(t);
+    let wealth = f64::from(v.w.ship_measures(t).wealth);
     if goods {
         give_goods(v, t, &mut trng, next_id, wealth, &mut x);
     } else {
@@ -507,12 +500,18 @@ pub(crate) fn ransom(
         return None;
     }
     let money = f64::from(r.ai.money);
-    let wealth = current_wealth(r);
+    // Обе доли берутся из последнего полного пересчёта. Первый выкуп
+    // меняет кошелёк, но не богатство для следующего предложения.
+    let wealth = f64::from(v.w.ship_measures(r).wealth);
     let own = if pirate { 3 } else { 4 };
     let low = money.min(wealth_share(&v.w.rules.balance.factors, wealth, 1));
     let high = money.min(
         (wealth_share(&v.w.rules.balance.factors, wealth, own)
-            + wealth_share(&v.w.rules.balance.factors, v.w.ship_wealth(e), 4))
+            + wealth_share(
+                &v.w.rules.balance.factors,
+                f64::from(v.w.ship_measures(e).wealth),
+                4,
+            ))
             / rates.ransom_div,
     );
     let (weight, hp) = v.hull_points(r)?;
@@ -625,7 +624,7 @@ pub(crate) fn player_answer(
                 t,
                 &mut trng,
                 v.next_item_id(),
-                v.w.ship_wealth(t),
+                f64::from(v.w.ship_measures(t).wealth),
                 &mut x,
             );
         } else if t.ai.money >= h.money {
@@ -686,7 +685,7 @@ pub(crate) fn talk_demand(
     if !why.is_empty() {
         return (x, why);
     }
-    let wealth = current_wealth(t);
+    let wealth = f64::from(v.w.ship_measures(t).wealth);
     if goods {
         give_goods(v, t, &mut trng, v.next_item_id(), wealth, &mut x);
         x.after.rng = trng.0;

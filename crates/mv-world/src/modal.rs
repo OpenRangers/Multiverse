@@ -257,7 +257,7 @@ impl Ask {
             // Чужой клиент мог прислать и четверть мегабайта — наш предел с большим запасом.
             (Ask::Text { .. }, Answer::Text(s)) => Value::Str(s.chars().take(TEXT_MAX).collect()),
             (Ask::Text { text, .. }, _) => Value::Str(text.clone()),
-            (Ask::Ui { func, .. }, a) => ui_value(func, a),
+            (Ask::Ui { func, args }, a) => ui_value(func, args, a),
             // Событие окна — строкой для исполнителя (`scripts::uicode`); «отмена» — закрытие с кодом 255.
             (Ask::Form { .. }, Answer::Form(ev)) => {
                 Value::Str(serde_json::to_string(&ev.bounded()).unwrap_or_default())
@@ -274,7 +274,7 @@ impl Ask {
 /// Итог клиентской функции по ответу: числа — у `RunChildForm` (1 — экран закрыт с кодом 1), `OpenCustomForm` (код
 /// закрытия) и числовых запросов `UICheckElement`; без ответа (таймер, нет клиента) — итог по умолчанию: пустая строка
 /// у `CurrentForm` и `FormChange` без аргументов, 0 у экранов, пусто у прочих.
-fn ui_value(func: &str, a: &Answer) -> Value {
+fn ui_value(func: &str, args: &[String], a: &Answer) -> Value {
     let text = match a {
         Answer::Text(s) => Some(s.as_str()),
         _ => None,
@@ -301,6 +301,14 @@ fn ui_value(func: &str, a: &Answer) -> Value {
         ("FormCurShip" | "StarMapCurPosX" | "StarMapCurPosY", t) => {
             Value::Int(t.and_then(int).unwrap_or(0))
         }
+        ("UICheckElement", Some(s))
+            if matches!(
+                args.get(2).map(String::as_str),
+                Some("Text" | "Help" | "Image")
+            ) =>
+        {
+            Value::Str(s.to_owned())
+        }
         ("UICheckElement", Some(s)) if !s.is_empty() => {
             int(s).map_or_else(|| Value::Str(s.to_string()), Value::Int)
         }
@@ -326,8 +334,10 @@ pub struct Wait {
     pub ship: ShipId,
     pub unit: Unit,
     /// Ответы, которые единица уже взяла до этого окна.
-    answers: Vec<(Ask, Value)>,
+    answers: Vec<(ShipId, Ask, Value)>,
     pub ask: Ask,
+    /// Вид интерфейса на момент вопроса, до отката единицы.
+    pending: Option<Box<UiPending>>,
 }
 
 /// Чтение клиента, которое скрипты делают посреди суток: спрашивается до них.
@@ -351,14 +361,14 @@ pub struct ModalState {
     pub scripts: bool,
     active: bool,
     unit_ship: Option<ShipId>,
-    answers: VecDeque<(Ask, Value)>,
-    used: Vec<(Ask, Value)>,
+    answers: VecDeque<(ShipId, Ask, Value)>,
+    used: Vec<(ShipId, Ask, Value)>,
     /// Игрок, у которого можно повторно взять последний ответ на чтение без побочных эффектов.
     read_ship: Option<ShipId>,
     ask: Option<(ShipId, Ask)>,
     /// Окна, которые ждут ответа.
     pub waits: Vec<Wait>,
-    resume_day: Vec<(Ask, Value)>,
+    resume_day: Vec<(ShipId, Ask, Value)>,
     day_reads: Vec<DayRead>,
     /// Ответы, взятые до суток, — чей, на что и какой: годятся только своему игроку.
     ahead: Vec<(ShipId, Ask, Value)>,
@@ -437,7 +447,7 @@ impl ModalState {
         };
         if read_ship.is_some()
             && self.read_ship == read_ship
-            && let Some((last, v)) = self.used.last()
+            && let Some((_, last, v)) = self.used.last()
             && *last == ask
         {
             return Some(v.clone());
@@ -448,11 +458,13 @@ impl ModalState {
         if let Some(s) = ship.filter(|_| day) {
             self.readers.push((s, ask.clone()));
         }
-        if let Some((a, v)) = self.answers.front() {
-            if match (a, &ask) {
-                (Ask::Form { name: old, .. }, Ask::Form { name, .. }) => old == name,
-                _ => *a == ask,
-            } {
+        if let Some((owner, a, v)) = self.answers.front() {
+            if Some(*owner) == ship
+                && match (a, &ask) {
+                    (Ask::Form { name: old, .. }, Ask::Form { name, .. }) => old == name,
+                    _ => *a == ask,
+                }
+            {
                 let v = v.clone();
                 let rec = self.answers.pop_front().expect("есть");
                 self.used.push(rec);
@@ -463,12 +475,12 @@ impl ModalState {
         }
         // Спрошенное до суток — пока сутки только читают: после прочих вопросов экран мог смениться.
         if day
-            && self.used.iter().all(|(a, _)| a.day_read())
-            && let Some((_, _, v)) =
+            && self.used.iter().all(|(_, a, _)| a.day_read())
+            && let Some((owner, _, v)) =
                 (self.ahead.iter()).find(|(s, a, _)| Some(*s) == ship && *a == ask)
         {
             let v = v.clone();
-            self.used.push((ask, v.clone()));
+            self.used.push((*owner, ask, v.clone()));
             return Some(v);
         }
         match (self.active, ship) {
@@ -511,7 +523,7 @@ impl World {
     fn modal_unit<R>(
         &mut self,
         unit: Unit,
-        answers: Vec<(Ask, Value)>,
+        answers: Vec<(ShipId, Ask, Value)>,
         f: impl FnOnce(&mut World) -> R,
     ) -> Option<R> {
         // Код интерфейса (`scripts::uicode`) может открыть окно и без окон в скриптах.
@@ -546,18 +558,15 @@ impl World {
                     d.idle < DAY_READ_IDLE
                 });
             }
-            if self.modal.waits.is_empty() {
-                self.ui_pending = None;
-            }
             return Some(r);
         };
         // Правки окон до вопроса клиент видит, пока окно открыто; мир — как до единицы.
         let pending = UiPending::of(self);
         *self = snap;
-        self.ui_pending = (pending != UiPending::of(self)).then(|| Box::new(pending));
+        let pending = (pending != UiPending::of(self)).then(|| Box::new(pending));
         if unit == Unit::Day
             && ask.day_read()
-            && used.iter().all(|(a, _)| a.day_read())
+            && used.iter().all(|(_, a, _)| a.day_read())
             && !(self.modal.day_reads.iter()).any(|d| d.ship == ship && d.ask == ask)
         {
             self.modal.day_reads.push(DayRead {
@@ -566,11 +575,29 @@ impl World {
                 idle: 0,
             });
         }
-        self.modal_wait(ship, unit, used, ask);
+        self.modal_wait(ship, unit, used, ask, pending);
         None
     }
 
-    fn modal_wait(&mut self, ship: ShipId, unit: Unit, answers: Vec<(Ask, Value)>, ask: Ask) {
+    /// Последняя временная правка этого игрока. Удаляется вместе с конкретным ожиданием.
+    pub fn ui_pending(&self, player: PlayerId) -> Option<&UiPending> {
+        let ship = self.players.get(&player)?.ship;
+        self.modal
+            .waits
+            .iter()
+            .rev()
+            .filter(|w| w.ship == ship)
+            .find_map(|w| w.pending.as_deref())
+    }
+
+    fn modal_wait(
+        &mut self,
+        ship: ShipId,
+        unit: Unit,
+        answers: Vec<(ShipId, Ask, Value)>,
+        ask: Ask,
+        pending: Option<Box<UiPending>>,
+    ) {
         let id = self.modal.next_id + 1;
         self.modal.next_id = id;
         self.modal.waits.push(Wait {
@@ -579,6 +606,7 @@ impl World {
             unit,
             answers,
             ask,
+            pending,
         });
     }
 
@@ -663,7 +691,7 @@ impl World {
             self.modal.ahead_ids.clear();
             for d in self.modal.day_reads.clone() {
                 if self.ships.contains_key(&d.ship) {
-                    self.modal_wait(d.ship, Unit::Day, Vec::new(), d.ask);
+                    self.modal_wait(d.ship, Unit::Day, Vec::new(), d.ask, None);
                     self.modal.ahead_ids.push(self.modal.next_id);
                 }
             }
@@ -738,7 +766,7 @@ impl World {
             self.modal.ahead.push((w.ship, w.ask, v));
             return Ok(());
         }
-        answers.push((w.ask.kept(), v));
+        answers.push((w.ship, w.ask.kept(), v));
         match w.unit {
             Unit::Day => {
                 self.modal.resume_day = answers;

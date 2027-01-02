@@ -37,6 +37,11 @@ pub mod load {
         )
     }
 
+    fn quest_name(path: &str) -> &str {
+        let file = path.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+        file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+    }
+
     /// Все `.qmm` пакетов: (имя без пути и расширения, байты) в порядке путей.
     pub fn all(vfs: &Vfs) -> mv_data::Result<Vec<(String, Vec<u8>)>> {
         all_with_paths(vfs, std::iter::empty())
@@ -57,8 +62,7 @@ pub mod load {
         }
         let mut out = Vec::with_capacity(paths.len());
         for p in paths.into_values() {
-            let file = p.rsplit(['/', '\\']).next().unwrap_or(&p);
-            let name = file[..file.len() - ".qmm".len()].to_owned();
+            let name = quest_name(&p).to_owned();
             out.push((name, vfs.read(&p)?));
         }
         Ok(out)
@@ -85,15 +89,7 @@ pub mod load {
             let Ok(q) = crate::Quest::parse(&bytes) else {
                 continue;
             };
-            let name = path
-                .trim()
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(path)
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let name = quest_name(path).to_owned();
             let item = lang
                 .get(&format!("PlanetQuest.ItemForPlanetQuest.{n}"))
                 .map(|s| s.trim().to_string())
@@ -125,15 +121,7 @@ pub mod load {
             let Ok(q) = crate::Quest::parse(&bytes) else {
                 continue;
             };
-            let name = path
-                .trim()
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(path)
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let name = quest_name(path).to_owned();
             out.push((key.to_string(), name, q));
         }
         out

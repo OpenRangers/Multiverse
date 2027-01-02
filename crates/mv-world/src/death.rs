@@ -535,14 +535,15 @@ pub fn cargo_dump_with(
     out
 }
 
-/// Цена выпавшей стопки `q` из записи трюма `c`: `Round(сумма стоимости / число · q)`.
+/// Цена `q` единиц из записи трюма `c`: `Round(f32(f32(сумма
+/// стоимости / число) · q))`.
 pub fn drop_price(c: &crate::model::CargoSlot, q: u32) -> i32 {
-    let avg = f64::from(c.cost) / f64::from(c.count.max(1));
-    (avg * f64::from(q)).round_ties_even() as i32
+    let unit = (f64::from(c.cost) / f64::from(c.count.max(1))) as f32;
+    ((f64::from(unit) * f64::from(q)) as f32).round_ties_even() as i32
 }
 
-/// Стопка `q` уходит из записи трюма `c`: количество −= `q`, сумма стоимости −= цена стопки (весь остаток —
-/// обе := 0); «куплено» и сумма покупки не трогаются. Итог — цена стопки ([`drop_price`]).
+/// Стопка `q` уходит из записи трюма `c` — выпала или продана: количество −= `q`, сумма
+/// стоимости −= цена стопки (округляется списываемое, а не остаток; весь остаток — обе := 0); «куплено» и сумма покупки не трогаются. Итог — цена стопки ([`drop_price`]).
 pub fn take_cargo(c: &mut crate::model::CargoSlot, q: u32) -> u32 {
     let price = drop_price(c, q);
     if q >= c.count {
@@ -585,10 +586,9 @@ pub(crate) fn stalled_at_dock(days: i32, s: &Ship) -> bool {
 impl Fight<'_> {
     /// Предмет с признаком уничтожения > 0 губит свой корабль: только корабль в обычном космосе на этом шаге
     /// (взлетевший за сутки — уже там) и только предмет списка снаряжения — трюм и надетое, без артефактов.
-    /// Пристыкованный и стоящий на планете пропускаются, носителю из-за гостя ничего нет. Условие экрана системы у игрока
-    /// в обычном космосе всегда выполнено.
+    /// Пристыкованный и стоящий на планете пропускаются, носителю из-за гостя ничего нет.
     pub(crate) fn mark_cargo_deaths(&mut self, ids: &[ShipId]) {
-        for &id in ids {
+        for id in ids.iter().copied().chain(self.order.clone()) {
             // Игроку признак ставится только в сутки, начатые с экрана системы.
             if self.at(id, self.step.get()).is_none() || self.off_map(id) {
                 continue;
@@ -746,16 +746,13 @@ impl Fight<'_> {
             return;
         };
         let pos = self.last_pos_of(&v, k);
-        // Событие 33 у погибшего: на время выброса его копия снова среди кораблей боя.
+        // В момент события 33 погибшего вернёт в бой drop_cancelled, уже без выброшенной вещи.
         self.dropper = t;
         self.falling.push(t);
-        if self.w.act_ready() {
-            self.work.insert(t, v.clone());
-        }
         if !v.ai.no_drop {
             let mut rng = ShipRng(v.ai.rng);
             for it in std::mem::take(&mut v.ai.sure_drop) {
-                self.throw_gear(it, pos, k, &mut rng);
+                self.throw_gear(&mut v, it, pos, k, &mut rng);
             }
             v.ai.rng = rng.0;
         }
@@ -772,7 +769,9 @@ impl Fight<'_> {
         }
         self.dropper = 0;
         self.falling.pop();
-        self.work.insert(t, v);
+        if self.w.ships.contains_key(&t) {
+            self.work.insert(t, v);
+        }
     }
 
     /// Положение корабля на шаге `k` (из плана), когда корабль уже вынут из копий.
@@ -809,7 +808,7 @@ impl Fight<'_> {
                 let goal = cargo_goal(&self.w.rules.balance, capital, v.owner, true);
                 self.drop_cargo(v, goal, pos, k, &mut rng);
             }
-        } else if self.items.len() < self.w.rules.balance.aftermath.items
+        } else if self.node_item_count(k) < self.w.rules.balance.aftermath.items
             || dominator
             || self.w.own_script_faction(v.id)
         {
@@ -839,26 +838,35 @@ impl Fight<'_> {
         if let Some(pl) = player
             && let Some(map) = self.treasure_map(v, pl)
         {
-            self.throw_gear(map, pos, k, &mut rng);
+            self.throw_gear(v, map, pos, k, &mut rng);
         }
         // Артефакты и бесполезные предметы — с последнего к первому.
-        while let Some(i) = v
-            .gear
-            .artifacts
-            .iter()
-            .rposition(|x| x.destroy <= 0 && !x.no_drop)
-        {
-            let it = v.gear.artifacts.remove(i);
-            self.throw_gear(it, pos, k, &mut rng);
-        }
-        while let Some(i) = v
-            .gear
-            .equipment
-            .iter()
-            .rposition(|x| x.kind == 70 && x.destroy <= 0 && !x.no_drop)
-        {
-            let it = v.gear.equipment.remove(i);
-            self.throw_gear(it, pos, k, &mut rng);
+        // Код может забрать следующую вещь или вернуть выбрасываемую на корабль.
+        // Каждый исходный номер рассматриваем один раз, саму вещь берём из свежего списка.
+        for arts in [true, false] {
+            let eligible = |x: &GearItem| (arts || x.kind == 70) && x.destroy <= 0 && !x.no_drop;
+            let items = if arts {
+                &v.gear.artifacts
+            } else {
+                &v.gear.equipment
+            };
+            let ids: Vec<_> = items
+                .iter()
+                .rev()
+                .filter(|x| eligible(x))
+                .map(|x| x.id)
+                .collect();
+            for id in ids {
+                let items = if arts {
+                    &mut v.gear.artifacts
+                } else {
+                    &mut v.gear.equipment
+                };
+                if let Some(i) = items.iter().rposition(|x| x.id == id && eligible(x)) {
+                    let it = items.remove(i);
+                    self.throw_gear(v, it, pos, k, &mut rng);
+                }
+            }
         }
         v.ai.rng = rng.0;
     }
@@ -879,7 +887,7 @@ impl Fight<'_> {
 
     /// Цистерна: `U < 0,5`; `M = I[10, Round(remap(масса корпуса; 200 → 10, 2000 → 150))]`, топливо
     /// `I[1, M]`, ёмкость и масса `5 · ⌊M/5⌋`, цена `10 · ёмкость`.
-    fn cistern(&mut self, v: &Ship, pos: (f64, f64), k: usize, rng: &mut ShipRng) {
+    fn cistern(&mut self, v: &mut Ship, pos: (f64, f64), k: usize, rng: &mut ShipRng) {
         if rng.unit() >= self.w.rules.balance.aftermath.fuel || self.w.script_text_set(v.id) {
             return;
         }
@@ -914,7 +922,7 @@ impl Fight<'_> {
             condition: 100.0,
             ..Default::default()
         };
-        self.throw_any(it, gear.price, pos, k, rng, Some(gear));
+        self.throw_any(v, (it, gear.price), pos, k, rng, Some(gear));
     }
 
     /// Снаряжение: `Б = U`; при `Б < 0,1` одно ценное (доминатору от доминатора — при `Б < 0,1 / k`),
@@ -1037,7 +1045,7 @@ impl Fight<'_> {
         }
         if let Some((i, _)) = sel {
             let it = v.gear.equipment.remove(i);
-            self.throw_gear(it, pos, k, rng);
+            self.throw_gear(v, it, pos, k, rng);
         }
     }
 
@@ -1045,7 +1053,7 @@ impl Fight<'_> {
     /// ещё микромодуль, если `(s + d) mod 47 = 0` — на том же состоянии генератора (узлы и обломки тяг не берут).
     fn dominator_drop(
         &mut self,
-        v: &Ship,
+        v: &mut Ship,
         player: Option<ShipId>,
         pos: (f64, f64),
         k: usize,
@@ -1066,7 +1074,7 @@ impl Fight<'_> {
             self.remains(v, series)
         };
         if !v.ai.no_drop {
-            self.throw(it.0, it.1, pos, k, rng);
+            self.throw_any(v, it, pos, k, rng, None);
         }
         if sd % self.w.rules.balance.aftermath.module_roll == 0 {
             self.drop_module(v, player, pos, k, rng);
@@ -1079,7 +1087,7 @@ impl Fight<'_> {
     /// иначе игрок с наименьшим номером; игроков нет — модуля нет.
     fn drop_module(
         &mut self,
-        v: &Ship,
+        v: &mut Ship,
         player: Option<ShipId>,
         pos: (f64, f64),
         k: usize,
@@ -1137,7 +1145,7 @@ impl Fight<'_> {
         it.dom_series = series;
         let s = space_item(&it);
         let price = it.price;
-        self.throw_any(s, price, pos, k, rng, Some(it));
+        self.throw_any(v, (s, price), pos, k, rng, Some(it));
     }
 
     /// Обломки доминатора `Remains_<v>`: вариант по зерну погибшего, суткам и серии, масса и цена по номеру
@@ -1191,33 +1199,26 @@ impl Fight<'_> {
     ) {
         let mid = self.w.goods_mid();
         for (t, q) in cargo_dump_with(&self.w.rules.balance, &mid, &v.ai.cargo, goal) {
-            let price = take_cargo(&mut v.ai.cargo[usize::from(t)], q);
+            let slot = &mut v.ai.cargo[usize::from(t)];
+            let q = q.min(slot.count);
+            if q == 0 {
+                continue;
+            }
+            let price = take_cargo(slot, q);
             v.gear.cargo = v.gear.cargo.saturating_sub(q);
             let it = self.new_item(t, q as i32, 0, q as i32);
-            self.throw(it, price as i32, pos, k, rng);
+            self.throw_any(v, (it, price as i32), pos, k, rng, None);
         }
     }
 
     /// Разлёт: точка назначения `x₀ + р·sin а`, `y₀ − р·cos а`, `а = I[0, 360]`, `р = I[100, 200]`; ближе
     /// 10 к предмету звезды (кроме последнего) — новая пара, не больше 17. Путь по шагам до конца суток; внутри
     /// радиуса урона звезды предмет уничтожается.
-    fn throw(
-        &mut self,
-        item: SpaceItem,
-        price: i32,
-        from: (f64, f64),
-        k: usize,
-        rng: &mut ShipRng,
-    ) {
-        self.throw_any(item, price, from, k, rng, None);
-    }
-
-    /// Разлёт предмета; `gear` — полная запись снаряжения для подбора. Точка выбрана — событие 33 кораблю, из которого
-    /// предмет вылетает ([`Fight::drop_cancelled`]).
+    /// Когда точка выбрана, источник на время события 33 возвращается в бой.
     fn throw_any(
         &mut self,
-        mut item: SpaceItem,
-        mut price: i32,
+        source: &mut Ship,
+        (mut item, mut price): (SpaceItem, i32),
         from: (f64, f64),
         k: usize,
         rng: &mut ShipRng,
@@ -1240,8 +1241,12 @@ impl Fight<'_> {
                 break;
             }
         }
-        if self.dropper != 0 && self.drop_cancelled(&mut item, &mut price, &mut gear) {
+        if self.dropper != 0 && self.drop_cancelled(source, rng, &mut item, &mut price, &mut gear) {
             return;
+        }
+        // Только после допуска OnDropItem.
+        if crate::ai::remembers_drops(source) {
+            source.ai.dropped.push(item.id);
         }
         self.fly(item, price, from, to, k);
         if gear.is_some()
@@ -1256,6 +1261,8 @@ impl Fight<'_> {
     /// ним ([`World::dropping`]).
     fn drop_cancelled(
         &mut self,
+        source: &mut Ship,
+        rng: &mut ShipRng,
         item: &mut SpaceItem,
         price: &mut i32,
         gear: &mut Option<GearItem>,
@@ -1266,7 +1273,7 @@ impl Fight<'_> {
             .map_or_else(|| item.config_name.clone(), |g| g.name.clone());
         let (kind, id) = (item.kind, item.id);
         let ev = crate::scripts::events::ON_DROP_ITEM;
-        if !(self.act_takes(owner, ev, 0) || self.w.item_takes(kind, &name, id, ev, 0)) {
+        if !(self.w.act_takes(source, ev, 0) || self.w.item_takes(kind, &name, id, ev, 0)) {
             return false;
         }
         let was = gear.clone().unwrap_or_else(|| GearItem {
@@ -1280,7 +1287,21 @@ impl Fight<'_> {
             ..GearItem::default()
         });
         let mut now = was.clone();
-        if self.with_world(|w| w.act_ready() && w.dropping(ev, owner, &mut now)) {
+        // Корабль уже отдал этот предмет. Обработчик может изменить его оставшийся
+        // трюм, даже если отменит сам выброс. Продолжаем с состоянием после кода.
+        source.ai.rng = rng.0;
+        let aboard = self.work.insert(owner, source.clone()).is_some();
+        let cancelled = self.with_world(|w| w.act_ready() && w.dropping(ev, owner, &mut now));
+        let after = if aboard {
+            self.work.get(&owner).cloned()
+        } else {
+            self.work.remove(&owner)
+        };
+        if let Some(ship) = after {
+            *source = ship;
+            rng.0 = source.ai.rng;
+        }
+        if cancelled {
             return true;
         }
         if now.size != was.size {
@@ -1344,9 +1365,16 @@ impl Fight<'_> {
     }
 
     /// Выброс предмета снаряжения `it` — с полной записью для подбора.
-    fn throw_gear(&mut self, it: GearItem, from: (f64, f64), k: usize, rng: &mut ShipRng) {
+    fn throw_gear(
+        &mut self,
+        v: &mut Ship,
+        it: GearItem,
+        from: (f64, f64),
+        k: usize,
+        rng: &mut ShipRng,
+    ) {
         let price = it.price;
-        self.throw_any(space_item(&it), price, from, k, rng, Some(it));
+        self.throw_any(v, (space_item(&it), price), from, k, rng, Some(it));
     }
 
     pub(crate) fn drop_cargo_hit(&mut self, t: ShipId, k: usize) {
@@ -1364,6 +1392,7 @@ impl Fight<'_> {
         v.ai.rng = rng.0;
         if let Some(s) = self.work.get_mut(&t) {
             s.ai.cargo = v.ai.cargo;
+            s.ai.dropped = v.ai.dropped;
             s.gear.cargo = v.gear.cargo;
             s.ai.rng = v.ai.rng;
         }
@@ -1390,7 +1419,7 @@ impl Fight<'_> {
     /// `U > 0,95` и ещё `I[⌊З/4⌋, ⌊З/2⌋] + 1`, без счёта предметов звезды. Запас не уменьшается; `s` — генератор цели.
     /// Запрет сброса (`NoDropToShip`) — кусок остаётся в трюме цели, без разлёта ([`Fight::shed_nodes`]).
     pub(crate) fn node_chunks(&mut self, t: ShipId, k: usize, drop: bool) {
-        let Some(v) = self.work.get(&t).cloned() else {
+        let Some(mut v) = self.work.get(&t).cloned() else {
             return;
         };
         let mut rng = ShipRng(v.ai.rng);
@@ -1404,14 +1433,14 @@ impl Fight<'_> {
                 z / self.w.rules.balance.aftermath.divisor_max,
                 z / self.w.rules.balance.aftermath.divisor_middle,
             ) + 1;
-            self.shed_nodes(&v, n, k, &mut rng);
+            self.shed_nodes(&mut v, n, k, &mut rng);
         }
         if drop && rng.unit() > self.w.rules.balance.aftermath.bonus {
             let n = rng.int(
                 z / self.w.rules.balance.aftermath.divisor_middle,
                 z / self.w.rules.balance.aftermath.divisor_min,
             ) + 1;
-            self.shed_nodes(&v, n, k, &mut rng);
+            self.shed_nodes(&mut v, n, k, &mut rng);
         }
         self.dropper = 0;
         if let Some(s) = self.work.get_mut(&t) {
@@ -1421,7 +1450,7 @@ impl Fight<'_> {
 
     /// Кусок в `n` узлов доминатора `v`: вылетает обычным разлётом, а под запретом сброса остаётся в его трюме —
     /// без тяг разлёта и события 33, с тем же новым номером; вес учтёт следующий пересчёт показателей.
-    fn shed_nodes(&mut self, v: &Ship, n: i32, k: usize, rng: &mut ShipRng) {
+    fn shed_nodes(&mut self, v: &mut Ship, n: i32, k: usize, rng: &mut ShipRng) {
         let mut it = self.new_item(69, n, OWNER_DOMINATORS as u8, n);
         it.dom_series = dom_series(v).unwrap_or(0);
         // Выпавшая из доминатора стопка — «россыпь» 1.
@@ -1446,7 +1475,7 @@ impl Fight<'_> {
             return;
         }
         let pos = self.last_pos(v.id, k);
-        self.throw(it, price, pos, k, rng);
+        self.throw_any(v, (it, price), pos, k, rng, None);
     }
 
     /// Ключи убийств, «профиль +» 1: `WARRIORKILLS` (военный), `TERRORIST` (центр рейнджеров,
@@ -1552,25 +1581,27 @@ impl Fight<'_> {
         }
     }
 
-    /// Помощники: другие «обычные» живые корабли звезды и дроны-транклюкаторы, которые атакуют погибшего: орудие
+    /// Помощники: другие «обычные» корабли звезды и дроны-транклюкаторы, которые атакуют погибшего: орудие
     /// с целью на нём, его перехватчики, источник его шока или кислоты. Дрону — только событие, наград нет.
     fn helpers(&self, a: ShipId, t: ShipId) -> Vec<ShipId> {
         use crate::effects::{ACID, SHOCK};
         let hurt = |id: ShipId| {
             self.work.get(&t).is_some_and(|v| {
-                v.ai.swarm.0 > 0 && v.ai.swarm.1 == id
+                v.ai.swarm.1 == id
                     || (v.ai.effects.iter())
-                        .any(|e| e.source == id && matches!(e.kind, SHOCK | ACID) && e.power > 0.0)
+                        .any(|e| e.source == id && matches!(e.kind, SHOCK | ACID))
             })
         };
         self.order
             .iter()
             .copied()
-            .filter(|&id| id != a && id != t && !self.dead.contains_key(&id))
+            .filter(|&id| id != a && id != t)
             .filter(|id| {
                 self.work.get(id).is_some_and(|s| {
                     (ordinary(s) || s.ai.drone.is_some())
                         && crate::ship_talk::in_open_space(s)
+                        // Разбитый раньше на этих сутках ещё в звезде, посадка снимает помощь.
+                        && self.place(*id, self.step.get(), false).is_some()
                         && (hurt(*id)
                             || s.gear
                                 .equipment
@@ -1902,14 +1933,6 @@ impl Fight<'_> {
     /// Ссылки звезды на погибшего снимаются сразу: цели орудий на него и его собственные, приказ и путь летящих
     /// к нему на стыковку.
     pub(crate) fn clear_refs(&mut self, t: ShipId) {
-        for f in &mut self.flights {
-            if f.m.target == (TARGET_SHIP, t) {
-                f.m.target = (0, 0);
-            }
-            if f.m.prev_target == (TARGET_SHIP, t) {
-                f.m.prev_target = (0, 0);
-            }
-        }
         self.unplan((TARGET_SHIP, t));
         self.docking_lost(t);
         for (id, s) in self.work.iter_mut() {
@@ -2371,7 +2394,7 @@ impl World {
         }
         for it in &lost {
             // Дрон, упакованный в артефакт, пропадает вместе с ним.
-            self.drone_records.remove(&it.id);
+            self.drone_lost(it.id);
             self.destroyed_gear(it);
         }
         goods != self.storage.len() || !lost.is_empty()
@@ -2387,15 +2410,18 @@ impl World {
         let lost = |kind: u8, place: u32| kind != 0 && !known.contains(&place);
         let rows = self.storage.len() + self.stored_items.len();
         self.storage.retain(|g| !lost(g.place_kind, g.place));
-        let drones = &mut self.drone_records;
+        let mut items = Vec::new();
         self.stored_items.retain(|s| {
             let gone = lost(s.place_kind, s.place);
             if gone {
-                // Дрон, упакованный в артефакт, пропадает вместе с ним.
-                drones.remove(&s.item.id);
+                items.push(s.item.id);
             }
             !gone
         });
+        for id in items {
+            // Дрон, упакованный в артефакт, пропадает вместе с ним.
+            self.drone_lost(id);
+        }
         // Страницы склада уже построены при подключении текстов — заново, без убранных записей.
         if rows != self.storage.len() + self.stored_items.len() {
             self.sort_storage();
@@ -2608,6 +2634,7 @@ impl World {
         }
         for s in self.ships.values_mut().filter(|s| s.id != id) {
             let ai = &mut s.ai;
+            ai.player_truces.retain(|&other| other != id);
             for r in [&mut ai.enemy, &mut ai.truce] {
                 if *r == id {
                     *r = 0;
@@ -2722,6 +2749,11 @@ impl World {
             s.ai.partner = 0;
             s.ai.partner_days = 0;
         }
+        // Собственный корпус — первый до разбора обломков, у купленного нет флага installed.
+        let own_hull = self
+            .ships
+            .get(&id)
+            .and_then(|s| crate::shipcmd::own_hull(&s.gear.equipment));
         // Штраф партии: обломки, капсула, сумма — пока корабль на месте гибели.
         if !again {
             self.death_penalty_at_death(
@@ -2764,7 +2796,13 @@ impl World {
         let Some(s) = self.ships.get_mut(&id) else {
             return;
         };
-        if let Some(h) = s.gear.equipment.iter_mut().find(|i| i.kind == HULL) {
+        // После разбора обломков в трюме мог остаться один запасной корпус.
+        if let Some(h) = s
+            .gear
+            .equipment
+            .iter_mut()
+            .find(|i| i.kind == HULL && Some(i.id) == own_hull)
+        {
             h.hp = 1;
         }
         s.order = Order::none();

@@ -139,7 +139,7 @@ impl World {
             .filter(|&r| r != 0)
             .collect();
         let templates = self.planet_templates();
-        if templates.is_empty() {
+        if !templates.iter().any(Template::usual) {
             return Err("Error.Script CreatePlanet - no planet templates".into());
         }
         // 1. Номер и зерно (Г, одна тяга).
@@ -152,10 +152,9 @@ impl World {
         let mut p = ShipRng(seed as u32);
         // 3. Шаблон: тяга С; шаблон «Солнца» (`Style = 1`) и обрубок без радиуса — новая тяга.
         let n = templates.len() as i32;
-        let whole = templates.iter().any(Template::usual);
         let tp = loop {
             let t = &templates[self.sys_ri(0, n - 1) as usize];
-            if t.usual() || (!whole && t.style != Some(1)) {
+            if t.usual() {
                 break t;
             }
         };

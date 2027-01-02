@@ -183,8 +183,10 @@ impl Host<'_> {
                 if n == 0 {
                     let r = &mut s.ai.health.radiation.0;
                     let old = *r;
-                    if let Some(v) = a.get(2) {
-                        *r = v.as_f64();
+                    if let Some(v) = a.get(2)
+                        && let Some(n) = super::finite_number(v)
+                    {
+                        *r = n;
                     }
                     return Some(Ok(Value::Float(old)));
                 }
@@ -193,8 +195,10 @@ impl Host<'_> {
                 }
                 let h = &mut s.gear.health[n - 1];
                 let old = h.round_ties_even() as i32;
-                if let Some(v) = a.get(2) {
-                    *h = v.as_f64();
+                if let Some(v) = a.get(2)
+                    && let Some(n) = super::finite_number(v)
+                {
+                    *h = n;
                 }
                 Ok(Value::Int(old))
             }

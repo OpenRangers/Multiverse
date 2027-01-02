@@ -373,36 +373,35 @@ pub(crate) fn ai_step(b: &mut Battle, i: usize) {
     let (flee, last_hit, hits) = b.objs[i]
         .ship()
         .map_or((None, None, 0), |s| (s.ai.flee, s.ai.last_hit, s.ai.hits));
-    match flee {
-        None => {
-            // Без урона — как урон на такте 0: в первые 100 тактов перелёта верно всегда.
-            let recent = t.saturating_sub(last_hit.unwrap_or(0)) < 100;
-            if recent {
-                let go = b.sys.int(0, 120) == 0
-                    || (locked && b.sys.int(0, 20) == 0)
-                    || (target.is_none() && b.sys.int(0, 20) == 0)
-                    || (player && hp_share < 0.3 && b.sys.int(0, 20) == 0);
-                if go && let Some(z) = own {
-                    let f = random_path(b, z, 2);
-                    if let Some(s) = b.objs[i].ship_mut() {
-                        s.ai.flee = f;
-                    }
+    if flee.is_none() {
+        // Без урона — как урон на такте 0: в первые 100 тактов перелёта верно всегда.
+        let recent = t.saturating_sub(last_hit.unwrap_or(0)) < 100;
+        if recent {
+            let go = b.sys.int(0, 120) == 0
+                || (locked && b.sys.int(0, 20) == 0)
+                || (target.is_none() && b.sys.int(0, 20) == 0)
+                || (player && hp_share < 0.3 && b.sys.int(0, 20) == 0);
+            if go && let Some(z) = own {
+                let f = random_path(b, z, 2);
+                if let Some(s) = b.objs[i].ship_mut() {
+                    s.ai.flee = f;
                 }
             }
         }
-        Some(f) => {
-            let drop = Some(f) == own || threat || b.sys.int(0, 100) == 0 || hits >= 3;
-            let z = b.zone(f);
-            let goal = Pos {
-                lon: z.lon,
-                polar: z.polar,
-                course: 0.0,
-            };
-            if (drop || !move_to(b, i, goal, f, &mut route))
-                && let Some(s) = b.objs[i].ship_mut()
-            {
-                s.ai.flee = None;
-            }
+    }
+    // Уход проверяется и выполняется в такт выбора.
+    if let Some(f) = b.objs[i].ship().and_then(|s| s.ai.flee) {
+        let drop = Some(f) == own || threat || b.sys.int(0, 100) == 0 || hits >= 3;
+        let z = b.zone(f);
+        let goal = Pos {
+            lon: z.lon,
+            polar: z.polar,
+            course: 0.0,
+        };
+        if (drop || !move_to(b, i, goal, f, &mut route))
+            && let Some(s) = b.objs[i].ship_mut()
+        {
+            s.ai.flee = None;
         }
     }
     // 5.6 «Отступление»: зона ухода — случайный путь в 3–4 шага, не равный прежней. 5.7 Иначе — бонусы.

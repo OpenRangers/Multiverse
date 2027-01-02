@@ -33,24 +33,38 @@ pub fn out(frame: &[u8]) {
     OUT_B[k].fetch_add(frame.len() as u64, Relaxed);
 }
 
-/// Входящее сообщение: имя — начало его `Debug` до первой скобки внутренней команды (`Command(Ready`).
-pub fn inc<T: std::fmt::Debug>(m: &T) {
+// Производный Debug сначала выводит имя варианта. Останавливаем форматирование
+// на нём, до обхода полей (в том числе паролей, текста чата и содержимого файлов).
+fn variant(value: &impl std::fmt::Debug) -> String {
+    use std::fmt::Write;
+    #[derive(Default)]
+    struct Tag(String);
+    impl Write for Tag {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.extend(
+                s.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_'),
+            );
+            Err(std::fmt::Error)
+        }
+    }
+    let mut tag = Tag::default();
+    let _ = write!(tag, "{value:?}");
+    tag.0
+}
+
+fn key(m: &mv_proto::ClientMsg) -> String {
+    match m {
+        mv_proto::ClientMsg::Command(cmd) => format!("Command({})", variant(cmd)),
+        _ => variant(m),
+    }
+}
+
+pub fn inc(m: &mv_proto::ClientMsg) {
     if !on() {
         return;
     }
-    let s = format!("{m:?}");
-    let mut end = s.len();
-    let mut opens = 0;
-    for (i, c) in s.char_indices() {
-        if matches!(c, '(' | '{' | ' ') {
-            opens += 1;
-            if opens == 2 || c != '(' {
-                end = i;
-                break;
-            }
-        }
-    }
-    let name = s[..end].to_string();
+    let name = key(m);
     let map = IN_N.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(mut g) = map.lock() {
         *g.entry(name).or_default() += 1;

@@ -117,6 +117,8 @@ pub(crate) struct Pick {
     pub(crate) slots: Vec<(usize, f64, Shot)>,
     pub(crate) target: Vec<Option<Target>>,
     pub(crate) count: usize,
+    /// Предел назначений включает и негодные надетые орудия.
+    limit: usize,
     ///
     ///
     /// Проход по кораблям идёт до конца списка, когда цель уже у всех (доминаторы подвидов 0, 1, 2 и 6); снимается
@@ -163,6 +165,12 @@ impl Pick {
             slots,
             target,
             count: 0,
+            limit: s
+                .gear
+                .equipment
+                .iter()
+                .filter(|i| is_weapon(i) && i.installed)
+                .count(),
             unlimited,
             rng: crate::ai::rng::ShipRng(s.ai.rng),
         }
@@ -175,7 +183,7 @@ impl Pick {
     }
 
     pub(crate) fn full(&self) -> bool {
-        !self.unlimited && self.count >= self.slots.len()
+        !self.unlimited && self.count >= self.limit
     }
 
     /// Свободным орудиям, у которых `t` в дальности, — цель `t`.
@@ -232,8 +240,9 @@ impl World {
         p.aims(s)
     }
 
-    /// Цели орудий станции `id` под управлением скрипта — после кода её суток.
-    pub(crate) fn station_script_aims(&mut self, id: ShipId) {
+    /// Цели орудий станции `id` вне хода её логики — приказы состояния скрипта,
+    /// `ShipFreeFlight(s, 1)`: те же тяги, с тем же сдвигом её генератора.
+    pub(crate) fn station_aims_now(&mut self, id: ShipId) {
         let Some(s) = self.ships.get(&id).filter(|s| in_space(s)) else {
             return;
         };
@@ -770,9 +779,6 @@ impl World {
         }
     }
 
-    /// Чистка целей в конце суток звезды: корабль не в обычном космосе
-    /// — без целей; ракетное без боезапаса — снять; предмет и астероид — снять всегда; снаряд или корабль вне
-    /// дальности (`расстояние² > дальность²`), корабль не в космосе этой звезды — снять.
     pub fn clean_targets(&mut self, star: StarId) {
         let ids: Vec<ShipId> = self.ships.in_star(star).map(|s| s.id).collect();
         for id in ids {
@@ -788,10 +794,16 @@ impl World {
                     let range = self.weapon_range(s, it);
                     let near =
                         |p: (f64, f64)| (s.x - p.0).powi(2) + (s.y - p.1).powi(2) <= range * range;
+                    let point = match it.target {
+                        (TARGET_SHIP, t) => (self.ships.get(&t))
+                            .filter(|t| in_space(t))
+                            .map(|t| (t.x, t.y)),
+                        (TARGET_MISSILE, _) => self.target_point(star, it.target),
+                        _ => None,
+                    };
                     in_space(s)
-                        && matches!(it.target.0, TARGET_SHIP | TARGET_MISSILE)
                         && !(self.missile_gun(it) && it.ammo.is_some_and(|a| a.0 == 0))
-                        && self.target_point(star, it.target).is_some_and(near)
+                        && point.is_some_and(near)
                 })
                 .collect();
             if let Some(s) = self.ships.get_mut(&id) {

@@ -658,6 +658,7 @@ pub struct Board {
     img: Img,
     /// Высота рамки и картинки, ширина картинки (до правого края язычка).
     img_h: i32,
+    view_h: i32,
     img_w: i32,
     tab: (i32, i32, i32, i32),
     cards: (i32, i32, Vec<i32>),
@@ -696,6 +697,7 @@ impl Board {
             built: None,
             img: RgbaImage::new(1, 1),
             img_h: 0,
+            view_h: 720,
             img_w: BW,
             tab: (0, 0, 0, 0),
             cards: (0, 0, Vec::new()),
@@ -817,12 +819,36 @@ impl Board {
             if !cur.is_empty() {
                 out.push((cur, *c));
             }
-            if out.len() >= MAX_FOOT {
-                out.truncate(MAX_FOOT);
-                break;
-            }
         }
         out
+    }
+
+    pub fn set_height(&mut self, height: i32) {
+        if height != self.view_h {
+            self.view_h = height;
+            self.built = None;
+        }
+    }
+
+    /// У предложения с кнопками приоритет перед длинным списком входящих.
+    fn footer(&self, m: &Model, maxw: i32, available: i32) -> Vec<(String, u32)> {
+        let limit = ((available.max(0) / LINE_H) as usize).min(MAX_FOOT);
+        let mut offer = Vec::new();
+        if let Some((_, text)) = &m.offer {
+            offer = self.wrap(&[(text.clone(), YELLOW)], maxw);
+            offer.truncate(limit);
+        }
+        let mut foot = self.wrap(&m.lines, maxw);
+        let room = limit - offer.len();
+        if foot.len() > room {
+            let omitted = foot.len() - room + 1;
+            foot.truncate(room.saturating_sub(1));
+            if room > 0 {
+                foot.push((format!("Ещё строк: {omitted}"), GREY));
+            }
+        }
+        foot.extend(offer);
+        foot
     }
 
     /// Собрать картинку, если поменялось содержимое или вид; `true` — картинка новая.
@@ -851,11 +877,6 @@ impl Board {
         let cw = x1 - x0;
         let ty = FT + (HEAD_H - 20) / 2;
         let rows = m.cards.len().min(MAX_CARDS) as i32;
-        let mut foot = self.wrap(&m.lines, x1 - tx);
-        if let Some((_, t)) = &m.offer {
-            foot.extend(self.wrap(&[(t.clone(), YELLOW)], x1 - tx));
-        }
-        let nf = foot.len() as i32;
         let btn_h = if m.offer.is_some() { BTN_H + 6 } else { 0 };
         let y_div1 = FT + HEAD_H;
         let mut y = y_div1 + P;
@@ -865,7 +886,12 @@ impl Board {
             y += rows * CARD_H + (rows - 1) * GAP + P;
         }
         let mut y_div2 = None;
-        let (y_foot, h) = if nf > 0 {
+        let tail_h = parts.tail.height() as i32;
+        let start = if rows > 0 { y } else { y_div1 } + 6;
+        let bottom = btn_h + P + FB + (tail_h - TAIL_DY).max(0);
+        let foot = self.footer(m, x1 - tx, self.view_h - start - bottom);
+        let nf = foot.len() as i32;
+        let (y_foot, h) = if nf > 0 || m.offer.is_some() {
             if rows > 0 {
                 y_div2 = Some(y);
                 y += 6;
@@ -876,7 +902,6 @@ impl Board {
         } else {
             (y, (if rows > 0 { y } else { y_div1 + P }) + FB)
         };
-        let tail_h = parts.tail.height() as i32;
         self.img_h = (h - TAIL_DY + tail_h).max(h);
         // Задвинутым предложения войти не видно — о нём светится стрелка.
         let lit = self.hov || (self.coll && m.offer.is_some());
@@ -1097,6 +1122,8 @@ impl Board {
         if !shown {
             self.down_tab = false;
             self.down_card = None;
+            self.down_btn = None;
+            self.down_offer = None;
         }
     }
 
@@ -1150,6 +1177,9 @@ impl Board {
 
     /// Отпускание: `Some` — щелчок виджета; `consumed` — отпускание съедено (нажатие было на виджете).
     pub fn mouse_up(&mut self, x: i32, y: i32, now: Instant) -> (bool, Option<Click>) {
+        if !self.shown {
+            return (false, None);
+        }
         if let Some(b) = self.down_btn.take() {
             self.down_tab = false;
             return (

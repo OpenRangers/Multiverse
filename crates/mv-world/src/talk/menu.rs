@@ -103,6 +103,7 @@ pub enum Sec {
     /// Пиратская база: «Мне нужны ноды» — предложение или «запаса нет», покупка, отказ.
     Nod,
     NodBuy,
+    NodAt(i32, i64),
     NodNo,
     /// Пиратская, военная, научная база с действующей особой услугой: уникальный корабль — условия и цена, «покупаю»,
     /// «отказываюсь».
@@ -132,6 +133,7 @@ pub enum Sec {
     ScnNo(usize, bool),
     BuyTech(usize),
     BuyTechOk(usize),
+    BuyTechAt(usize, i64),
     BuyTechNo,
     /// База `CB`: пиратская лицензия — предложение, «да», «нет».
     License,
@@ -702,7 +704,9 @@ impl World {
             s @ (Sec::Sub | Sec::SubMore | Sec::SubBuy(_) | Sec::SubNo) => {
                 return self.subcrack_step(sid, st, &s);
             }
-            s @ (Sec::Nod | Sec::NodBuy | Sec::NodNo) => return self.base_nodes_step(sid, st, &s),
+            s @ (Sec::Nod | Sec::NodBuy | Sec::NodAt(..) | Sec::NodNo) => {
+                return self.base_nodes_step(sid, st, &s);
+            }
             s @ (Sec::Scn(_)
             | Sec::ScnNone
             | Sec::ScnSection(_)
@@ -710,6 +714,7 @@ impl World {
             | Sec::ScnNo(..)
             | Sec::BuyTech(_)
             | Sec::BuyTechOk(_)
+            | Sec::BuyTechAt(..)
             | Sec::BuyTechNo) => return self.science_step(sid, st, &s),
             s @ (Sec::Exam
             | Sec::ExamCure(_)

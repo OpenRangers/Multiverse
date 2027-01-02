@@ -920,7 +920,7 @@ impl Game {
 
     /// Предмет под мышью в режиме приказов и «можно взять» ли его (список сервера `MeView::takeable`).
     pub(super) fn pick_item_under(&self, gfx: &Gfx) -> Option<(u32, bool)> {
-        if self.playing() || self.replay.is_some() {
+        if !self.orders_mode() {
             return None;
         }
         let (wx, wy) = self.to_world(gfx, self.mouse.0, self.mouse.1);
@@ -932,7 +932,7 @@ impl Game {
     }
 
     pub(super) fn draw_pickup(&mut self, gfx: &Gfx, out: &mut Vec<Draw>, ships: &[Pose]) {
-        if self.playing() || self.replay.is_some() {
+        if !self.orders_mode() {
             self.pick_t0 = None;
             self.circle_start = None;
             self.pick_hover = None;
@@ -951,12 +951,14 @@ impl Game {
             let n = u64::from(img.1.n.max(1));
             let f = ((now.saturating_sub(t0) / 50) % n) as u32;
             for id in &pickups {
-                let Some(i) = (self.scene.items.iter()).find(|i| i.id == *id && self.item_shown(i))
+                let Some((x, y)) = (self.scene.items.iter())
+                    .find(|i| i.id == *id)
+                    .and_then(|i| self.item_spot(i))
                 else {
                     continue;
                 };
                 // Смещение — в единицах системы: при масштабе — вместе с ним.
-                let (sx, sy) = self.to_screen(gfx, i.x - 20.0, i.y + 20.0);
+                let (sx, sy) = self.to_screen(gfx, x - 20.0, y + 20.0);
                 self.blit_at(gfx, out, &img, f, (sx, sy), 1.0);
             }
         }
@@ -1028,8 +1030,8 @@ impl Game {
             let at = match m.aim.0 {
                 1 => ships.iter().find(|p| p.id == id).map(|p| (p.x, p.y)),
                 2 => (self.scene.items.iter())
-                    .find(|i| i.id == id && self.item_shown(i))
-                    .map(|i| (i.x, i.y)),
+                    .find(|i| i.id == id)
+                    .and_then(|i| self.item_spot(i)),
                 3 => (self.film.as_ref()).and_then(|f| {
                     let rocks = f.sample_asteroids(frame);
                     rocks.iter().find(|p| p.id == id).map(|p| (p.x, p.y))

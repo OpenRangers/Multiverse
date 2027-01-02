@@ -151,7 +151,23 @@ pub struct Elem {
     pub code: [String; 5],
 }
 
+/// Исходные значения элементов импортированной формы. Для копии .sav нужна также дробная глубина.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OriginalUi {
+    pub state: List<u8>,
+    pub text: List<String>,
+    pub image: List<String>,
+    pub pos: List<(i32, i32, f64)>,
+    pub size: List<[i32; 2]>,
+}
+
 impl Elem {
+    /// Глубина из описания формы до сдвигов скриптов.
+    pub fn base_depth(&self) -> f64 {
+        self.z.unwrap_or_default()
+    }
+
     fn new(kind: &str, parent: Option<usize>) -> Self {
         Self {
             kind: kind.to_string(),

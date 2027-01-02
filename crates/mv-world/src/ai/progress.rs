@@ -138,6 +138,9 @@ fn turn_start_measures(
         if let Some(eq) = &p.arranged {
             arranged.gear.equipment.clone_from(eq);
         }
+        // Раскладка артефактов при 0 мест или занятых защищёнными показателей не пересчитывает, но
+        // у корабля с артефактами их пересчитает п. 7 той же общей части:
+        // итог суток — всегда по новому набору.
         if let Some(artifacts) = &p.artifacts {
             arranged.gear.artifacts.clone_from(artifacts);
         }
@@ -160,7 +163,7 @@ pub(super) fn decision_recalculates(p: &Patch) -> bool {
         || (p.progress.as_ref()).is_some_and(|a| a.equipment.is_some() || a.optimized)
 }
 
-pub(super) fn remember_world_turn(w: &mut World, id: ShipId, p: &Patch) {
+pub(crate) fn remember_world_turn(w: &mut World, id: ShipId, p: &Patch) {
     if let Some(measures) =
         (w.ships.get(&id)).and_then(|s| turn_start_measures(|x| w.measure_ship(x), s, p))
     {
@@ -327,13 +330,7 @@ pub(super) fn run(
     if s.look.label == LABEL_RANGER && (0..3).all(|c| v.w.series_closed(c)) {
         return None;
     }
-    let next_id = patch
-        .bought
-        .as_ref()
-        .map(|b| b.next_item_id)
-        .or(patch.overload.as_ref().map(|o| o.next_id))
-        .unwrap_or_else(|| v.next_item_id())
-        .max(v.next_item_id());
+    let next_id = patch.next_item_id(v);
     let galaxy = patch.offers.last().map(|o| ShipRng(o.galaxy_rng));
     let mut c = Ctx {
         v,
@@ -427,7 +424,7 @@ pub(super) fn run_early(
             bought: Vec::new(),
             sold: Vec::new(),
             taken: Vec::new(),
-            wear_log: Vec::new(),
+            wear_log: Default::default(),
         });
         p.money = 0;
         p.equipment = None;
@@ -985,7 +982,10 @@ fn shed_after_module(c: &mut Ctx, t: &mut Ship, rng: &mut ShipRng) {
     if t.planet.is_some() || t.docked.is_some() {
         super::buy::arrange(c.v, t);
         let before = t.ai.money;
+        let sales = t.ai.wear_log.sale_count();
         let trade = overload::sell_landed(c.v, t, c.trade.as_ref());
+        // Код события 40 видит и доход этих суток, который копится в `c.money`.
+        t.ai.wear_log.add_money(sales, c.money);
         if let Some(trade) = trade {
             t.ai.money = before;
             c.record_sale(t, trade);
@@ -1082,7 +1082,9 @@ fn optimize(c: &mut Ctx, t: &mut Ship) {
     c.optimized = true;
     super::buy::arrange(v, t);
     let before = t.ai.money;
+    let sales = t.ai.wear_log.sale_count();
     sell_excess_equipment(v, t);
+    t.ai.wear_log.add_money(sales, c.money);
     c.money += i64::from(t.ai.money) - i64::from(before);
     t.ai.money = before;
     if t.planet.is_none() && t.docked.is_none() {

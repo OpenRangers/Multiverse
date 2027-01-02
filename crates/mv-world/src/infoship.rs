@@ -184,13 +184,16 @@ impl World {
     }
 
     /// Пишется ли плёнка этих суток в историю полётов корабля `id` — по миру до расчёта: он в
-    /// обычном космосе, взлетает или в последних сутках гипера.
+    /// обычном космосе, взлетает (и сам, и с улетающей базы) или в последних сутках гипера.
     pub fn film_kept(&self, id: ShipId) -> bool {
         self.ships.get(&id).is_some_and(|s| {
             if s.hyper {
                 s.order.state & 0xFFFF <= 1
             } else {
-                (s.planet.is_none() && s.docked.is_none()) || s.order.kind == OrderKind::TakeOff
+                (s.planet.is_none() && s.docked.is_none())
+                    || s.order.kind == OrderKind::TakeOff
+                    || self.locked_takeoff(id)
+                    || self.wb_forced_takeoff(id)
             }
         })
     }

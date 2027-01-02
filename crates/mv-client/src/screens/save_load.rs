@@ -271,6 +271,34 @@ struct Row {
     cells: [(NodeId, String); 3],
 }
 
+/// Подтверждение удаляет именно выбранную версию файла и только показанный комплект.
+#[derive(PartialEq, Eq)]
+struct DeleteTarget {
+    path: PathBuf,
+    files: Vec<(PathBuf, std::time::SystemTime, u64)>,
+}
+
+impl DeleteTarget {
+    fn capture(path: &std::path::Path) -> Option<Self> {
+        let mut files = vec![];
+        let mut paths = vec![path.to_owned(), path.with_extension("txt")];
+        if is_mv(path) {
+            paths.extend(["png", "map.png", "sav"].map(|ext| path.with_extension(ext)));
+        }
+        for file in paths {
+            match file.metadata() {
+                Ok(m) => files.push((file, m.modified().ok()?, m.len())),
+                Err(e) if file != path && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some(Self {
+            path: path.to_owned(),
+            files,
+        })
+    }
+}
+
 /// Окно загрузки поверх формы `ML.SaveManager`.
 pub struct SaveLoad {
     items: Vec<Item>,
@@ -301,6 +329,7 @@ pub struct SaveLoad {
     /// Сохранение партии, из которой только что вышли, ещё идёт с сервера: автосейв в списке — прежний, загрузить его
     /// нельзя ([`SaveLoad::leave_tick`]).
     coming: bool,
+    delete_target: Option<DeleteTarget>,
     /// Полоса над списком и её обычный текст.
     strip: Option<NodeId>,
     strip_text: String,
@@ -321,6 +350,8 @@ impl SaveLoad {
         if let Some(d) = save_dir() {
             let _ = std::fs::create_dir_all(&d);
         }
+        // Приём может завершиться, пока читаем папку. Тогда первый кадр обновит список.
+        let coming = crate::leaving::coming().is_some();
         let items = save_dir().map(|d| scan(&d)).unwrap_or_default();
         let mut s = Self {
             sel: (!items.is_empty()).then_some(0),
@@ -347,7 +378,8 @@ impl SaveLoad {
                 .unwrap_or_else(|| "Новое сохранение".into()),
             sb: Default::default(),
             noise: None,
-            coming: crate::leaving::coming().is_some(),
+            coming,
+            delete_target: None,
             strip: None,
             strip_text: String::new(),
         };
@@ -400,9 +432,6 @@ impl SaveLoad {
         coming: Option<u32>,
         dir: Option<PathBuf>,
     ) {
-        if self.saving {
-            return;
-        }
         if let Some(p) = coming {
             self.set_strip(
                 form,
@@ -410,15 +439,32 @@ impl SaveLoad {
             );
         } else if self.coming {
             let was = self.sel.map(|i| self.items[i].path.clone());
+            let draft = self.saving.then(|| (self.edit.clone(), self.pos));
+            let new = self.items.first().filter(|it| it.new).cloned();
             self.items = dir.map(|d| scan(&d)).unwrap_or_default();
+            if let Some(new) = new {
+                self.items.insert(0, new);
+            }
+            self.start_req = false;
+            self.last_click = None;
             self.empty = self.items.is_empty();
             let sel = was.and_then(|p| self.items.iter().position(|i| i.path == p));
             self.build(form, res);
             self.select(form, sel.or((!self.empty).then_some(0)));
+            if let Some(draft) = draft {
+                (self.edit, self.pos) = draft;
+                self.restyle(form);
+            }
             let text = crate::leaving::trouble().unwrap_or_else(|| self.strip_text.clone());
             self.set_strip(form, &text);
         }
-        self.coming = coming.is_some();
+        if self.coming != coming.is_some() {
+            self.coming = coming.is_some();
+            if !self.deletable() {
+                self.delete_target = None;
+            }
+            form.set_disabled("ButDelete", !self.deletable());
+        }
     }
 
     pub fn open_save(form: &mut Form, res: &Res, new: NewRow) -> Self {
@@ -692,7 +738,7 @@ impl SaveLoad {
         form.set_disabled("ButLoad", self.sel.is_none());
         form.set_disabled("ButSave", self.sel.is_none());
         // «Удалить» запрещена, когда не выбрано ничего или выбрана пустая строка («новое сохранение»).
-        form.set_disabled("ButDelete", self.sel.is_none_or(|i| self.items[i].new));
+        form.set_disabled("ButDelete", !self.deletable());
         self.restyle(form);
     }
 
@@ -809,12 +855,7 @@ impl SaveLoad {
                 "ButCancel" | "ButClose" => return Some(Out::Close),
                 "ButLoad" => return self.load(),
                 "ButSave" => return self.save_out(),
-                "ButDelete" => {
-                    return self
-                        .sel
-                        .filter(|&i| !self.items[i].new)
-                        .map(|_| Out::AskDelete);
-                }
+                "ButDelete" => return self.ask_delete(),
                 _ => {}
             }
         }
@@ -831,6 +872,9 @@ impl SaveLoad {
     /// «Сохранить»: имя поля без пробелов по краям, пустое — ничего; выбран свой файл — он заменяется.
     fn save_out(&self) -> Option<Out> {
         let it = &self.items[self.sel?];
+        if self.receiving(it) {
+            return None;
+        }
         let name = self.edit.trim().to_string();
         if name.is_empty() {
             return None;
@@ -850,7 +894,7 @@ impl SaveLoad {
             // `Del` на файле — «удалить»; на строке «новое
             // сохранение» — правка поля.
             "Delete" if self.sel.is_some_and(|i| !self.items[i].new) => {
-                return Some(Out::AskDelete);
+                return self.ask_delete();
             }
             // Клавиши поля — у выбранной строки; `Home` / `End` / Delete — по каретке, не по списку.
             "Backspace" | "Delete" | "ArrowLeft" | "ArrowRight" | "Home" | "End"
@@ -892,7 +936,7 @@ impl SaveLoad {
     /// «Загрузить»: вид фона заставки выбирается заново при каждом нажатии.
     fn load(&self) -> Option<Out> {
         // Автосейв вот-вот сменится: прежний отбросил бы партию на несколько минут назад.
-        let old = |i: &usize| self.coming && self.items[*i].auto;
+        let old = |i: &usize| self.receiving(&self.items[*i]);
         self.sel.filter(|i| !old(i)).map(|i| {
             super::jump::choose_style(0);
             Out::Load(self.items[i].path.clone())
@@ -907,7 +951,7 @@ impl SaveLoad {
             "Enter" | "NumpadEnter" if self.saving => return self.save_out(),
             "Enter" | "NumpadEnter" => return self.load(),
             "Delete" if self.saving => {}
-            "Delete" => return self.sel.map(|_| Out::AskDelete),
+            "Delete" => return self.ask_delete(),
             _ if n == 0 => {}
             "ArrowUp" => self.go_to(form, self.sel.map_or(0, |s| (s + n - 1) % n)),
             "ArrowDown" => self.go_to(form, self.sel.map_or(0, |s| (s + 1) % n)),
@@ -957,6 +1001,14 @@ impl SaveLoad {
         false
     }
 
+    /// Отпускание потерялось при смене окна. Двойной щелчок по строке тоже прерывается.
+    pub fn release_mouse(&mut self, form: &mut Form) {
+        self.sb_up();
+        self.start_req = false;
+        self.last_click = None;
+        form.release_mouse();
+    }
+
     /// Отпускание: `true` — была нажата полоса.
     pub fn sb_up(&mut self) -> bool {
         self.sb.up()
@@ -1002,24 +1054,71 @@ impl SaveLoad {
         }
     }
 
+    // Флаг auto относится к положению строки на экране. Обновляться могут и другие слоты.
+    fn receiving(&self, it: &Item) -> bool {
+        self.coming
+            && (it.auto
+                || it
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(mv_server::fixed_save_alias))
+    }
+
+    fn deletable(&self) -> bool {
+        self.sel.is_some_and(|i| {
+            let it = &self.items[i];
+            !(it.new || self.receiving(it))
+        })
+    }
+
+    fn ask_delete(&mut self) -> Option<Out> {
+        self.delete_target = None;
+        if !self.deletable() {
+            return None;
+        }
+        let path = &self.items[self.sel?].path;
+        self.delete_target = Some(DeleteTarget::capture(path)?);
+        Some(Out::AskDelete)
+    }
+
+    /// Основной файл читаем по шапке. Даже у испорченного мира может быть рабочий экспорт.
+    pub fn delete_text(&self, res: &Res) -> String {
+        let mut t = build::lang(&res.cfg, "FormSaveManager.QueryDelete").unwrap_or_default();
+        if self.delete_target.as_ref().is_some_and(|target| {
+            is_mv(&target.path)
+                && target
+                    .files
+                    .iter()
+                    .any(|(p, _, _)| *p == target.path.with_extension("sav"))
+        }) {
+            t.push_str("\nБудет удалена и одиночная копия .sav. Она может работать, даже если партия не загружается.");
+        }
+        t
+    }
+
     /// «Удалить» → «да»: файл (и текстовый дамп рядом) удаляется, список заново.
     pub fn delete(&mut self, form: &mut Form, res: &Res) -> Result<(), String> {
+        let Some(target) = self.delete_target.take() else {
+            return Ok(());
+        };
         let Some(i) = self.sel else { return Ok(()) };
-        let p = self.items[i].path.clone();
-        if let Err(e) = std::fs::remove_file(&p)
-            && e.kind() != std::io::ErrorKind::NotFound
+        let p = &self.items[i].path;
+        if !self.deletable()
+            || *p != target.path
+            || DeleteTarget::capture(p).as_ref() != Some(&target)
         {
+            return Err("Сохранение изменилось. Удаление отменено.".into());
+        }
+        if let Err(e) = std::fs::remove_file(p) {
             eprintln!("удалить {}: {e}", p.display());
             return Err(format!(
                 "Не удалось удалить сохранение «{}».\n{e}",
                 self.items[i].name
             ));
         }
-        let _ = std::fs::remove_file(p.with_extension("txt"));
-        if is_mv(&p) {
-            let _ = std::fs::remove_file(p.with_extension("png"));
-            let _ = std::fs::remove_file(p.with_extension("map.png"));
-            let _ = std::fs::remove_file(p.with_extension("sav"));
+        for (path, _, _) in target.files.into_iter().skip(1) {
+            let _ = std::fs::remove_file(path);
         }
         let auto = self.items.remove(i).auto;
         let sel = self.after_delete(i, auto);

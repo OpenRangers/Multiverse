@@ -596,13 +596,19 @@ impl<'a> Walker<'a> {
         for _ in 0..self.r.n16()? {
             let (form, path) = (self.r.wstr()?, self.r.wstr()?);
             let state = i32::from(self.r.u8()?);
-            self.r.skip(1)?;
+            ui.original
+                .state
+                .push((form.clone(), path.clone(), self.r.u8()?));
             ui.state.push((form, path, state));
         }
-        for list in [&mut ui.text, &mut ui.image] {
+        for (list, orig) in [
+            (&mut ui.text, &mut ui.original.text),
+            (&mut ui.image, &mut ui.original.image),
+        ] {
             for _ in 0..self.r.n16()? {
-                list.push((self.r.wstr()?, self.r.wstr()?, self.r.wstr()?));
-                self.r.skip_wstr()?;
+                let (form, path) = (self.r.wstr()?, self.r.wstr()?);
+                list.push((form.clone(), path.clone(), self.r.wstr()?));
+                orig.push((form, path, self.r.wstr()?));
             }
         }
         for _ in 0..self.r.n16()? {
@@ -610,12 +616,17 @@ impl<'a> Walker<'a> {
             let (x, y, z) = (self.r.i32()?, self.r.i32()?, self.r.f64()?);
             let (ox, oy, oz) = (self.r.i32()?, self.r.i32()?, self.r.f64()?);
             let shift = [x.wrapping_sub(ox), y.wrapping_sub(oy), (z - oz) as i32];
+            ui.original
+                .pos
+                .push((form.clone(), path.clone(), (ox, oy, oz)));
             ui.pos.push((form, path, shift));
         }
         for _ in 0..self.r.n16()? {
             let (form, path) = (self.r.wstr()?, self.r.wstr()?);
             let size = [self.r.i32()?, self.r.i32()?];
-            self.r.skip(8)?;
+            ui.original
+                .size
+                .push((form.clone(), path.clone(), [self.r.i32()?, self.r.i32()?]));
             ui.size.push((form, path, size));
         }
         Ok(ui)

@@ -21,7 +21,7 @@ pub fn var(name: &str) -> Result<String, VarError> {
 }
 
 /// Проверка этого потока осталась без данных `name`.
-pub(crate) fn missing(name: &str) {
+pub fn missing(name: &str) {
     let log = std::env::var_os("MV_SKIP_LOG").filter(|v| !v.is_empty());
     let strict = std::env::var("MV_TEST_STRICT").as_deref() == Ok("1");
     note(name, log.as_deref().map(Path::new), strict);

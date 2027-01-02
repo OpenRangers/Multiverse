@@ -68,6 +68,12 @@ fn share_key(p: i64) -> &'static str {
     }
 }
 
+/// Разовое Si берёт остаток от самого зерна без шага генератора.
+fn plans_si(seed: u32, lo: i32, hi: i32) -> i32 {
+    let span = (i64::from(hi) - i64::from(lo) + 1).max(1);
+    (i64::from(lo) + i64::from(seed) % span) as i32
+}
+
 impl World {
     fn plans_turn(&self, i: usize) -> i64 {
         self.ai.boss_turns.get(i).copied().unwrap_or(0)
@@ -120,7 +126,8 @@ impl World {
         let seed = (b.seed as u32)
             .wrapping_add(1171)
             .wrapping_add(a.seed as u32);
-        let k = ShipRng(seed).int(
+        let k = plans_si(
+            seed,
             huge / self.rules.balance.operations.min_div,
             self.rules.balance.operations.max_mul * huge,
         );
@@ -149,13 +156,14 @@ impl World {
             return Vec::new();
         }
         let period = self.day / self.rules.balance.operations.period;
-        let mut idx = ShipRng(
+        let mut idx = plans_si(
             base.seed
                 .wrapping_add(self.ai.seed as u32)
                 .wrapping_add(period)
                 .wrapping_add(1141),
-        )
-        .int(1, n - 1);
+            1,
+            n - 1,
+        );
         let sector = |z: StarId| self.stars.get(&z).map_or(0, |x| x.ai.constellation);
         let visible = |c: u32| self.sector_open_for(Some(sid), c);
         let base_sector = sector(base.star);
@@ -168,8 +176,8 @@ impl World {
         let mut used: Vec<u32> = Vec::new();
         let mut out = Vec::new();
         for _ in 0..n - 1 {
-            let z = order[idx as usize];
             idx = if idx >= n - 1 { 1 } else { idx + 1 };
+            let z = order[idx as usize];
             let Some(star) = self.stars.get(&z) else {
                 continue;
             };
@@ -239,21 +247,22 @@ impl World {
             return Vec::new();
         }
         let period = self.day / self.rules.balance.operations.period;
-        let mut idx = ShipRng(
+        let mut idx = plans_si(
             base.seed
                 .wrapping_add(self.ai.seed as u32)
                 .wrapping_add(period)
                 .wrapping_add(1141),
-        )
-        .int(1, n - 1);
+            1,
+            n - 1,
+        );
         let sector = |z: StarId| self.stars.get(&z).map_or(0, |x| x.ai.constellation);
         let visible = |c: u32| self.sector_open_for(Some(sid), c);
         let side = if dom { SIDE_DOMINATORS } else { SIDE_COALITION };
         let mut used: Vec<u32> = Vec::new();
         let mut out = Vec::new();
         for _ in 0..n - 1 {
-            let z = order[idx as usize];
             idx = if idx >= n - 1 { 1 } else { idx + 1 };
+            let z = order[idx as usize];
             let Some(star) = self.stars.get(&z) else {
                 continue;
             };
@@ -295,8 +304,7 @@ impl World {
 
     /// Цель засады: группы военных операций с кораблями, у которых последняя точка
     /// маршрута — звезда (вида 3), видная и не коалиционная (или со своей фракцией), — наименьший день ожидания точки с
-    /// индексом 2 (при равенстве — первая); затем военная база в пути: её звезда годна так же и день раньше — или цели
-    /// ещё нет. Итог — звезда и день.
+    /// индексом 2 (при равенстве — первая); затем ровно одна военная база в пути — первая по списку звёзд и их кораблей: её звезда годна так же и день раньше — или цели ещё нет. Итог — звезда и день.
     pub fn ambush_target(&self) -> Option<(StarId, i32)> {
         let visible = |c: u32| {
             self.ai
@@ -325,14 +333,14 @@ impl World {
                 best = Some((last.obj, day));
             }
         }
-        for wb in self.ships.values() {
-            let (z, day) = wb.ai.station_fly_to;
-            if z == 0 || !wb.is_station() || self.station_kind(wb.id) != "WB" {
-                continue;
-            }
-            if best.is_none() || (fit(z) && best.is_some_and(|b| day < b.1)) {
-                best = Some((z, day));
-            }
+        let v = crate::ai::view::View::new(self);
+        let base = (v.star_ids.iter())
+            .flat_map(|&z| self.ships.listed(z))
+            .find(|b| crate::ai::stay::base_moves(&v, b));
+        if let Some((z, day)) = base.map(|b| b.ai.station_fly_to)
+            && (best.is_none() || (fit(z) && best.is_some_and(|b| day < b.1)))
+        {
+            best = Some((z, day));
         }
         best
     }
@@ -529,14 +537,14 @@ impl World {
         }
     }
 
-    /// Обзор войны.
-    fn war_overview(&self, st: ShipId) -> String {
+    /// Обзор войны. В процентах звезда своей фракции входит только в знаменатель.
+    pub(crate) fn war_overview(&self, st: ShipId) -> String {
         let all = self.stars.len().max(1) as f64;
         let share = |side: u8| {
             let n = self
                 .stars
                 .values()
-                .filter(|x| x.ai.control[0] == side)
+                .filter(|x| x.ai.control[0] == side && !x.ai.faction)
                 .count();
             (n as f64 / all * 100.0).round_ties_even() as i64
         };
@@ -1028,8 +1036,9 @@ impl World {
         }
     }
 
-    /// Набег после оплаты: цель, отправка пиратов проходами, событие галактики, текст.
-    fn raid_launch(&mut self, sid: ShipId, st: ShipId, price: i64) -> StationTalk {
+    /// Набег после оплаты: цель, отправка пиратов проходами по списку кораблей звезды, событие
+    /// галактики, текст; `<Names>` — полные имена столбцом, без цвета.
+    pub(crate) fn raid_launch(&mut self, sid: ShipId, st: ShipId, price: i64) -> StationTalk {
         let rank = self.ships.get(&sid).map_or(0, |s| s.ai.pirate_rank);
         let intro = self.lines(&key("WarOperation.CBAfterOk"));
         let Some((target, total, free)) = self.raid_target().filter(|t| {
@@ -1053,18 +1062,21 @@ impl World {
                 }
                 let ids: Vec<ShipId> = self
                     .ships
-                    .values()
-                    .filter(|x| x.star == z && self.raid_pirate(x, target) == (true, true))
+                    .listed(z)
+                    .into_iter()
+                    .filter(|x| self.raid_pirate(x, target) == (true, true))
                     .map(|x| x.id)
                     .collect();
                 for id in ids {
-                    if rng.int(1, 10) < self.rules.balance.operations.send
-                        && crate::ai::galaxy::send_absolute(self, id, target)
-                    {
+                    if rng.int(1, 10) < self.rules.balance.operations.send {
+                        // Перегруженному прыжок не ложится: остаётся «доступным» следующему проходу, но посчитан.
+                        if self.ships.get(&id).is_some_and(|x| x.speed > 0.0) {
+                            crate::ai::galaxy::send_absolute(self, id, target);
+                        }
                         if let Some(x) = self.ships.get_mut(&id) {
                             x.ai.pressure += self.rules.balance.operations.pressure;
-                            names.push(x.name.clone());
                         }
+                        names.push(self.full_ship_name(id));
                         n = n.saturating_sub(1);
                     }
                 }
@@ -1086,14 +1098,7 @@ impl World {
         let sector_name = self.sector_name(target);
         let t = self
             .lines(&key("WarOperation.CBAfterOkGood"))
-            .replace(
-                "<Names>",
-                &names
-                    .iter()
-                    .map(|x| yellow(x))
-                    .collect::<Vec<_>>()
-                    .join("\r\n"),
-            )
+            .replace("<Names>", &names.join("\r\n"))
             .replace("<Money>", &crate::talk::yellow(&price.to_string()))
             .replace("<StarEnemy>", &yellow(&self.star_name(target)))
             .replace("<SectorEnemy>", &yellow(&sector_name));

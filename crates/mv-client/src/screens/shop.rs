@@ -445,7 +445,8 @@ pub fn stats_text(it: &ItemInfo, lang: &dyn Fn(&str) -> Option<String>) -> Strin
             .iter()
             .find(|a| a.0 == st.label)
             .map_or((0, 0), |a| (a.1, a.2));
-        // Для сканера и защиты сервер уже передаёт Percent без микромодуля.
+        // Число — без приписки микромодуля: у брони, приборов и двигателя его
+        // вычитаем здесь, для сканера и защиты сервер уже передаёт Percent без него.
         let value = if st.label == "Percent" {
             st.value
         } else {

@@ -133,6 +133,119 @@ fn target((kind, id): (u8, u32)) -> Target {
     }
 }
 
+/// В записи формы нужны обе величины. У импортированной формы исходник важнее
+/// настроек текущей установки. Для созданной в этой партии записи берём его из описания формы.
+#[derive(Default)]
+struct SavedUi {
+    states: Vec<mv_data::sav::raw::UiState>,
+    texts: Vec<[String; 4]>,
+    images: Vec<[String; 4]>,
+    positions: Vec<mv_data::sav::raw::UiPosition>,
+    sizes: Vec<mv_data::sav::raw::UiSize>,
+}
+
+fn saved_ui(w: &World, me: ShipId) -> SavedUi {
+    use mv_data::sav::raw::{UiPosition, UiSize, UiState};
+    use mv_world::uiform::FormTree;
+    let a = &w.ai;
+    let mut ui = mv_proto::UiOverrides {
+        state: a.interface_state.clone(),
+        pos: a.interface_pos.clone(),
+        text: a.interface_text.clone(),
+        image: a.interface_image.clone(),
+        size: a.interface_size.clone(),
+    };
+    if let Some(local) = w
+        .players
+        .iter()
+        .find(|(_, p)| p.ship == me)
+        .and_then(|(id, _)| a.player_ui.get(id))
+    {
+        local.state.apply(&mut ui.state, false);
+        local.pos.apply(&mut ui.pos, true);
+        local.text.apply(&mut ui.text, false);
+        local.image.apply(&mut ui.image, false);
+        local.size.apply(&mut ui.size, true);
+    }
+    let empty = Default::default();
+    let old = a.original_ui.as_ref().unwrap_or(&empty);
+    let mut forms = BTreeMap::new();
+    let mut elem = |form: &str, path: &str| {
+        let t = forms
+            .entry(form.to_owned())
+            .or_insert_with(|| FormTree::build(&w.cfg_main, &w.cfg_lang, form))
+            .as_ref()?;
+        let id = t.find_dotted(&path.replace(':', "."))?;
+        Some(t.nodes[id].clone())
+    };
+    fn orig<T: Clone>(values: &[(String, String, T)], form: &str, path: &str) -> Option<T> {
+        values
+            .iter()
+            .find(|(f, p, _)| f == form && p == path)
+            .map(|v| v.2.clone())
+    }
+    let mut out = SavedUi::default();
+    for (form, path, v) in ui.state {
+        let orig = orig(&old.state, &form, &path).unwrap_or_else(|| match elem(&form, &path) {
+            Some(e) if !e.active => 0,
+            Some(e) if e.is_button() && e.disable => 2,
+            _ => 1,
+        });
+        out.states.push(UiState {
+            form,
+            path,
+            state: u8of(v),
+            orig,
+        });
+    }
+    for (f, p, v) in ui.text {
+        let base = orig(&old.text, &f, &p)
+            .or_else(|| elem(&f, &p).map(|e| e.text))
+            .unwrap_or_default();
+        out.texts.push([f, p, v, base]);
+    }
+    for (f, p, v) in ui.image {
+        let base = orig(&old.image, &f, &p)
+            .or_else(|| {
+                elem(&f, &p).map(|e| {
+                    if v.starts_with("Style:") {
+                        format!("Style:{}", e.style)
+                    } else {
+                        e.image
+                    }
+                })
+            })
+            .unwrap_or_default();
+        out.images.push([f, p, v, base]);
+    }
+    for (form, path, [x, y, z]) in ui.pos {
+        let (orig_x, orig_y, orig_depth) = orig(&old.pos, &form, &path)
+            .or_else(|| elem(&form, &path).map(|e| (e.pos.0, e.pos.1, e.base_depth())))
+            .unwrap_or_default();
+        out.positions.push(UiPosition {
+            form,
+            path,
+            x: orig_x.wrapping_add(x),
+            y: orig_y.wrapping_add(y),
+            depth: orig_depth + f64::from(z),
+            orig_x,
+            orig_y,
+            orig_depth,
+        });
+    }
+    for (form, path, [x, y]) in ui.size {
+        let [ox, oy] = orig(&old.size, &form, &path)
+            .or_else(|| elem(&form, &path).map(|e| [e.size.0, e.size.1]))
+            .unwrap_or_default();
+        out.sizes.push(UiSize {
+            form,
+            path,
+            size: [x, y, ox, oy],
+        });
+    }
+    out
+}
+
 /// Переменная скрипта: вид — по значению.
 fn var(v: &Var) -> RVar {
     let (kind, value) = match &v.value {
@@ -143,7 +256,10 @@ fn var(v: &Var) -> RVar {
         Value::Str(s) => (4, VarValue::Str(s.clone())),
         Value::Kind(k) => (*k, VarValue::None),
         Value::Lib(s) => (6, VarValue::Lib(s.clone())),
-        Value::Array(a) => (9, VarValue::Array(a.items().iter().map(var).collect())),
+        Value::Array(a) => (
+            9,
+            VarValue::Array(a.items().iter().map(global_var).collect()),
+        ),
         // Экземпляр живёт только в памяти скрипта — в сейв пустым.
         _ => (0, VarValue::None),
     };
@@ -334,6 +450,18 @@ impl Exporter<'_> {
         roles.next().is_none().then_some(index)
     }
 
+    /// Номер запущенного скрипта шаблона `t` в файле. У кого сюжет клана свой, в файле его главы вместо общих
+    /// ([`mv_world::World::script_exported`]), и шаблон указывает на них: иначе игра запустила бы главу второй раз.
+    fn template_slot(&self, t: &mv_script::state::Template) -> i32 {
+        let list = &self.w.ai.scripts.scripts;
+        let common = usize::try_from(t.active).ok();
+        let kept = |k: usize| self.w.script_exported(&list[k], self.me);
+        let file = format!("Script.{}", t.name);
+        let mine = || (list.iter()).position(|r| r.owner == self.me && r.file == file);
+        let at = (common.filter(|&k| k < list.len() && kept(k))).or_else(mine);
+        at.map_or(-1, |k| (0..k).filter(|&i| kept(i)).count() as i32)
+    }
+
     fn galaxy(&self, me: &Ship) -> RawGalaxy {
         let w = self.w;
         let a = &w.ai;
@@ -373,6 +501,7 @@ impl Exporter<'_> {
             *d = *s;
         }
         let max_item = self.max_item_id();
+        let ui = saved_ui(w, self.me);
         let mut boss_turns = [0i32; 14];
         for (d, s) in boss_turns.iter_mut().zip(&a.boss_turns) {
             *d = *s as i32;
@@ -391,7 +520,8 @@ impl Exporter<'_> {
         RawGalaxy {
             mods: w.mods_line.clone(),
             seed: a.seed,
-            rng: a.rng,
+            // Запись, создавшая станции-двойники, хранит генератор до них.
+            rng: a.first_rng.unwrap_or(a.rng),
             avg_capital: a.avg_capital,
             max_capital: a.max_capital,
             avg_strength: f32of(a.avg_strength),
@@ -498,13 +628,14 @@ impl Exporter<'_> {
                     name: t.name.clone(),
                     runs: t.runs,
                     last_day: t.last_day,
-                    active: t.active,
+                    active: self.template_slot(t),
                 })
                 .collect()),
             scripts: L16(a
                 .scripts
                 .scripts
                 .iter()
+                .filter(|s| w.script_exported(s, self.me))
                 .map(|s| {
                     let player_slot = self.script_player_slot(s);
                     Script {
@@ -658,11 +789,11 @@ impl Exporter<'_> {
                     texts: L32(e.texts.clone()),
                 })
                 .collect()),
-            ui_states: L16::default(),
-            ui_texts: L16::default(),
-            ui_images: L16::default(),
-            ui_positions: L16::default(),
-            ui_sizes: L16::default(),
+            ui_states: L16(ui.states),
+            ui_texts: L16(ui.texts),
+            ui_images: L16(ui.images),
+            ui_positions: L16(ui.positions),
+            ui_sizes: L16(ui.sizes),
             // Служебной станции без моста отдан следующий номер — счётчик на 1 дальше.
             next_ship_id: self.next_ship_id() + u32::from(!w.bridges.contains_key(&self.me)),
             next_item_id: a.next_item_id.max(max_item + 1),
@@ -842,12 +973,20 @@ impl Exporter<'_> {
                 .ai
                 .flying
                 .iter()
-                .map(|i| FlyingItem {
-                    x: f32of(i.x),
-                    y: f32of(i.y),
-                    source: 0,
-                    flag: false,
-                    item: space_item(i.id, i.kind, 0.0, 0.0, i.size, i.count, i.price, false),
+                .map(|i| {
+                    // Точка выброса — из записи полёта; без неё предмет стоял бы у звезды и сгорел.
+                    let from = (self.w.ai.script_landing.get(&id))
+                        .and_then(|v| v.iter().find(|x| x.id == i.id))
+                        .map_or((i.x, i.y), |x| (x.x, x.y));
+                    FlyingItem {
+                        x: f32of(i.x),
+                        y: f32of(i.y),
+                        source: 0,
+                        flag: false,
+                        item: space_item(
+                            i.id, i.kind, from.0, from.1, i.size, i.count, i.price, false,
+                        ),
+                    }
                 })
                 .collect()),
             missiles: L16(s
@@ -1097,7 +1236,18 @@ impl Exporter<'_> {
             42 => ItemTail::Hull(HullTail {
                 durability: g.hp,
                 tech: g.tech,
-                armor: g.armor.clamp(i32::from(i8::MIN), 255) as u8,
+                armor: {
+                    let armor = g.armor.clamp(i32::from(i8::MIN), i32::from(i8::MAX));
+                    if armor != g.armor {
+                        tracing::warn!(
+                            item = g.id,
+                            source = g.armor,
+                            armor,
+                            "копия .sav: броня вне диапазона знакового байта"
+                        );
+                    }
+                    armor as u8
+                },
                 hull_kind: g.hull_kind,
                 series: g.series.map_or(-1, |s| s.0),
                 series_crc: g.series.map_or(0, |s| s.1),
@@ -1446,9 +1596,9 @@ impl Exporter<'_> {
                 0,
             ],
             scratches: a.scratches,
-            swarm_runs: a.swarm.0,
+            swarm_runs: if a.swarm_paid { 0 } else { a.swarm.0 },
             swarm_source: a.swarm.1,
-            swarm_graph: if a.swarm.0 > 0 {
+            swarm_graph: if a.swarm.0 > 0 && !a.swarm_paid {
                 "Interceptor".into()
             } else {
                 String::new()
@@ -1712,11 +1862,13 @@ fn walk_diff(
         (J::Number(x), J::Number(y)) => {
             *leaves += 1;
             let same = x == y
-                || x.as_f64().zip(y.as_f64()).is_some_and(|(p, q)| {
-                    // f32 в сейве: сравнение с точностью f32; производные величины мира (доли силы) считаются из
-                    // округлённых чисел — допуск 1e-6 относительно.
-                    (p as f32) == (q as f32) || (p - q).abs() <= 1e-6 * p.abs().max(q.abs())
-                });
+                || x.is_f64()
+                    && y.is_f64()
+                    && x.as_f64().zip(y.as_f64()).is_some_and(|(p, q)| {
+                        // f32 в сейве: сравнение с точностью f32; производные величины мира (доли силы) считаются из
+                        // округлённых чисел — допуск 1e-6 относительно.
+                        (p as f32) == (q as f32) || (p - q).abs() <= 1e-6 * p.abs().max(q.abs())
+                    });
             if !same {
                 note(out, path, pat, 1, x.to_string(), y.to_string());
             }

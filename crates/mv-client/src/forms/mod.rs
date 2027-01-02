@@ -36,6 +36,7 @@ pub mod hd;
 pub mod input;
 pub mod label;
 pub mod layout;
+pub(crate) mod redone;
 pub mod res;
 
 pub mod ui_over;
@@ -230,10 +231,14 @@ pub struct Form {
     pub shown_card: Option<Box<mv_proto::ItemInfo>>,
     /// Исходные значения элементов под переопределениями скриптов ([`ui_over`], протокол 137).
     pub ui_orig: std::collections::BTreeMap<NodeId, ui_over::UiOrig>,
+    /// Записи сняты на время кода экрана ([`Form::lift_ui`]): что было на экране.
+    ui_was: Option<ui_over::Lifted>,
     /// События кода интерфейса за кадр (элемент, вид кода) и элементы с кодом входа и ухода мыши под мышью
     /// ([`input`], протокол 139).
     pub code_ev: Vec<(NodeId, u8)>,
     pub code_hover: Vec<NodeId>,
+    /// Форму уже рисовали: на экране — то, что стояло в ней до нынешней правки ([`redone`]).
+    drawn: std::cell::Cell<bool>,
     /// Номера убранных элементов ([`Form::clear_added_of`]) — на повторное занятие, старые первыми.
     free: std::collections::VecDeque<NodeId>,
 }
@@ -281,8 +286,10 @@ impl Form {
             shown_card: None,
             memo: Default::default(),
             ui_orig: Default::default(),
+            ui_was: None,
             code_ev: Vec::new(),
             code_hover: Vec::new(),
+            drawn: Default::default(),
             free: Default::default(),
         };
         let root = f.add(Kind::Panel, None);
@@ -525,6 +532,7 @@ impl Form {
             *m = None;
         }
         self.ui_orig.remove(&id);
+        self.code_hover.retain(|i| *i != id);
         self.free.push_back(id);
     }
 

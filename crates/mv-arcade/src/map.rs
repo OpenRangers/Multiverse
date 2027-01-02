@@ -76,6 +76,8 @@ pub enum MapError {
     Short(usize),
     /// Отрицательное число записей.
     Count(i32),
+    /// Неконечная долгота точки или зоны.
+    Longitude(usize),
     /// Ссылка вне списка: что, номер записи, значение.
     Index(&'static str, usize, i32),
     /// После треугольников остались байты.
@@ -89,6 +91,7 @@ impl std::fmt::Display for MapError {
         match self {
             MapError::Magic(m) => write!(f, "не карта арены: подпись {m:#x}"),
             MapError::Short(at) => write!(f, "файл кончился на {at}"),
+            MapError::Longitude(at) => write!(f, "неверная долгота на {at}"),
             MapError::Count(n) => write!(f, "число записей {n}"),
             MapError::Index(what, i, v) => write!(f, "{what} {i}: ссылка {v} вне списка"),
             MapError::Tail(n) => write!(f, "после треугольников ещё {n} байт"),
@@ -121,6 +124,15 @@ impl Rd<'_> {
     }
     fn f32(&mut self) -> Result<f32, MapError> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn longitude(&mut self) -> Result<f32, MapError> {
+        let at = self.at;
+        let lon = self.f32()?;
+        if !lon.is_finite() {
+            return Err(MapError::Longitude(at));
+        }
+        // Сохраняем обычные координаты карт, включая отрицательные долготы.
+        Ok(if lon.abs() > 360.0 { lon % 360.0 } else { lon })
     }
     fn bool(&mut self) -> Result<bool, MapError> {
         Ok(self.take(1)?[0] != 0)
@@ -166,7 +178,7 @@ impl Map {
         let mut points = Vec::with_capacity(n);
         for _ in 0..n {
             points.push(Point {
-                lon: r.f32()?,
+                lon: r.longitude()?,
                 polar: r.f32()?,
                 r: r.f32()?,
             });
@@ -193,7 +205,7 @@ impl Map {
         let mut zones = Vec::with_capacity(n);
         for _ in 0..n {
             zones.push(Zone {
-                lon: r.f32()?,
+                lon: r.longitude()?,
                 polar: r.f32()?,
                 radius: r.f32()?,
                 kind: r.i32()?,

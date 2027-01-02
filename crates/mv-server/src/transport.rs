@@ -7,7 +7,7 @@
 
 use crate::addrs::{self, Door, Seat};
 use crate::{ConnId, netstats};
-use mv_proto::{ClientMsg, NetError, read_client};
+use mv_proto::{ClientMsg, JournalView, NetError, read_client};
 use std::{
     collections::VecDeque,
     net::SocketAddr,
@@ -209,20 +209,62 @@ impl Load {
     }
 }
 
+/// Место журнала в потоке определяет номер в общей очереди. Его части идут подряд
+/// до следующих правок JournalPart. Старый номер не держит снимок в памяти.
+enum Outgoing {
+    Frame(Packet),
+    Journal(u64),
+}
+
+/// Первая выдача (включая уже начатую) и не больше одной ожидающей.
+/// При повторных открытиях оставляем последний снимок на его месте в очереди.
+#[derive(Default)]
+struct Journals {
+    serial: u64,
+    slots: VecDeque<(u64, Option<Arc<JournalView>>)>,
+}
+
+impl Journals {
+    fn push(&mut self, view: Arc<JournalView>) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.slots.truncate(1);
+        self.slots.push_back((self.serial, Some(view)));
+        self.serial
+    }
+
+    fn current(&self, id: u64) -> bool {
+        self.slots.front().is_some_and(|(n, _)| *n == id)
+    }
+
+    fn begin(&mut self, id: u64) -> Option<Arc<JournalView>> {
+        let (n, view) = self.slots.front_mut()?;
+        if *n == id { view.take() } else { None }
+    }
+
+    fn finish(&mut self, id: u64) {
+        if self.current(id) {
+            self.slots.pop_front();
+        }
+    }
+}
+
 /// Очередь кадров подключения; копия — та же очередь.
 #[derive(Clone)]
 pub(super) struct Outbox {
-    tx: mpsc::Sender<Packet>,
+    tx: mpsc::Sender<Outgoing>,
     budget: Arc<Semaphore>,
     full: Arc<Notify>,
     files: Arc<Files>,
+    /// Только у копии, которой переданы придержанные сохранения при выходе.
+    exiting: bool,
     pub(super) load: Arc<Load>,
 }
 
 /// Сохранения, ждущие отправки: имя и сжатый файл. Тем же путём идёт история полётов ([`mv_proto::HISTORY_FILE`]).
 #[derive(Default)]
 struct Files {
-    list: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
+    journals: Mutex<Journals>,
+    list: Mutex<VecDeque<Going>>,
     /// Номер входа, чья история полётов ещё нужна ([`Outbox::new_history`]).
     history: AtomicUsize,
     ping: Notify,
@@ -230,24 +272,62 @@ struct Files {
     due: AtomicUsize,
     /// Игрок в общем планетарном бою ([`Outbox::hold_saves`]).
     hold: AtomicBool,
+    /// Автосейв теперь — только снятый на выходе ([`Outbox::last_save`]).
+    last: AtomicBool,
+    last_turn: AtomicBool,
+    /// Сколько помеченных выходных файлов ещё предстоит дописать в сокет.
+    exits_left: AtomicUsize,
 }
 
-/// Больше файлов одному подключению не держим: старшие уступают.
+/// Ручные копии в ожидании. Для истории, авто- и пошагового файла есть ещё по одному месту.
 const FILES_WAIT: usize = 8;
 
+fn service_file(name: &str) -> bool {
+    matches!(
+        name,
+        crate::AUTOSAVE | crate::TURNSAVE | mv_proto::HISTORY_FILE
+    )
+}
+
 impl Files {
-    fn push(&self, name: &str, gz: Arc<Vec<u8>>) {
+    fn journals(&self) -> std::sync::MutexGuard<'_, Journals> {
+        self.journals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, name: &str, gz: Arc<Vec<u8>>, history: usize, last: bool) -> Option<String> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        // Прежнее сохранение без окна, которое ещё не пошло, новое заменяет.
-        if [crate::AUTOSAVE, crate::TURNSAVE].contains(&name) {
-            list.retain(|(n, _)| n != name);
+        if (name == crate::AUTOSAVE && !last && self.last.load(Relaxed))
+            || (name == crate::TURNSAVE && !last && self.last_turn.load(Relaxed))
+            || (name == mv_proto::HISTORY_FILE && history != self.history.load(Relaxed))
+        {
+            return None;
         }
-        list.push_back((name.to_string(), gz));
-        while list.len() > FILES_WAIT {
-            list.pop_front();
+        // Старый файл мог ещё сжиматься, когда началась выдача на выходе.
+        if last {
+            match name {
+                crate::AUTOSAVE => self.last.store(true, Relaxed),
+                crate::TURNSAVE => self.last_turn.store(true, Relaxed),
+                _ => {}
+            }
         }
+        let mut missed = None;
+        if service_file(name) {
+            list.retain(|item| item.name != name);
+        } else if list.iter().filter(|item| !service_file(&item.name)).count() >= FILES_WAIT
+            && let Some(i) = list.iter().position(|item| !service_file(&item.name))
+        {
+            missed = list.remove(i).map(|item| item.name);
+        }
+        list.push_back(Going {
+            name: name.to_owned(),
+            gz,
+            history,
+            at: 0,
+            exit: last,
+        });
         drop(list);
         self.ping.notify_one();
+        missed
     }
 
     /// Клиент ответил на кусок; `false` — неотвеченных нет, ответ лишний.
@@ -259,22 +339,28 @@ impl Files {
     /// Ждёт ли отправки сохранение с таким именем.
     fn has(&self, name: &str) -> bool {
         let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter().any(|(n, _)| n == name)
+        list.iter().any(|item| item.name == name)
     }
 
     fn drop_history(&self) {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        list.retain(|(n, _)| n != mv_proto::HISTORY_FILE);
+        list.retain(|item| item.name != mv_proto::HISTORY_FILE);
     }
 
-    fn take(&self) -> Option<(String, Arc<Vec<u8>>)> {
-        (self.list.lock().unwrap_or_else(|e| e.into_inner())).pop_front()
+    fn take(&self) -> Option<Going> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(item) = list.pop_front() {
+            if item.name != mv_proto::HISTORY_FILE || item.history == self.history.load(Relaxed) {
+                return Some(item);
+            }
+        }
+        None
     }
 }
 
 /// Что уходит подключению: кадры и сохранения.
 pub(super) struct Queue {
-    rx: mpsc::Receiver<Packet>,
+    rx: mpsc::Receiver<Outgoing>,
     files: Arc<Files>,
 }
 
@@ -323,6 +409,7 @@ impl Pace {
 
 /// Сохранение, которое сейчас уходит кусками.
 struct Going {
+    exit: bool,
     /// [`Files::history`] на время начала.
     history: usize,
     name: String,
@@ -354,7 +441,8 @@ async fn write_out(
     queue: Queue,
     mut got: mpsc::UnboundedReceiver<()>,
 ) {
-    let Queue { mut rx, files } = queue;
+    let mut rx = queue.rx;
+    let files = queue.files;
     let mut pace = Pace::new();
     let mut going: Option<Going> = None;
     let mut open = true;
@@ -385,12 +473,7 @@ async fn write_out(
             going = None;
         }
         if going.is_none() && !hold {
-            going = (files.take()).map(|(name, gz)| Going {
-                history: login,
-                name,
-                gz,
-                at: 0,
-            });
+            going = files.take();
         }
         if !open && going.is_none() && pace.sent.is_empty() {
             return;
@@ -398,7 +481,16 @@ async fn write_out(
         tokio::select! {
             biased;
             p = rx.recv(), if open => match p {
-                Some((buf, _permit)) => {
+                Some(Outgoing::Journal(id)) => {
+                    let Some(view) = files.journals().begin(id) else {
+                        continue;
+                    };
+                    if !write_journal(&mut wr, view, &rx, &mut behind, || files.journals().current(id)).await {
+                        return;
+                    }
+                    files.journals().finish(id);
+                }
+                Some(Outgoing::Frame((buf, _permit))) => {
                     netstats::out(&buf);
                     let start = (buf.len() >= 4096 && std::env::var_os("MV_TURN_TRACE").is_some())
                         .then(std::time::Instant::now);
@@ -429,6 +521,7 @@ async fn write_out(
                     going = None;
                     continue;
                 };
+                let exit = last && going.as_ref().is_some_and(|g| g.exit);
                 if last {
                     going = None;
                 }
@@ -438,6 +531,17 @@ async fn write_out(
                     return;
                 }
                 pace.sent.push_back(Instant::now());
+                // Leaving в основной очереди мог обогнать ещё идущий ручной или прежний
+                // AutoSave. Подтверждение пишем здесь, строго за последним обещанным куском.
+                if exit && files.exits_left.fetch_sub(1, Relaxed) == 1 {
+                    let Ok(done) = mv_proto::encode(&mv_proto::ServerMsg::Leaving { files: 0 }) else {
+                        return;
+                    };
+                    netstats::out(&done);
+                    if !matches!(timeout(FRAME, wr.write_all(&done)).await, Ok(Ok(()))) {
+                        return;
+                    }
+                }
             }
             () = files.ping.notified(), if (going.is_none() || hold) && open => {}
             // Клиент замолчал, а партия его уже отпустила.
@@ -447,7 +551,7 @@ async fn write_out(
 }
 
 /// Очередь кадров не пустеет дольше [`BEHIND`]: клиент не успевает.
-fn late(rx: &mpsc::Receiver<Packet>, behind: &mut Option<Instant>) -> bool {
+fn late(rx: &mpsc::Receiver<Outgoing>, behind: &mut Option<Instant>) -> bool {
     if rx.is_empty() {
         *behind = None;
         return false;
@@ -467,7 +571,7 @@ fn late(rx: &mpsc::Receiver<Packet>, behind: &mut Option<Instant>) -> bool {
 async fn write_frame(
     wr: &mut (impl tokio::io::AsyncWrite + Unpin),
     buf: &[u8],
-    rx: &mpsc::Receiver<Packet>,
+    rx: &mpsc::Receiver<Outgoing>,
     behind: &mut Option<Instant>,
 ) -> bool {
     let start = Instant::now();
@@ -478,6 +582,49 @@ async fn write_frame(
         {
             return false;
         }
+    }
+    true
+}
+
+/// Крупный журнал превышает весь бюджет обычных кадров. Сериализация идёт
+/// вне потока комнаты. Пока сокет пишет один кадр, следующий ещё не собран.
+async fn write_journal(
+    wr: &mut (impl tokio::io::AsyncWrite + Unpin),
+    view: Arc<JournalView>,
+    rx: &mpsc::Receiver<Outgoing>,
+    behind: &mut Option<Instant>,
+    current: impl Fn() -> bool,
+) -> bool {
+    let make = tokio::task::spawn_blocking(move || Arc::unwrap_or_clone(view).messages());
+    let Ok(result) = make.await else {
+        return false;
+    };
+    let mut messages = match result {
+        Ok(messages) => messages,
+        Err(e) => {
+            tracing::warn!("журнал не отправлен: {e}");
+            return true;
+        }
+    };
+    while current() {
+        let next = tokio::task::spawn_blocking(move || {
+            let frame = messages.next().and_then(|msg| crate::packed(&msg));
+            (messages, frame)
+        });
+        let Ok((rest, frame)) = next.await else {
+            return false;
+        };
+        let Some(buf) = frame else {
+            break;
+        };
+        if !current() {
+            break;
+        }
+        netstats::out(&buf);
+        if !write_frame(wr, &buf, rx, behind).await {
+            return false;
+        }
+        messages = rest;
     }
     true
 }
@@ -507,6 +654,7 @@ impl Outbox {
                 budget: Arc::new(Semaphore::new(OUT_BYTES)),
                 full: Arc::new(Notify::new()),
                 files: files.clone(),
+                exiting: false,
                 load: Arc::default(),
             },
             Queue { rx, files },
@@ -522,7 +670,9 @@ impl Outbox {
     /// Подключение входит в мир заново: история полётов прежнего входа ему больше не нужна. Номер — для
     /// [`Self::send_history`].
     pub(super) fn new_history(&self) -> usize {
-        self.files.drop_history();
+        self.cancel_journals();
+        let mut list = self.files.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|item| item.name != mv_proto::HISTORY_FILE);
         self.files.history.fetch_add(1, Relaxed) + 1
     }
 
@@ -533,14 +683,66 @@ impl Outbox {
 
     /// История полётов входа `login`, сжатая gzip, — тем же путём, что сохранения.
     pub(super) fn send_history(&self, login: usize, gz: Vec<u8>) {
-        if self.wants_history(login) {
-            self.files.push(mv_proto::HISTORY_FILE, Arc::new(gz));
+        self.files
+            .push(mv_proto::HISTORY_FILE, Arc::new(gz), login, false);
+    }
+
+    /// Сохранение `name`, сжатое gzip, — кусками, уступая прочим сообщениям. Автосейв, который дожали уже после выхода
+    /// игрока, старше снятого на выходе — он не нужен.
+    pub(super) fn send_save(&self, name: &str, gz: Arc<Vec<u8>>) {
+        if let Some(missed) = self.files.push(name, gz, 0, self.exiting) {
+            let line = mv_proto::ChatLine {
+                from: None,
+                name: String::new(),
+                text: format!(
+                    "Очередь заполнена. Копия «{missed}» осталась на сервере и не передана на этот компьютер."
+                ),
+                items: Vec::new(),
+            };
+            if let Ok(frame) = mv_proto::encode(&mv_proto::ServerMsg::Chat(line)) {
+                self.send(frame);
+            }
         }
     }
 
-    /// Сохранение `name`, сжатое gzip, — кусками, уступая прочим сообщениям.
-    pub(super) fn send_save(&self, name: &str, gz: Arc<Vec<u8>>) {
-        self.files.push(name, gz);
+    /// Пометить только эту копию очереди. Старые отправители остаются обычными,
+    /// даже если принесут одноимённый файл уже после объявления выхода.
+    pub(super) fn exiting(mut self, files: u8) -> Self {
+        self.files.exits_left.store(usize::from(files), Relaxed);
+        self.exiting = true;
+        self
+    }
+
+    /// Игрок выходит: под именем автосейва ему уйдёт только [`Self::send_last`].
+    pub(super) fn last_save(&self) {
+        self.files.exits_left.store(1, Relaxed);
+        let _queue = self.files.list.lock().unwrap_or_else(|e| e.into_inner());
+        self.files.last.store(true, Relaxed);
+    }
+
+    /// Сохранение, снятое на выходе.
+    pub(super) fn send_last(&self, gz: Arc<Vec<u8>>) {
+        self.files.push(crate::AUTOSAVE, gz, 0, true);
+    }
+
+    /// В очереди только номер выдачи. Ждать освобождения места в сокете
+    /// или кодировать сразу все куски в потоке партии нельзя.
+    pub(super) fn send_journal(&self, view: Arc<JournalView>) {
+        if let Err(e) = view.checked_text_len() {
+            tracing::warn!("журнал не отправлен: {e}");
+            return;
+        }
+        let mut journals = self.files.journals();
+        let id = journals.push(view);
+        if self.tx.try_send(Outgoing::Journal(id)).is_err() {
+            journals.slots.clear();
+            self.full.notify_one();
+        }
+    }
+
+    /// Выход и вход в другой мир отменяют остаток выдачи после текущего кадра.
+    pub(super) fn cancel_journals(&self) {
+        self.files.journals().slots.clear();
     }
 
     pub(super) fn send(&self, buf: Vec<u8>) {
@@ -555,7 +757,7 @@ impl Outbox {
             .clone()
             .try_acquire_many_owned(buf.capacity() as u32);
         if let Ok(cost) = permit
-            && self.tx.try_send((buf, cost)).is_ok()
+            && self.tx.try_send(Outgoing::Frame((buf, cost))).is_ok()
         {
             return;
         }
@@ -749,7 +951,7 @@ pub(super) fn listen<E: Send + 'static>(
             if tx.send(open(id, out, addr)).await.is_err() {
                 return;
             }
-            let writer = tokio::spawn(async move {
+            let mut writer = tokio::spawn(async move {
                 tokio::select! {_=full.notified()=>(),_=write_out(wr, queue, parts)=>()}
             });
             let tx = tx.clone();
@@ -776,16 +978,16 @@ pub(super) fn listen<E: Send + 'static>(
                         };
                         let m = match next {
                             Ok(m) => m,
-                            Err(reason) => return reason,
+                            Err(reason) => return (reason, reason.is_none()),
                         };
                         if let Err(why) = check(&m, first.is_some()) {
-                            return Some(why);
+                            return (Some(why), false);
                         }
                         // Ответ на кусок сохранения — не команда: по быстрой линии их тысячи в секунду, но не больше, чем
                         // кусков.
                         let part = matches!(m, ClientMsg::SaveGot) && files.answered();
                         if !part && !rate.take(Instant::now()) {
-                            return Some("слишком частые команды");
+                            return (Some("слишком частые команды"), false);
                         }
                         netstats::inc(&m);
                         if matches!(m, ClientMsg::SaveGot) {
@@ -796,16 +998,23 @@ pub(super) fn listen<E: Send + 'static>(
                         }
                         let login = !matches!(m, ClientMsg::PartyPassword(_));
                         load.turn().await;
-                        tx.send(message(id, m)).await.ok()?;
+                        if tx.send(message(id, m)).await.is_err() {
+                            return (None, false);
+                        }
                         if login {
                             first.take();
                         }
                     }
                 };
-                let why = tokio::select! {
-                    _=writer=>None,
-                    why=read=>why,
+                let (why, lost) = tokio::select! {
+                    _=&mut writer=>(None, false),
+                    end=read=>end,
                 };
+                // Соединения нет: ответов на куски не будет. Отправка ждала бы их ещё [`FRAME`], а с ней и пустая комната
+                // ([`Party::sending`]): клиент, который получил последний кусок и сразу закрылся, ответить не успевает.
+                if lost {
+                    writer.abort();
+                }
                 info!("подключение {id} от {addr} закрыто: {why:?}");
                 let _ = tx.send(gone(id, why)).await;
             };

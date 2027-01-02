@@ -1,6 +1,5 @@
 use super::tutorial::REF_SITEM;
 use super::{Host, REF_ITEM, REF_MASK, REF_SHIP, script_player};
-use crate::ai::buy::Shot;
 use crate::ai::shop::OFFER_WEAPON;
 use crate::ai::view::View;
 use crate::model::*;
@@ -121,8 +120,8 @@ fn stat_number(v: f64) -> String {
 /// `GetEquipmentStats(предмет, строка)`: метки строк характеристик карточки —
 /// числами карточки ([`crate::card::view_card`]). `<Fuel>`, `<Size>`, `<MaxSize>` остаются как есть. Число — без цвета, а
 /// «лучше / хуже, чем по уровню» — зелёным / красным; у захвата `<SpeedMin>`, `<SpeedMax>` и дальность «по уровню» —
-/// жёлтые. Приписки модулей — цветные; приписка корабля — только у брони корпуса, от его хозяина. `<CntShots>` —
-/// снарядов за выстрел, `<CntAttacks>` — 1, у своего орудия — число атак описания. Прочие метки остаются как есть.
+/// жёлтые. Приписки модулей — цветные; приписка корабля — только у брони корпуса, от его хозяина. `<CntAttacks>` — у
+/// любого орудия, `<CntShots>` и боезапас — у торпед и ракет. Прочие метки остаются как есть.
 fn stats_string(w: &World, it: &GearItem, s: &str) -> String {
     use crate::card;
     const BETTER: &str = "0,255,0";
@@ -133,14 +132,9 @@ fn stats_string(w: &World, it: &GearItem, s: &str) -> String {
     let signed = |t: &str| paint(if t.starts_with('-') { WORSE } else { BETTER }, t);
     let v = View::new(w);
     let card = card::view_card(&v, it);
-    let mut adds = card::module_adds(&v, it);
+    let adds = card::module_adds(&v, it);
     let mut owner = Vec::new();
     if it.kind == HULL {
-        let (mm, special) = (
-            card::mm_bonus(&v, it, "bonHull"),
-            w.item_bonus(it, "bonHull"),
-        );
-        adds.push(("HitProtect".into(), mm, special));
         owner = (w.ships.values())
             .find(|s| crate::shipcmd::own_hull(&s.gear.equipment) == Some(it.id))
             .map_or_else(Vec::new, |s| card::ship_adds(&v, s, it));
@@ -195,14 +189,7 @@ fn stats_string(w: &World, it: &GearItem, s: &str) -> String {
         t = t.replace(&format!("<{}>", st.label), &n);
     }
     if weapon {
-        let shots = match w.rules.shop.guns.shot(it.kind) {
-            Some(Shot::Rocket(n) | Shot::Missile(n)) => i64::from(n),
-            _ => 1,
-        };
-        t = t
-            .replace("<Bonus>", &gun_add("Bonus"))
-            .replace("<CntShots>", &shots.to_string())
-            .replace("<CntAttacks>", "1");
+        t = t.replace("<Bonus>", &gun_add("Bonus"));
     }
     t
 }
@@ -212,15 +199,6 @@ fn custom_of<'a>(w: &'a World, it: &GearItem) -> Option<&'a crate::custom_weapon
     (it.kind == crate::custom_weapons::KIND)
         .then(|| w.ai.custom_weapons.iter().find(|cw| cw.name == it.name))
         .flatten()
-}
-
-/// Бонус `key` модулей предмета — особого, обычного и дополнительных с их числом, значения шаблонов как есть.
-fn modules_bonus(w: &World, it: &GearItem, key: &str) -> i64 {
-    let number = crate::speed::bonus_number(key);
-    let get = |m: &ModRef| i64::from(w.micro.bonus(m, key, number));
-    let one: i64 = it.special.iter().chain(&it.mm).map(get).sum();
-    let extra: i64 = it.extra.iter().map(|(m, n)| get(m) * i64::from(*n)).sum();
-    one + extra
 }
 
 /// Величина `k` предмета; у вида такой нет — `None`.
@@ -238,35 +216,8 @@ pub(super) fn stat_of(w: &World, it: &GearItem, k: i64) -> Option<Value> {
             2 => 1,
             _ => 0,
         }),
-        (50..=68, 4) => {
-            let attacks = if it.kind == crate::custom_weapons::KIND {
-                custom.map_or(1, |cw| i64::from(cw.attacks))
-            } else {
-                w.cfg_lang
-                    .get(&format!("Items.Weapon.Stats.{}.AttackCount", it.kind - 49))
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .map_or(1, i64::from)
-            };
-            int((attacks + modules_bonus(w, it, "bonAttacks")).max(1))
-        }
-        // Число вида; у цепных и ракетных — с `bonShots` модулей, не меньше 1.
-        (50..=68, 5) => {
-            let shot = custom.map_or_else(
-                || w.rules.shop.guns.shot(it.kind),
-                |cw| Some(Shot::named(&cw.shot, cw.shots)),
-            );
-            let n = match (custom, shot) {
-                (Some(cw), _) => cw.shots.into(),
-                (_, Some(Shot::Rocket(n) | Shot::Missile(n) | Shot::Chain(n))) => n.into(),
-                _ => 1,
-            };
-            int(match shot {
-                Some(Shot::Rocket(_) | Shot::Missile(_) | Shot::Chain(_)) => {
-                    (n + modules_bonus(w, it, "bonShots")).max(1)
-                }
-                _ => n,
-            })
-        }
+        (50..=68, 4) => int(crate::combat::weapon_attacks(w, it)),
+        (50..=68, 5) => int(crate::card::gun_shots(w, it)),
         // Метки вида и всех модулей предмета.
         (50..=68, 6) => {
             let mods: Vec<&str> = crate::custom_weapons::gun_modules(it)
@@ -329,8 +280,8 @@ fn set_stat(it: &mut GearItem, k: i64, v: &Value) {
         (47, _) => it.droid = u8v,
         (48, 0) => it.hook_power = u16v,
         (48, 1) => it.hook_range = u16v,
-        (48, 2) => it.hook_min = single(v.as_f64()),
-        (48, 3) => it.hook_max = single(v.as_f64()),
+        (48, 2) => it.hook_min = super::finite_single(v).map_or(it.hook_min, f64::from),
+        (48, 3) => it.hook_max = super::finite_single(v).map_or(it.hook_max, f64::from),
         (49, _) => it.defense = Some(single((100.0 - f64::from(n)) * 0.01)),
         (73, 0..=2) => {
             if let Some(s) = it.satellite.as_mut() {
@@ -339,7 +290,7 @@ fn set_stat(it: &mut GearItem, k: i64, v: &Value) {
         }
         (73, 3) => {
             if let Some(s) = it.satellite.as_mut() {
-                s.wear = v.as_f64() as f32;
+                s.wear = super::finite_single(v).unwrap_or(s.wear);
             }
         }
         _ => {}
@@ -364,6 +315,7 @@ impl Host<'_> {
                 let t = text(Some(t));
                 let mode = a.get(1).map_or(2, |v| v.as_i64() as i32);
                 let script = self.script;
+                self.w.blocks_load();
                 match self
                     .w
                     .dialog_blocks
@@ -373,6 +325,7 @@ impl Host<'_> {
                     Some(r) => r.2 = mode,
                     None => self.w.dialog_blocks.push((script, t, mode)),
                 }
+                self.w.blocks_keep();
                 Ok(Value::Empty)
             }
             "InjectAnswer" => self.inject_answer(a),
@@ -869,14 +822,7 @@ impl Host<'_> {
             };
             if micro { &mut it.mm } else { &mut it.special }
         };
-        let old = slot.map_or(-1, |m| m.index - 1);
-        if let Some(n) = n {
-            *slot = (n >= 0).then_some(ModRef {
-                index: n as i32 + 1,
-                hash,
-            });
-        }
-        Value::Int(old)
+        Value::Int(super::script_module(slot, n, hash))
     }
 
     /// `EquipmentImageName(x[, y])`: имя предмета и дрона — как записано, у обычных пустое; имя вида даёт только
@@ -968,7 +914,7 @@ impl Host<'_> {
         };
         // Из третьего блока, при сборке меню: сразу строкой и ещё раз вставкой.
         if let Some(now) = &mut self.w.script_flow.third_now {
-            now.push(inj.clone());
+            now.extend(inj.clone().under(&self.w.dialog_blocks));
             self.w.dialog_injects.push(inj);
             return Ok(Value::Empty);
         }
@@ -979,6 +925,7 @@ impl Host<'_> {
         {
             buf.answers
                 .push(crate::scripts::DialogChoice::Inject(Box::new(inj)));
+            buf.rules.push(self.w.dialog_blocks.clone());
         } else {
             self.w.inject_answer_now(inj);
         }

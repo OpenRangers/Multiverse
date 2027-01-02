@@ -170,7 +170,8 @@ impl World {
         }
     }
 
-    /// В галактике нет ни одного центра рейнджеров — сданные узлы игроков пропадают.
+    /// В галактике нет ни одного центра рейнджеров —
+    /// сданные узлы игроков пропадают; Б2, сразу после банка.
     pub(crate) fn nodes_day(&mut self) {
         let rich: Vec<(ShipId, i32)> = self
             .ships
@@ -178,9 +179,7 @@ impl World {
             .filter(|s| self.is_player_ship(s) && s.ai.base_nodes > 0)
             .map(|s| (s.id, s.ai.base_nodes))
             .collect();
-        if rich.is_empty()
-            || (self.ships.values()).any(|s| s.is_station() && self.station_kind(s.id) == "RC")
-        {
+        if rich.is_empty() || self.ship_total(6) > 0 {
             return;
         }
         let z = (self.ai.seed as u32).wrapping_mul(self.day / 10);

@@ -114,6 +114,9 @@ pub struct ExchangeWin {
     off: usize,
     ask: Option<(Asked, ScriptWin)>,
     pressed: Option<Spot>,
+    /// Согласие или отзыв на показанных условиях. Обновление может прийти и до следующей отрисовки.
+    shown_ok: Option<Act>,
+    pressed_ok: Option<Act>,
     /// Последняя попытка не удалась: строк больше некуда.
     full: bool,
     stale: bool,
@@ -192,9 +195,16 @@ fn pictures(res: &mut Res) {
             for (y, x) in (6..28).flat_map(|y| (76..104).map(move |x| (y, x))) {
                 let p = at(x, y);
                 let (cx, cy) = (x.wrapping_sub(78), y - 6);
-                let c = ((cy * coin.w + cx) * 4) as usize;
-                let on = cx < coin.w && cy < coin.h && coin.px[c + 3] > 0;
-                let src = if on { &coin.px[c..c + 3] } else { &base[..] };
+                let src = if cx < coin.w && cy < coin.h {
+                    let c = ((cy * coin.w + cx) * 4) as usize;
+                    if coin.px[c + 3] > 0 {
+                        &coin.px[c..c + 3]
+                    } else {
+                        &base[..]
+                    }
+                } else {
+                    &base[..]
+                };
                 k.px[p..p + 3].copy_from_slice(src);
             }
             res.insert_rgba("Mv.Ex.Count", k);
@@ -273,6 +283,22 @@ impl ExchangeWin {
     /// Новое состояние обмена; открытое окно количества и место в трюме остаются.
     pub fn set(&mut self, data: Data) {
         if self.data != data {
+            if self.data.info.rev != data.info.rev || self.data.info.mine.ok != data.info.mine.ok {
+                self.shown_ok = None;
+                self.pressed_ok = None;
+            }
+            if let Some(Spot::Mine(k)) = self.pressed {
+                let lot = |d: &Data| {
+                    d.info
+                        .mine
+                        .lots
+                        .get(k)
+                        .map(|l| (l.item.as_ref().map(|i| i.id), l.goods))
+                };
+                if lot(&self.data) != lot(&data) {
+                    self.pressed = None;
+                }
+            }
             self.full = false;
             self.data = data;
             self.stale = true;
@@ -570,6 +596,7 @@ impl ExchangeWin {
         super::pilot::fill_goods_ship(&mut f, &d.pilot, main_text);
         f.set_image("ImageFace", "Bm.FormGoods2.2AllL");
         let hover = self.spot(&f);
+        let pressed = f.pressed_name();
         for p in ["ExPages", "ExCells", "ExLine"] {
             f.clear_added(p);
         }
@@ -624,6 +651,11 @@ impl ExchangeWin {
         f.hover = None;
         f.mouse_move(x, y);
         f.events.retain(|e| !matches!(e, Event::Sound(_)));
+        f.keep_pressed(pressed);
+        self.shown_ok = Some(Act::Ok {
+            rev: d.info.rev,
+            ok: !d.info.mine.ok,
+        });
         self.form = Some(f);
         self.stale = false;
     }
@@ -759,6 +791,7 @@ impl ExchangeWin {
         };
         f.mouse_down();
         self.pressed = self.spot(&f).filter(|_| f.pressed.is_none());
+        self.pressed_ok = self.shown_ok;
         self.form = Some(f);
     }
 
@@ -784,13 +817,7 @@ impl ExchangeWin {
         for c in clicks {
             match c.as_str() {
                 "ButFormClose" => return Some(Act::Close),
-                "ExOk" => {
-                    let i = &self.data.info;
-                    return Some(Act::Ok {
-                        rev: i.rev,
-                        ok: !i.mine.ok,
-                    });
-                }
+                "ExOk" => return self.pressed_ok.take(),
                 "ExSub" | "ExAdd" => self.ask_money(res, size),
                 "ExUp" => self.scroll(false),
                 "ExDown" => self.scroll(true),

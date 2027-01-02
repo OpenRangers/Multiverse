@@ -331,9 +331,13 @@ impl Host<'_> {
         let Some(s) = Self::obj(&a[0], REF_SHIP).and_then(|id| self.w.ships.get_mut(&id)) else {
             return Err("ShipGoods: обращение к пустому".into());
         };
+        let requested = a[2].as_i64();
+        let n = super::cargo_delta(s, k, requested);
+        if n == 0 && requested != 0 {
+            return Ok(Value::Empty);
+        }
         let c = &mut s.ai.cargo[k];
         let count = i64::from(c.count);
-        let n = a[2].as_i64().max(-count);
         let price = match a.get(3) {
             Some(p) => p.as_i64(),
             // Произведение — 32 бита со знаком, с переполнением.
@@ -348,15 +352,17 @@ impl Host<'_> {
     }
 
     /// `ShipJoinsClan(к)`: владелец := 7; пират не из клана — «пиратов клана» +1, «пиратов из рас» −1; у
-    /// игрока — признак «настоящий пират клана».
+    /// игрока — признак «настоящий пират клана». Вместе с игроком
+    /// вступает вся партия ([`World::party_joins_clan`]).
     fn joins_clan(&mut self, a: &[Value]) -> Res {
         let v = a.first().ok_or_else(|| few("ShipJoinsClan"))?;
         let s = Self::obj(v, REF_SHIP)
             .and_then(|id| self.w.ships.get_mut(&id))
             .ok_or_else(|| "ShipJoinsClan: обращение к пустому".to_string())?;
-        let was = s.owner;
+        let (was, id) = (s.owner, s.id);
         s.owner = crate::ai::view::OWNER_PIRATES;
-        if s.human || s.player.is_some() {
+        let human = s.human || s.player.is_some();
+        if human {
             s.ai.true_clan = true;
         }
         let pirate = !s.human && s.look.label == crate::ai::view::LABEL_PIRATE;
@@ -364,6 +370,9 @@ impl Host<'_> {
             let c = &mut self.w.ai.pirate_counts;
             c[1] += 1;
             c[0] = c[0].saturating_sub(1);
+        }
+        if human {
+            self.w.party_joins_clan(id);
         }
         Ok(Value::Empty)
     }

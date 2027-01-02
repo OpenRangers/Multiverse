@@ -68,6 +68,13 @@ struct Args {
     /// Зонды и находки выделенной партии. Без ключа — MV_PROBES, затем общие.
     #[arg(long, value_parser = ["shared", "private"])]
     probes: Option<String>,
+    /// Переход на сторону пиратов в выделенной партии: shared — все игроки сразу, private — каждый за себя.
+    /// Без ключа — MV_CLAN_SIDE, затем все сразу.
+    #[arg(long, value_parser = ["shared", "private"])]
+    clan_side: Option<String>,
+    /// Прогресс сюжета пиратского клана в выделенной партии. Без ключа — MV_CLAN_STORY, затем общий.
+    #[arg(long, value_parser = ["shared", "private"])]
+    clan_story: Option<String>,
     /// Пауза между днями автопрокрутки, мс.
     #[arg(long, default_value_t = 2500)]
     film_ms: u64,
@@ -139,8 +146,8 @@ struct Args {
     #[arg(long, requires = "death")]
     death_capsule: bool,
     /// Через сколько суток вернуть игрока, если капсулу ещё не доставили (0 — ждать).
-    #[arg(long, default_value_t = 0)]
-    capsule_days: u16,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=365))]
+    capsule_days: Option<u16>,
     /// Отладка: корпус игрока `имя:очки` при его первом входе. Не для партий.
     #[arg(long, value_parser = debug_hull)]
     debug_hull: Option<(String, i32)>,
@@ -273,6 +280,16 @@ fn shared_or_private(var: &str, key: Option<&str>, env: Option<&str>) -> anyhow:
 }
 
 impl Args {
+    fn apply_death(&self, rule: &mut mv_world::death_rule::DeathRule) {
+        if let Some(n) = self.death {
+            *rule = host::death_rule((n, self.death_capsule));
+            tracing::info!("штраф за гибель: {n}, капсула {}", self.death_capsule);
+        }
+        if let Some(days) = self.capsule_days {
+            rule.capsule_days = days;
+        }
+    }
+
     /// Отошедшие от игры игроки: 0 — правило выключено.
     fn away_rules(&self) -> mv_server::away::AwayRules {
         let minutes = |n: u64| (n > 0).then(|| std::time::Duration::from_secs(n * 60));
@@ -311,6 +328,16 @@ impl Args {
             self.probes.as_deref(),
             std::env::var("MV_PROBES").ok().as_deref(),
         )
+    }
+
+    /// Настройки сюжета клана: сторона и прогресс у каждого свои.
+    fn apply_clan(&self, world: &mut mv_world::World) -> anyhow::Result<()> {
+        let of = |var: &str, key: &Option<String>| {
+            shared_or_private(var, key.as_deref(), std::env::var(var).ok().as_deref())
+        };
+        world.set_private_clan_side(of("MV_CLAN_SIDE", &self.clan_side)?);
+        world.set_private_clan_story(of("MV_CLAN_STORY", &self.clan_story)?);
+        Ok(())
     }
 
     fn private_maps(&self) -> anyhow::Result<bool> {
@@ -464,11 +491,8 @@ async fn run() -> anyhow::Result<()> {
     world.set_private_maps(a.private_maps()?);
     world.set_private_survey(a.private_survey()?);
     world.set_private_probes(a.private_probes()?);
-    if let Some(n) = a.death {
-        world.set_death_rule(host::death_rule((n, a.death_capsule)));
-        world.death_rule.capsule_days = a.capsule_days;
-        tracing::info!("штраф за гибель: {n}, капсула {}", a.death_capsule);
-    }
+    a.apply_clan(&mut world)?;
+    a.apply_death(&mut world.death_rule);
     tracing::info!("мир: {}", host::world_line(&world));
     let listener = tokio::net::TcpListener::bind((a.bind.as_str(), a.port))
         .await
@@ -540,6 +564,7 @@ async fn hub_main(a: &Args, game: Option<PathBuf>) -> anyhow::Result<()> {
             w.set_private_maps(a.private_maps()?);
             w.set_private_survey(a.private_survey()?);
             w.set_private_probes(a.private_probes()?);
+            a.apply_clan(&mut w)?;
             Some((w, h))
         }
         None => None,

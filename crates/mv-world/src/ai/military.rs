@@ -743,7 +743,6 @@ fn group_step(
     tree: &mut Tree,
     rng: &mut ShipRng,
     patch: &mut Patch,
-    fl: Option<&FlagNodes>,
 ) -> Step {
     let mil = &v.w.rules.balance.military;
     let here = s.star;
@@ -791,7 +790,7 @@ fn group_step(
                     })
                 {
                     alert_group(v, s, g, step as u16, e.id, patch);
-                    aim_repaired(v, s, fl, rng, patch);
+                    super::aim(v, s, rng, patch);
                     pursue_or_retreat(v, s, tree, patch, rng, Some(e.id), mil.retreat, |e| {
                         retreat_to(v, s, e)
                     });
@@ -883,17 +882,6 @@ fn flag_collect(v: &View, s: &Ship, tree: &mut Tree) {
     super::items::collect(v, s, tree, limit, super::items::Collector::Flagship);
 }
 
-/// Назначить цели орудий корабля; у флагмана — после сегодняшней починки узлами `fl`: починенное
-/// орудие стреляет, и при втором назначении тоже.
-fn aim_repaired(v: &View, s: &Ship, fl: Option<&FlagNodes>, rng: &mut ShipRng, patch: &mut Patch) {
-    let Some(fl) = fl.filter(|f| f.spend > 0) else {
-        return super::aim(v, s, rng, patch);
-    };
-    let mut c = s.clone();
-    apply_flag_nodes_with(&v.w.rules.balance.decay, &mut c, fl);
-    super::aim(v, &c, rng, patch);
-}
-
 pub fn decide(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
     // Флагман: выплата и починка узлами до решения.
     let flagship = s.ai.sub_kind == 1;
@@ -905,8 +893,13 @@ pub fn decide(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
         ..FlagNodes::default()
     };
     if flagship && crate::ship_talk::in_open_space(s) {
-        flag_repairs(v, s, afraid(v, s), &mut fl);
+        let fear = afraid(v, s);
+        patch.in_fear = Some(fear);
+        flag_repairs(v, s, fear, &mut fl);
     }
+    // Страх уже определён. Крюк, прицеливание и манёвр видят один и тот же отремонтированный комплект.
+    let repaired = recalculated(v, s, &fl);
+    let s = repaired.as_ref().unwrap_or(s);
     // Список подбора — каждый день в космосе: обычный военный не
     // принимает ничего, флагман — протоплазму в радиусе крюка (menu, сутки 303, звезда 9: флагман 1038 тянет две
     // протоплазмы и проходит 75 вместо 207).
@@ -916,19 +909,19 @@ pub fn decide(v: &View, s: &Ship, rng: &mut ShipRng, patch: &mut Patch) -> Act {
             patch.pickups = Some(list);
         }
     }
-    // Починка узлами стоит до выбора врага, отхода и погони: решения дерева —
-    // уже с новой скоростью и без форсажа начала суток. Сами узлы кораблю дерева не записаны: их счёт ведёт `fl`.
-    let fixed = recalculated(v, s, &fl).map(|r| {
-        let mut c = s.clone();
-        (c.speed, c.afterburner, c.ai.speed_recalc) = (r.speed, r.afterburner, true);
-        c
-    });
-    let s = fixed.as_ref().unwrap_or(s);
     // Флагман назначает цели орудий после починки узлами и списка подбора.
     if flagship {
-        aim_repaired(v, s, Some(&fl), rng, patch);
+        super::aim(v, s, rng, patch);
     }
-    let act = decide_tree(v, s, rng, patch, flagship.then_some(&mut fl));
+    // Расход на ремонт уже вычтен у рабочей копии. Объединяем его с усилением только для записи в мир.
+    let mut boost = FlagNodes {
+        avg: fl.avg,
+        ..Default::default()
+    };
+    let act = decide_tree(v, s, rng, patch, flagship.then_some(&mut boost));
+    fl.spend += boost.spend;
+    fl.boost_add = boost.boost_add;
+    fl.recalc |= boost.recalc;
     patch.refresh |= fl.recalc;
     if fl.spend > 0 {
         patch.flag_nodes = Some(fl);
@@ -975,7 +968,7 @@ fn decide_tree(
     }
 
     // Страх — и у члена группы: сперва бегство, в те же сутки шаг маршрута.
-    let fear = afraid(v, s);
+    let fear = patch.in_fear.unwrap_or_else(|| afraid(v, s));
     patch.in_fear = Some(fear);
     let group = group_of(v, s.id);
     let mut landing = false;
@@ -999,16 +992,13 @@ fn decide_tree(
         }
     }
     // Перед шагом маршрута форсаж снимается с пересчётом показателей: бегущий член группы летит без
-    // него. У флагмана — уже после сегодняшней починки узлами: её счёт в `fl`, не на корабле.
+    // него. У флагмана — уже после сегодняшней починки узлами: с её учётом на корабле.
     let calm;
     let s = if group.is_some() {
         patch.afterburner = Some(false);
         let mut c = s.clone();
         (c.afterburner, c.ai.speed_recalc) = (false, true);
-        c.speed = fl
-            .as_deref()
-            .and_then(|f| recalculated(v, &c, f))
-            .map_or_else(|| v.w.day_speed(&c), |x| x.speed);
+        c.speed = v.w.day_speed(&c);
         calm = c;
         &calm
     } else {
@@ -1017,7 +1007,7 @@ fn decide_tree(
     let mut grouped = false;
     let mut broke_up = false;
     if let Some(g) = group {
-        match group_step(v, s, g, &mut tree, rng, patch, fl.as_deref()) {
+        match group_step(v, s, g, &mut tree, rng, patch) {
             Step::Stay(step) => {
                 if step != s.ai.group_step {
                     patch.group_step = Some(step);
@@ -1032,7 +1022,7 @@ fn decide_tree(
                 patch.leave_group = true;
                 broke_up = true;
                 // Цели орудий заново до выбора врага: враг прежний, но проход по враждебным уже идёт.
-                aim_repaired(v, s, fl.as_deref(), rng, patch);
+                super::aim(v, s, rng, patch);
                 if let Some(e) = choose_enemy(v, s) {
                     patch.enemy = Some(e);
                 }

@@ -185,6 +185,14 @@ pub fn height(f: &Font, text: &[String], look: &Look, w: i32) -> i32 {
     text_box(f, &ls).1 + 2 + look.border.0 + look.border.0.max(look.shadow.0)
 }
 
+/// Размер надписи с `AlignX`, `AlignY` = `Auto`: `tw + 4` и `th + 4`, у
+/// каждой оси — своя; обводка и тень не входят.
+pub fn auto_size(f: &Font, text: &[String], look: &Look, w: i32) -> (i32, i32) {
+    let ls = lines(f, text, w, look.wrap, look.align_x == "Auto", look.origin);
+    let (tw, th) = text_box(f, &ls);
+    (tw + 4, th + if look.wrap { 2 } else { 0 } + 4)
+}
+
 /// Встроенные объекты надписи в точках прямоугольника `w × h`: левый верхний угол места, номер,
 /// размер места — по той же раскладке, что [`render`].
 pub fn objects(f: &Font, text: &[String], look: &Look, w: i32, h: i32) -> Vec<aft::Obj> {

@@ -5,7 +5,7 @@ use crate::forms::{Event, Form, Kind, NodeId, Rect, build, res::Res};
 use crate::matrixnet::battle_mods::BattleMods;
 use mv_data::cfg::Cfg;
 pub use mv_data::modinfo::Mod;
-use mv_data::modinfo::{current, mod_from_info, read_mod, read_text, scan, values};
+use mv_data::modinfo::{current, mod_from_info, read_mod, read_text, scan};
 use mv_media::aft::{self, Font};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,13 +92,33 @@ pub fn merge_remote(
     (mods, on, remote)
 }
 
+/// Порядок scan при равном приоритете, в том числе для добавленных хабом строк.
+fn ordered_selection(mods: &[Mod], on: &[bool], game: Option<&Path>) -> Vec<String> {
+    let dir = game.map(mv_data::install::mods_dir);
+    let mut paths: Vec<_> = mods
+        .iter()
+        .zip(on)
+        .filter(|(_, on)| **on)
+        .map(|(m, _)| {
+            let path = dir
+                .as_ref()
+                .filter(|_| mv_proto::mod_path_parts(&m.path).is_some())
+                .and_then(|dir| mv_data::install::mod_on_disk(dir, &m.path))
+                .unwrap_or_else(|| m.path.replace('/', "\\"));
+            (m.priority, path)
+        })
+        .collect();
+    paths.sort();
+    paths.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Файл выбора своей папки пользователя.
 fn own_cfg() -> Option<PathBuf> {
     super::main_menu::profile_dir().map(|p| p.join("ModCFG.txt"))
 }
 
 pub fn startup_choice(game: &Path) -> Vec<String> {
-    own_choice(game).unwrap_or_else(|| openable(game, mv_data::install::mods_from_cfg(game)))
+    own_choice(game).unwrap_or_else(|| present(game, mv_data::install::mods_from_cfg(game)))
 }
 
 /// Папка мода `m` в папке модов `dir`; имя мода приходит и от сервера, поэтому сетевой путь и путь наружу — `None`.
@@ -106,30 +126,53 @@ pub fn mod_dir(dir: &Path, m: &str) -> Option<PathBuf> {
     mv_proto::mod_path_parts(m).map(|p| p.iter().fold(dir.to_path_buf(), |d, x| d.join(x)))
 }
 
-/// Пакет мода `m` из папки модов `dir`, который называет его `INSTALL.TXT` (или список русского языка), а на диске его
+/// Список пакетов языка клиента нужен и фоновым проверкам библиотеки. На выбор языка
+/// действуют те же запасные варианты, что при открытии данных.
+static LANGUAGE_FILE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn select_language(game: &Path, lang: &str) {
+    let file = mv_data::Install::open_with_mods(game, lang, &[])
+        .ok()
+        .and_then(|i| i.lang_file);
+    if let Ok(mut current) = LANGUAGE_FILE.lock() {
+        *current = file;
+    }
+}
+
+pub fn language_file() -> Option<String> {
+    LANGUAGE_FILE
+        .lock()
+        .ok()
+        .and_then(|current| current.clone())
+}
+
+/// Пакет мода из общего списка или списка выбранного языка, а на диске его
 /// нет: с таким модом данные не откроются. Пакеты вне папки модов не проверяются.
-pub fn lacks_package(dir: &Path, m: &str) -> Option<String> {
+pub fn lacks_package(dir: &Path, m: &str, lang_file: Option<&str>) -> Option<String> {
     let at = |rel: &str| dir.join(rel.replace('\\', "/"));
-    ["INSTALL.TXT", "INSTALL_RUSSIAN.TXT"].iter().find_map(|f| {
-        let text = std::fs::read(mod_dir(dir, m)?.join(f)).ok()?;
-        let text = mv_data::install::decode_text(&text);
-        text.lines().find_map(|l| {
-            let (k, v) = l.trim().split_once('=')?;
-            let v = v.trim().replace('/', "\\");
-            if !k.trim().eq_ignore_ascii_case("Package")
-                || !v.get(..5)?.eq_ignore_ascii_case("Mods\\")
-            {
-                return None;
-            }
-            (!at(&v[5..]).is_file()).then_some(v)
+    std::iter::once("INSTALL.TXT")
+        .chain(lang_file)
+        .find_map(|f| {
+            let text = std::fs::read(mod_dir(dir, m)?.join(f)).ok()?;
+            let text = mv_data::install::decode_text(&text);
+            text.lines().find_map(|l| {
+                let (k, v) = l.trim().split_once('=')?;
+                let v = v.trim().replace('/', "\\");
+                if !k.trim().eq_ignore_ascii_case("Package")
+                    || !v.get(..5)?.eq_ignore_ascii_case("Mods\\")
+                {
+                    return None;
+                }
+                (!at(&v[5..]).is_file()).then_some(v)
+            })
         })
-    })
 }
 
 /// Моды, с которыми данные откроются: без пакета, названного в самом моде, клиент закрывался бы при каждом запуске. Пропущенный — строкой в журнал, выбор игрока в файле прежний.
 fn openable(game: &Path, list: Vec<String>) -> Vec<String> {
     let dir = mv_data::install::mods_dir(game);
-    let keep = |m: &String| match lacks_package(&dir, m) {
+    let lang_file = language_file();
+    let keep = |m: &String| match lacks_package(&dir, m, lang_file.as_deref()) {
         Some(p) => {
             eprintln!("моды: у «{m}» нет пакета {p} — мод пропущен");
             false
@@ -154,7 +197,7 @@ fn present(game: &Path, list: Vec<String>) -> Vec<String> {
     let list = list.into_iter().filter(|m| {
         let ok = mod_dir(&dir, m).is_some_and(|d| d.is_dir());
         if !ok {
-            eprintln!("моды: «{m}» из своего ModCFG.txt нет в папке модов — пропущен");
+            eprintln!("моды: «{m}» из ModCFG.txt нет в папке модов — пропущен");
         }
         ok
     });
@@ -201,14 +244,14 @@ fn choice_bytes(paths: &[String]) -> Vec<u8> {
 }
 
 /// Записать свой выбор (`ModCFG.txt` своей папки, как «Применить»): моды по порядку.
-pub fn save_choice(paths: &[String]) {
-    write_set("ModCFG.txt", paths);
+pub fn save_choice(paths: &[String]) -> Result<(), String> {
+    write_set("ModCFG.txt", paths)
 }
 
 /// Набор партии, который игрок включил ради неё: своего выбора он не меняет, а сохранение той же партии
 /// потом берёт его само ([`crate::modsync::use_saved`]).
-pub fn save_party(paths: &[String]) {
-    write_set(PARTY_CFG, paths);
+pub fn save_party(paths: &[String]) -> Result<(), String> {
+    write_set(PARTY_CFG, paths)
 }
 
 /// Набор последней партии с чужим набором, если такая была.
@@ -219,13 +262,12 @@ pub fn party_line() -> Option<Vec<String>> {
 
 const PARTY_CFG: &str = "PartyModCFG.txt";
 
-fn write_set(name: &str, paths: &[String]) {
-    let Some(p) = super::main_menu::profile_dir().map(|p| p.join(name)) else {
-        return;
-    };
-    if let Err(e) = crate::safe_file::write(&p, &choice_bytes(paths)) {
-        eprintln!("{name}: {e}");
-    }
+fn write_set(name: &str, paths: &[String]) -> Result<(), String> {
+    let p = super::main_menu::profile_dir()
+        .ok_or_else(|| format!("Не удалось сохранить {name}. Папка профиля недоступна."))?
+        .join(name);
+    crate::safe_file::write(&p, &choice_bytes(paths))
+        .map_err(|e| format!("Не удалось сохранить {name}. {e}"))
 }
 
 /// Группа вкладки: заголовок (у «Не найдено» нет) и моды.
@@ -235,6 +277,8 @@ pub struct Group {
     pub header: bool,
     pub mods: Vec<usize>,
 }
+
+type Tabs = Vec<Option<(String, Vec<Group>)>>;
 
 /// Раскладка модов игры по первым `slots` кнопкам.
 fn layout_in(mods: &[Mod], names: [&str; 3], slots: usize) -> Vec<Option<(String, Vec<Group>)>> {
@@ -413,6 +457,10 @@ pub struct Mods {
     fonts: [Option<Arc<Font>>; 2],
     pub mods: Vec<Mod>,
     pub on: Vec<bool>,
+    /// Список при открытии до примешивания описаний сервера.
+    local_mods: Vec<Mod>,
+    language: String,
+    offer: Option<Arc<crate::modsync::Offer>>,
     /// Моды сервера (по номеру мода).
     pub remote: Vec<Option<Remote>>,
     /// Моды — из скачанной библиотеки сервера, ответил он сейчас или нет.
@@ -421,7 +469,7 @@ pub struct Mods {
     download_shown: String,
     /// Выбор при открытии — по порядку файла.
     order: Vec<usize>,
-    tabs: Vec<Option<(String, Vec<Group>)>>,
+    tabs: Tabs,
     tab: usize,
     search: Option<String>,
     previous_scroll: i32,
@@ -497,25 +545,12 @@ impl Mods {
             }
             None => (vec![], vec![], vec![]),
         };
-        let (mods, on, remote) = merge_remote(
-            mods,
-            on,
-            crate::modsync::offer().as_ref(),
-            game.map_or("Rus", |g| g.1),
-        );
+        let language = game.map_or("Rus", |g| g.1).to_string();
+        let local_mods = mods;
+        let offer = crate::modsync::offer_snapshot();
+        let (mods, on, remote) = merge_remote(local_mods.clone(), on, offer.as_deref(), &language);
         let lang = |k: &str| build::lang(&res.cfg, &format!("FormMods.{k}")).unwrap_or_default();
-        // Последняя свободная кнопка — «Планетарные бои».
-        let mut tabs = layout_in(
-            &mods,
-            [
-                &lang("GroupNameForMisc"),
-                &lang("GroupNameForMissing"),
-                &lang("GroupNameForOther"),
-            ],
-            TABS - 1,
-        );
-        let battle_tab = tabs.iter().position(Option::is_none).unwrap_or(TABS - 1);
-        tabs[battle_tab] = Some((BATTLE.into(), vec![]));
+        let (tabs, battle_tab) = Self::tabs_with_battles(&mods, &lang);
         let battle = BattleMods::open(game.map(|g| g.0));
         // Предупреждение при первом открытии: нет `WeWarnedUserAboutMods=True` в `CFG.TXT` — показать и дописать.
         let warn =
@@ -540,6 +575,9 @@ impl Mods {
             mods,
             on,
             remote,
+            language,
+            local_mods,
+            offer,
             library: crate::modsync::active(),
             download_shown: String::new(),
             order,
@@ -573,7 +611,32 @@ impl Mods {
         if s.tab == s.battle_tab {
             s.battle.connect();
         }
-        if s.remote.iter().any(Option::is_some)
+        s.download_button(form);
+        s.build(form);
+        s.download_line(form);
+        s
+    }
+
+    fn tabs_with_battles(mods: &[Mod], lang: &dyn Fn(&str) -> String) -> (Tabs, usize) {
+        // Последняя свободная кнопка — «Планетарные бои».
+        let mut tabs = layout_in(
+            mods,
+            [
+                &lang("GroupNameForMisc"),
+                &lang("GroupNameForMissing"),
+                &lang("GroupNameForOther"),
+            ],
+            TABS - 1,
+        );
+        let battle_tab = tabs.iter().position(Option::is_none).unwrap_or(TABS - 1);
+        tabs[battle_tab] = Some((BATTLE.into(), vec![]));
+        (tabs, battle_tab)
+    }
+
+    fn download_button(&self, form: &mut Form) {
+        let shown = self.remote.iter().any(Option::is_some);
+        if shown
+            && form.find(DOWNLOAD).is_none()
             && let Some(reset) = form.find("ButReset")
         {
             let id = form.clone_node(reset, DOWNLOAD);
@@ -581,18 +644,67 @@ impl Mods {
             form.nodes[id].pos.1 -= h + DOWNLOAD_GAP;
             form.relayout();
         }
-        s.build(form);
-        s.download_line(form);
-        s
+        form.set_active(DOWNLOAD, shown);
+    }
+
+    /// Список хаба мог прийти, пока окно было открыто. Выбор сохраняем по пути, вкладку — по названию.
+    fn sync_offer(&mut self, form: &mut Form, offer: Option<Arc<crate::modsync::Offer>>) {
+        if match (&self.offer, &offer) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        } {
+            return;
+        }
+        let key = |s: &str| s.replace('/', "\\").to_lowercase();
+        let checked: std::collections::BTreeSet<_> = self
+            .mods
+            .iter()
+            .zip(&self.on)
+            .filter(|(_, on)| **on)
+            .map(|(m, _)| key(&m.path))
+            .collect();
+        let active = self.tabs[self.tab].as_ref().map(|t| t.0.clone());
+        let on = self
+            .local_mods
+            .iter()
+            .map(|m| checked.contains(&key(&m.path)))
+            .collect();
+        (self.mods, self.on, self.remote) = merge_remote(
+            self.local_mods.clone(),
+            on,
+            offer.as_deref(),
+            &self.language,
+        );
+        for i in self.local_mods.len()..self.mods.len() {
+            self.on[i] = self.remote[i].is_some_and(|r| r.local)
+                && checked.contains(&key(&self.mods[i].path));
+        }
+        self.offer = offer;
+        (self.tabs, self.battle_tab) = Self::tabs_with_battles(&self.mods, &|k| self.lang(k));
+        self.tab = self
+            .tabs
+            .iter()
+            .position(|t| t.as_ref().is_some_and(|t| Some(&t.0) == active.as_ref()))
+            .or_else(|| self.tabs.iter().position(Option::is_some))
+            .unwrap_or(0);
+        self.pressed = None;
+        self.download_button(form);
+        self.build(form);
     }
 
     /// Подпись и вид «Скачать всё» по ходу загрузки модов сервера.
     fn download_line(&mut self, form: &mut Form) {
+        self.sync_offer(form, crate::modsync::offer_snapshot());
+        self.show_download(form, crate::modsync::state());
+    }
+
+    fn show_download(&mut self, form: &mut Form, state: crate::modsync::State) {
         use crate::modsync::State;
         let Some(id) = form.find(DOWNLOAD) else {
             return;
         };
-        let text = match crate::modsync::state() {
+        let text = match state {
             // Кнопка узкая (124): размер — в строках модов и в углу меню.
             State::Offered { .. } => "СКАЧАТЬ ВСЁ".into(),
             State::Busy { .. } if crate::modsync::queued() => "В ОЧЕРЕДИ".into(),
@@ -606,23 +718,6 @@ impl Mods {
             // Подпись кнопки — `CaptionText` (у надписей — строки текста).
             form.nodes[id].p.insert("CaptionText".into(), text.clone());
             self.download_shown = text;
-            // Строки модов сервера: «скачан» после загрузки.
-            if let Some(o) = crate::modsync::offer() {
-                for (i, r) in self.remote.iter_mut().enumerate() {
-                    if let Some(r) = r
-                        && let Some(&(_, need)) = o
-                            .size
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&self.mods[i].path))
-                            .map(|(_, v)| v)
-                    {
-                        r.need = need;
-                        // Скачан — включается сразу, не закрывая окна.
-                        r.local |= need == 0;
-                    }
-                }
-                self.build(form);
-            }
         }
     }
 
@@ -1614,13 +1709,32 @@ impl Mods {
             let t = s.lang("ErrorInvalidConfiguration").replace("<ModName>", id);
             Some(Out::Notice(t, Icon::Error, false))
         };
+        // Нужны и те зависимости, которые уже включены.
+        let mut required = std::collections::BTreeSet::new();
         for &a in &on_set {
-            if let Some(&b) = on_set.iter().find(|&&b| self.conflict(a, b)) {
-                return bad(self, &self.title(b));
+            let m = &self.mods[a];
+            if !m.name.is_empty() {
+                required.insert(&m.name);
+            }
+            required.extend(m.deps.iter().filter(|d| !self.battle_dep(a, d)));
+        }
+        let conflict_required = |x: usize| {
+            self.mods[x]
+                .conflicts
+                .iter()
+                .find(|d| required.contains(*d))
+        };
+        for &a in &on_set {
+            if let Some(name) = conflict_required(a) {
+                return bad(self, name);
             }
         }
         let mut off: Vec<usize> = (0..self.mods.len())
-            .filter(|&x| self.on[x] && on_set.iter().any(|&a| self.conflict(a, x)))
+            .filter(|&x| {
+                self.on[x]
+                    && (conflict_required(x).is_some()
+                        || on_set.iter().any(|&a| self.conflict(a, x)))
+            })
             .collect();
         let mut k = 0;
         while k < off.len() {
@@ -1633,6 +1747,25 @@ impl Mods {
                 }
             }
             k += 1;
+        }
+        // Цепочка выключений может убрать основу уже работавшего мода.
+        // Для каждой зависимости достаточно одного оставшегося одноимённого варианта.
+        for &a in &on_set {
+            for dep in &self.mods[a].deps {
+                if !self.battle_dep(a, dep)
+                    && !self
+                        .by_name(dep)
+                        .iter()
+                        .any(|&x| on_set.contains(&x) || (self.on[x] && !off.contains(&x)))
+                {
+                    let title = if a == i {
+                        self.mods[a].path.clone()
+                    } else {
+                        self.title(a)
+                    };
+                    return bad(self, &title);
+                }
+            }
         }
         if off.is_empty() && on_set.len() == 1 {
             self.on[i] = true;
@@ -1745,7 +1878,9 @@ impl Mods {
 
     /// «Применить»: выбор не менялся — проверка порядка; иначе — запись и закрыть.
     fn apply(&mut self) -> Option<Out> {
-        self.battle.save();
+        if let Err(e) = self.battle.save() {
+            return Some(Out::Notice(e, Icon::Error, false));
+        }
         let same = (0..self.mods.len()).all(|i| self.on[i] == self.order.contains(&i));
         if same {
             let ok = self
@@ -1758,16 +1893,19 @@ impl Mods {
                 Out::AskOrder(self.lang("QueryWrongOrderFix"))
             });
         }
-        self.write();
-        Some(Out::Restart)
+        Some(self.write())
     }
 
     /// Запись `ModCFG.txt` своей папки: включённые по приоритету, при равном — по списку.
-    pub fn write(&self) {
-        let mut on: Vec<usize> = (0..self.mods.len()).filter(|&i| self.on[i]).collect();
-        on.sort_by_key(|&i| (self.mods[i].priority, i));
-        let paths: Vec<String> = on.iter().map(|&i| self.mods[i].path.clone()).collect();
-        save_choice(&paths);
+    pub fn write(&self) -> Out {
+        let paths = ordered_selection(&self.mods, &self.on, self.game.as_deref());
+        if let Err(e) = save_choice(&paths) {
+            return Out::Notice(
+                format!("{e} Проверьте папку профиля и нажмите «Применить» ещё раз."),
+                Icon::Error,
+                false,
+            );
+        }
         // В файле — весь выбор, а открывается меню только с тем, что есть на диске, как при запуске.
         let open = match &self.game {
             Some(g) => present(g, paths),
@@ -1776,6 +1914,7 @@ impl Mods {
         mv_data::install::set_mods(Some(open));
         crate::modsync::own_now();
         crate::modsync::keep_choice();
+        Out::Restart
     }
 
     /// Имя мода для текстов: `Name` или `[путь]`.
@@ -1920,22 +2059,14 @@ impl Mods {
 
 /// Файл установки языка: `INSTALL_<имя>.TXT` с `Lang=<lang>` → `<имя>` (`russian`).
 fn install_name(game: &Path, lang: &str) -> String {
-    std::fs::read_dir(game)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .find_map(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            let up = n.to_uppercase();
-            let mid = up
-                .strip_prefix("INSTALL_")?
-                .strip_suffix(".TXT")?
-                .to_lowercase();
-            let t = read_text(&std::fs::read(e.path()).ok()?);
-            values(&t, "Lang")
-                .first()
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case(lang))
-                .then_some(mid)
+    mv_data::Install::open_with_mods(game, lang, &[])
+        .ok()
+        .and_then(|i| i.lang_file)
+        .and_then(|f| {
+            f.to_ascii_lowercase()
+                .strip_prefix("install_")?
+                .strip_suffix(".txt")
+                .map(str::to_string)
         })
         .unwrap_or_else(|| lang.to_lowercase())
 }

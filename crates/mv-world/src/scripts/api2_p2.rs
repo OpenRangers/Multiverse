@@ -44,7 +44,7 @@ pub(super) fn relations_ship_kind(s: &Ship) -> Option<u8> {
         return Some(8);
     }
     match s.look.label {
-        LABEL_RANGER => Some(0),
+        LABEL_RANGER | 255 => Some(0),
         LABEL_MILITARY => Some(1),
         LABEL_PIRATE => Some(2),
         LABEL_TRANSPORT if s.ai.sub_kind <= 2 => Some(3 + s.ai.sub_kind),
@@ -353,12 +353,7 @@ impl Host<'_> {
                 }))
             }
             "GetItemFromStorage" => {
-                let list = self.storages_all();
-                let Some(&r) = a
-                    .first()
-                    .and_then(|n| usize::try_from(n.as_i64()).ok())
-                    .and_then(|n| list.get(n))
-                else {
+                let Some(r) = a.first().and_then(|n| self.storage_selection(n.as_i64())) else {
                     return Some(Ok(Value::Dword(0)));
                 };
                 let id = self.storage_item(r);
@@ -823,20 +818,28 @@ impl Host<'_> {
         if count {
             return Ok(Value::Int(at.map_or(0, |i| it.extra[i].1)));
         }
+        let add = name == "ItemExtraSpecialsAddByType";
         let n = rest.first().map_or(1, |v| v.as_i64() as i32);
-        let n = if name == "ItemExtraSpecialsAddByType" {
-            n
-        } else {
-            -n
-        };
         match at {
             Some(i) => {
-                it.extra[i].1 += n;
-                if it.extra[i].1 <= 0 {
+                let old = it.extra[i].1;
+                let new = if add {
+                    old.checked_add(n)
+                } else {
+                    old.checked_sub(n)
+                };
+                let Some(new) = new else {
+                    return Err(format!(
+                        "Error.Script {name}: переполнение количества модулей"
+                    ));
+                };
+                if new <= 0 {
                     it.extra.remove(i);
+                } else {
+                    it.extra[i].1 = new;
                 }
             }
-            None if n > 0 || (!it.extra.is_empty() && name == "ItemExtraSpecialsAddByType") => {
+            None if add && (n > 0 || !it.extra.is_empty()) => {
                 it.extra.push((ModRef { index, hash }, n));
             }
             None => {}
@@ -844,14 +847,61 @@ impl Host<'_> {
         Ok(Value::Empty)
     }
 
-    /// Записи складов для поиска предмета по ссылке: сперва склада игрока скриптов — номера те же, что у
-    /// [`Host::storage_list`], — затем прочих игроков. Новогодний микромодуль гостя лежит на его складе, а мод (ExpRC)
-    /// переносит в своё хранилище подарок каждого.
-    pub(super) fn storages_all(&self) -> Vec<Rec> {
-        let mut list = self.storage_list();
-        let mates = (script_player(self.w)).map_or_else(Vec::new, |me| self.w.store_mates(me));
-        list.extend(self.w.storage_where(|ship| !mates.contains(&ship)));
-        list
+    fn storage_owner_item(&self, r: Rec) -> (ShipId, u32) {
+        match r {
+            Rec::Item(i) => {
+                let row = &self.w.stored_items[i];
+                (row.ship, row.item.id)
+            }
+            Rec::Goods(i) => {
+                let row = &self.w.storage[i];
+                (row.ship, row.id)
+            }
+        }
+    }
+
+    pub(super) fn find_storage_ref(&mut self, id: u32) -> Option<i32> {
+        if id == 0 {
+            return None;
+        }
+        if let Some(pos) = self
+            .storage_list()
+            .into_iter()
+            .position(|r| self.storage_owner_item(r).1 == id)
+        {
+            return i32::try_from(pos).ok();
+        }
+        let (owner, _) = self
+            .w
+            .storage_where(|_| true)
+            .into_iter()
+            .map(|r| self.storage_owner_item(r))
+            .find(|&(_, item)| item == id)?;
+        let key = (self.script, owner, id);
+        let gifts = &mut self.w.ai.storage_gifts;
+        let pos = gifts.iter().position(|v| *v == key).unwrap_or_else(|| {
+            gifts.push(key);
+            gifts.len() - 1
+        });
+        i32::MAX.checked_sub(i32::try_from(pos).ok()?)
+    }
+
+    /// Индекс списка относится только к своему складу. Подарок гостя ExpRC
+    /// выдаётся по ссылке своего скрипта, пока тот же предмет у того же хозяина.
+    fn storage_selection(&self, n: i64) -> Option<Rec> {
+        let n = usize::try_from(n).ok()?;
+        if let Some(&r) = self.storage_list().get(n) {
+            return Some(r);
+        }
+        let pos = (i32::MAX as usize).checked_sub(n)?;
+        let &(script, owner, id) = self.w.ai.storage_gifts.get(pos)?;
+        if script != self.script {
+            return None;
+        }
+        self.w
+            .storage_where(|ship| ship == owner)
+            .into_iter()
+            .find(|&r| self.storage_owner_item(r) == (owner, id))
     }
 
     /// Записи склада игрока скриптов — предметы и товары одним списком; при общем складе
@@ -922,7 +972,8 @@ impl Host<'_> {
         })
     }
 
-    /// `BuildListOfNewShips(массив, от id[, виды[, владельцы[, скриптовые[, фракции[, типы]]]]])`.
+    /// `BuildListOfNewShips(массив, от id[, виды[, владельцы[, скриптовые[, фракции[, типы]]]]])`. Гостей партии в
+    /// списке нет: моды отсеивают в нём `Player()`, а остальных снаряжают как NPC ([`World::party_guest`]).
     fn build_new_ships(&mut self, a: &[Value]) -> Res {
         let [arr, from, rest @ ..] = a else {
             return Err(few("BuildListOfNewShips"));
@@ -944,7 +995,7 @@ impl Host<'_> {
         let in_list = |list: &Option<String>, own: &str| match list {
             None => true,
             Some(l) if l.is_empty() => own.is_empty(),
-            Some(l) => l.split(',').any(|x| x.trim() == own),
+            Some(l) => l.split(',').any(|x| x == own),
         };
         let script_ships: BTreeSet<ShipId> = self
             .w
@@ -958,6 +1009,7 @@ impl Host<'_> {
         let ok = |s: &Ship| {
             i64::from(s.id) >= from
                 && kinds & (1 << ship_kind(s)) != 0
+                && self.w.party_guest(s.id).is_none()
                 && (scripted
                     || (s.ai.script_absolute == 0
                         && (self.w.is_player_ship(s) || !script_ships.contains(&s.id))))
@@ -1033,7 +1085,7 @@ impl Host<'_> {
                 .into_iter()
                 .map(|id| Var {
                     name: String::new(),
-                    value: Value::Dword(REF_SHIP | id),
+                    value: Value::Int((REF_SHIP | id) as i32),
                 })
                 .collect()
         };

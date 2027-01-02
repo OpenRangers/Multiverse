@@ -201,6 +201,18 @@ impl World {
     }
 }
 
+fn rnd_float(r: &mut ShipRng, lo: f64, hi: f64) -> f64 {
+    let bound = |v: f64| {
+        let n = (v * 1e7).trunc();
+        if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
+            n as i32
+        } else {
+            i32::MIN
+        }
+    };
+    f64::from(r.int(bound(lo), bound(hi)) as f32 * 1e-7_f32)
+}
+
 fn cast(ty: &str, v: Value) -> Result<Value, String> {
     Ok(match ty {
         "int" => Value::Int(mv_script::run::to_int(&v)),
@@ -252,8 +264,7 @@ impl Host<'_> {
                 let v = if sig.export == "RndObject" {
                     Value::Int(r.int(a[0].as_i64() as i32, a[1].as_i64() as i32))
                 } else {
-                    let b = |v: &Value| (v.as_f64() * 1e7) as i32;
-                    Value::Float(f64::from(r.int(b(&a[0]), b(&a[1]))) * 1e-7)
+                    Value::Float(rnd_float(&mut r, a[0].as_f64(), a[1].as_f64()))
                 };
                 *row = r.0;
                 v

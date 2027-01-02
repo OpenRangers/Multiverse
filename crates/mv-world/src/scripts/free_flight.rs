@@ -189,6 +189,10 @@ impl World {
                 },
             );
         }
+        // Союзник согласился помочь кораблю игрока: «атака с преследованием» вместо следования.
+        if let Some(t) = patch.pursuit {
+            self.follow_targets.insert(id, t);
+        }
         if patch.refresh {
             self.refresh_ship_measures(id);
         }
@@ -236,7 +240,9 @@ impl World {
             if m.installed || m.kind != crate::shipcmd::implant::MODULE {
                 continue;
             }
-            let Some(pos) = m.mm.and_then(|r| usize::try_from(r.index - 1).ok()) else {
+            let Some(pos) =
+                m.mm.and_then(|r| usize::try_from(r.index.checked_sub(1)?).ok())
+            else {
                 continue;
             };
             let Some(t) = self.rules.shop.modules.get(pos) else {

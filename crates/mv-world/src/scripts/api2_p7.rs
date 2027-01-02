@@ -1,7 +1,7 @@
 use super::api_more::REF_HOLE;
 use super::{Host, REF_ITEM, REF_MASK, REF_PLANET, REF_SHIP, script_player};
 use crate::ai::view::View;
-use crate::model::*;
+
 use mv_script::Value;
 
 type Res = Result<Value, String>;
@@ -277,33 +277,38 @@ impl Host<'_> {
                 let Some(h) = a.first().and_then(|v| self.hull_of(v)) else {
                     return Some(Ok(Value::Int(0)));
                 };
-                let old = h.special.map_or(-1, |m| m.index - 1);
-                if let Some(n) = n {
-                    h.special = (n >= 0).then_some(ModRef {
-                        index: n as i32 + 1,
-                        hash,
-                    });
-                }
-                Ok(Value::Int(old))
+                Ok(Value::Int(super::script_module(&mut h.special, n, hash)))
             }
             "MissilesToRearm" => {
-                let Some(it) = a
-                    .first()
-                    .and_then(|v| Self::obj(v, REF_ITEM))
-                    .and_then(|id| self.item_mut(id))
-                    .filter(|i| crate::shipcmd::is_weapon(i.kind))
-                else {
+                // Ссылка на предмет или на запись предмета скрипта; только орудия с видом выстрела «торпеда», «снаряд-ракета»
+                // и «ракета»; недостача — со знаком.
+                let id = self.item_ref(a.first());
+                let shoots = id
+                    .and_then(|id| self.item_mut(id).map(|i| (i.kind, i.name.clone())))
+                    .is_some_and(|(kind, name)| {
+                        let w = &*self.w;
+                        if kind == crate::custom_weapons::KIND {
+                            w.ai.custom_weapons
+                                .iter()
+                                .any(|c| c.name == name && c.ammo())
+                        } else {
+                            w.rules.shop.guns.shot(kind).is_some_and(|s| s.ammo())
+                        }
+                    });
+                let Some(it) = id.filter(|_| shoots).and_then(|id| self.item_mut(id)) else {
                     return Some(Ok(Value::Int(0)));
                 };
                 let Some((cur, cap)) = it.ammo else {
                     return Some(Ok(Value::Int(0)));
                 };
-                let lack = cap.saturating_sub(cur);
+                let lack = (i64::from(cap) - i64::from(cur))
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                    as i32;
                 if let Some(n) = a.get(1) {
                     let v = (i64::from(cur) + n.as_i64()).clamp(0, i64::from(cap));
                     it.ammo = Some((v as u32, cap));
                 }
-                Ok(int(lack))
+                Ok(Value::Int(lack))
             }
             "GetCustomWeaponPrimaryDamageType" => {
                 let first = |marks: u32| (0..3).find(|b| marks & (1 << b) != 0).unwrap_or(0);
@@ -342,10 +347,8 @@ impl Host<'_> {
                     -1
                 };
                 if let Some(v) = a.first().map(Value::as_i64) {
-                    s.look.chameleon = v >= 0;
-                    if v >= 0 {
-                        s.look.chameleon_series = v as u8;
-                    }
+                    // Картинка в космосе — прежняя, пока её не построят заново.
+                    s.look.mask_by_script(v >= 0, (v >= 0).then_some(v as u8));
                 }
                 Ok(Value::Int(old))
             }
@@ -367,7 +370,12 @@ impl Host<'_> {
                     };
                     let old = *field;
                     if let Some(v) = a.get(1) {
-                        *field = v.as_i64() as i32;
+                        *field = if name == "PlayerLogicChameleon" {
+                            // Байт.
+                            i32::from(v.as_i64() as u8)
+                        } else {
+                            v.as_i64() as i32
+                        };
                     }
                     Ok(Value::Int(old))
                 } else {

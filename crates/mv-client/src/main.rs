@@ -106,7 +106,7 @@ struct Args {
     cycles: u32,
     /// Сразу «Войти» в партию хоста `адрес:порт` рейнджером `--name` (как окно «Присоединиться»; проверка
     /// переподключения гостя без рук).
-    #[arg(long)]
+    #[arg(long, requires = "name")]
     join: Option<String>,
     #[arg(long, default_value = "127.0.0.1:27215")]
     server: String,
@@ -588,6 +588,7 @@ impl Drop for Session {
             self.game.flush_preview();
             leaving::start(
                 self.net.take(),
+                !self.game.guest,
                 self.game.my_ship(),
                 std::mem::take(&mut self.turn_copies),
                 self.game.exit_preview(),
@@ -864,14 +865,7 @@ impl Session {
     /// Сохранения партии хаба, записанные с прошлого кадра, — игре: картинки строк и сообщения.
     fn saves_stored(&mut self) {
         for s in self.turn_copies.stored() {
-            match s.path {
-                _ if s.name == "TurnSave" => {}
-                Some(p) => {
-                    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-                    self.game.save_came(&stem);
-                }
-                None => self.game.copy_failed(&s.name),
-            }
+            self.game.save_stored(s);
         }
     }
 
@@ -972,6 +966,8 @@ fn start_hub_session(
         private_maps: live.private_maps,
         private_survey: live.private_survey,
         private_probes: live.private_probes,
+        private_clan_side: live.private_clan_side,
+        private_clan_story: live.private_clan_story,
         death_penalty,
         capsule_days: live.capsule_days,
         death_capsule,
@@ -1247,6 +1243,8 @@ fn start_session(
         private_maps: screens::settings::live().private_maps,
         private_survey: screens::settings::live().private_survey,
         private_probes: screens::settings::live().private_probes,
+        private_clan_side: screens::settings::live().private_clan_side,
+        private_clan_story: screens::settings::live().private_clan_story,
         // Штраф за гибель — настройка «Мультиплеер» хоста, при создании и загрузке.
         capsule_days: screens::settings::live().capsule_days,
         death: screens::settings::live().death(),
@@ -1557,6 +1555,17 @@ enum Next {
     Restart,
 }
 
+impl Next {
+    /// Вход в партию — сам после обрыва связи или «Войти» игрока: окно идущего планетарного боя переходит в неё.
+    fn returns(&self) -> bool {
+        match self {
+            Next::Back(_) => true,
+            Next::Launch(l) => matches!(l.what, LaunchKind::Join { .. }),
+            _ => false,
+        }
+    }
+}
+
 struct App {
     wake: Option<Instant>,
     display: Option<display::Display>,
@@ -1598,11 +1607,9 @@ fn cursor_corner(gfx: &gfx::Gfx) {
     let Some(w) = gfx.window.as_ref().filter(|w| w.has_focus()) else {
         return;
     };
-    let size = w.inner_size();
-    let at = winit::dpi::PhysicalPosition::new(
-        size.width.saturating_sub(2),
-        size.height.saturating_sub(2),
-    );
+    let (width, height) = gfx.size();
+    let (x, y) = gfx.frame_to_window(f64::from(width - 2.), f64::from(height - 2.));
+    let at = winit::dpi::PhysicalPosition::new(x, y);
     if let Err(e) = w.set_cursor_position(at) {
         eprintln!("курсор: {e}");
     }
@@ -1721,6 +1728,7 @@ impl App {
             self.args.lang_from_settings();
         }
         self.arcade_bug.screen_changed();
+        self.arcade_announce.screen_changed();
         // Сервер и картинки прежнего режима освобождаем до открытия новых.
         // При входе из меню передаём проигрыватель, чтобы было слышно конец щелчка
         // и плавное затухание музыки, пока загружается партия.
@@ -1740,11 +1748,7 @@ impl App {
         }
         // Связь оборвалась, вход заново: окно планетарного боя идёт само и переходит в новую игру.
         let robot = match (previous.as_mut(), &next) {
-            (Some(Mode::Game(s)), Next::Launch(l))
-                if s.lost.is_some() && matches!(l.what, LaunchKind::Join { .. }) =>
-            {
-                Some(s.game.robot_out())
-            }
+            (Some(Mode::Game(s)), n) if s.lost.is_some() && n.returns() => Some(s.game.robot_out()),
             _ => None,
         };
         let menu_audio = match (previous, &next) {
@@ -1854,7 +1858,12 @@ impl App {
                     Some(lost),
                     None,
                 ) {
-                    Ok(s) => Ok((Mode::Game(Box::new(s)), format!("Multiverse — {}", l.pilot))),
+                    Ok(mut s) => {
+                        if let Some(k) = robot {
+                            s.game.robot_in(k);
+                        }
+                        Ok((Mode::Game(Box::new(s)), format!("Multiverse — {}", l.pilot)))
+                    }
                     Err(e) => menu(Some(format!("Вернуться в партию не удалось: {e:#}"))),
                 }
             }
@@ -2078,6 +2087,17 @@ impl ApplicationHandler for App {
         let Some(gfx) = self.gfx.as_mut() else {
             return;
         };
+        // Кадр растянут на окно: дальше все экраны считают мышь в точках кадра.
+        let ev = match ev {
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            } => WindowEvent::CursorMoved {
+                device_id,
+                position: gfx.window_to_frame(position.x, position.y).into(),
+            },
+            ev => ev,
+        };
         if matches!(ev, WindowEvent::RedrawRequested) {
             self.wake = Some(Instant::now() + gfx.present_period);
         } else if matches!(
@@ -2177,9 +2197,7 @@ impl ApplicationHandler for App {
             // пропадал.
             #[cfg(windows)]
             WindowEvent::MouseInput { .. } if self.cursor_at.is_none() => {
-                self.cursor_at = (gfx.window.as_deref())
-                    .and_then(game::outside_pointer)
-                    .map(|(x, y)| (x as i32, y as i32));
+                self.cursor_at = gfx.pointer().map(|(x, y)| (x as i32, y as i32));
             }
             _ => {}
         }
@@ -2639,7 +2657,7 @@ impl ApplicationHandler for App {
         if let Some(d) = &mut self.display {
             d.sync(gfx, &mut self.args);
             if let Some(w) = &gfx.window {
-                d.tick(w);
+                d.tick(w, gfx.framed());
             }
         }
         if let Some(n) = next
@@ -2731,6 +2749,22 @@ impl Args {
         if self.lang_own {
             self.lang = screens::settings::chosen_lang().unwrap_or_else(|| "Rus".into());
         }
+        if let Some(game) = &self.game {
+            screens::mods::select_language(game, &self.lang);
+        }
+    }
+
+    /// Цикл партии один для прямого входа и «Войти»: без окна заголовка нет.
+    fn game_title(&self) -> Option<String> {
+        if self.headless {
+            return None;
+        }
+        let name = self.name();
+        Some(if self.join.is_some() {
+            format!("Multiverse — {name}")
+        } else {
+            format!("Multiverse — {name}")
+        })
     }
 
     fn name(&self) -> String {
@@ -2904,6 +2938,7 @@ fn main() -> anyhow::Result<()> {
         && let Some(p) = screens::main_menu::profile_dir()
     {
         assets::cache::enable(&p);
+        screens::achievements::profile_retry(false);
     }
     let _ = gfx::GPU_LIMITS.set(args.gpu_limits);
     let _ = gfx::DRIVER.set(
@@ -2922,6 +2957,8 @@ fn main() -> anyhow::Result<()> {
     // Новая версия программы — в фоне; есть — вопрос окном в главном меню.
     if menu {
         selfupdate::startup(selfupdate::servers(screens::settings::server()));
+        // Прерванный первый запуск MatrixNet — доделать до того, как понадобится планетарный бой.
+        matrixnet::prepare::at_start(&dir);
     }
     gfx::prepare();
     display::initial(&mut args);
@@ -2959,35 +2996,33 @@ fn main() -> anyhow::Result<()> {
         selfupdate::relaunch_if_requested();
         return r;
     }
-    if let Some(addr) = args.join.clone() {
-        let l = Launch {
-            what: LaunchKind::Join {
-                addr,
-                ranger: mv_proto::NewRanger::default(),
-            },
-            pilot: args.name(),
-        };
-        let s = start_session(&args, &dir, &l, None)?;
-        let title = format!("Multiverse — {}", l.pilot);
-        return run_window(args, dir, Mode::Game(Box::new(s)), title);
-    }
     let name = args.name();
-    let pending = load_pending(&args, &dir, &name, None)?;
-    screens::settings::party_join();
-    turn_bench::init(&args.server);
-    let net = net::start(args.server.clone(), name.clone());
-    let mut game = make_game(&args, &name, &net, pending);
-    game.server_addr = args.server.clone();
-    let mut s = Session {
-        game,
-        net,
-        host: None,
-        rejoin: None,
-        turn_copies: Default::default(),
-        first_error: None,
-        lost: None,
-        back: None,
-        hub: None,
+    let mut s = if let Some(addr) = args.join.clone() {
+        join_session(
+            &args,
+            &dir,
+            (&addr, &name, mv_proto::NewRanger::default()),
+            None,
+            None,
+        )?
+    } else {
+        let pending = load_pending(&args, &dir, &name, None)?;
+        screens::settings::party_join();
+        turn_bench::init(&args.server);
+        let net = net::start(args.server.clone(), name.clone());
+        let mut game = make_game(&args, &name, &net, pending);
+        game.server_addr = args.server.clone();
+        Session {
+            game,
+            net,
+            host: None,
+            rejoin: None,
+            turn_copies: Default::default(),
+            first_error: None,
+            lost: None,
+            back: None,
+            hub: None,
+        }
     };
     // Прямой вход в партию. Пока ищется адаптер, можно принять мир
     // и запустить фоновое чтение картинок звезды. На сеть не ждём:
@@ -3001,15 +3036,10 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    if args.headless {
-        return run_game_headless(&mut args, &mut s).map(|_| ());
+    match args.game_title() {
+        None => run_game_headless(&mut args, &mut s).map(|_| ()),
+        Some(title) => run_window(args, dir, Mode::Game(Box::new(s)), title),
     }
-    run_window(
-        args,
-        dir,
-        Mode::Game(Box::new(s)),
-        format!("Multiverse — {name}"),
-    )
 }
 
 #[cfg(windows)]

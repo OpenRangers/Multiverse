@@ -143,7 +143,7 @@ pub(crate) fn battle_gear_list(
     s: &Ship,
     x: f64,
     rng: &mut ShipRng,
-) -> Vec<(bool, usize, f64)> {
+) -> Vec<(bool, usize, u32, f64)> {
     let wear = &w.rules.balance.attrition;
     let mut out = Vec::new();
     for (i, it) in s.gear.equipment.iter().enumerate() {
@@ -156,7 +156,7 @@ pub(crate) fn battle_gear_list(
             50..=68 => wear.gun,
             _ => 1.0,
         };
-        out.push((false, i, x * k));
+        out.push((false, i, it.id, x * k));
     }
     for (i, a) in s.gear.artifacts.iter().enumerate() {
         if a.broken || !art_wears(a.kind) {
@@ -169,7 +169,7 @@ pub(crate) fn battle_gear_list(
             10 => wear.full,
             _ => continue,
         };
-        out.push((true, i, x * k));
+        out.push((true, i, a.id, x * k));
     }
     out
 }
@@ -259,17 +259,23 @@ fn item_key(kind: u8) -> Option<&'static str> {
     })
 }
 
-/// Где предмет: снаряжение или артефакт, номер в списке.
+/// Износ одного предмета мог сдвинуть список до обработки следующего.
+pub(crate) fn item_index(list: &[GearItem], i: usize, id: u32) -> Option<usize> {
+    if list.get(i).is_some_and(|x| x.id == id) {
+        Some(i)
+    } else {
+        list.iter().position(|x| x.id == id)
+    }
+}
+
 /// Предмет `id` на месте `i` списка, а если код скрипта сдвинул список — по номеру.
 pub(crate) fn item_at(list: &mut [GearItem], i: usize, id: u32) -> Option<&mut GearItem> {
-    if list.get(i).is_some_and(|x| x.id == id) {
-        return list.get_mut(i);
-    }
-    list.iter_mut().find(|x| x.id == id)
+    let i = item_index(list, i, id)?;
+    list.get_mut(i)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Slot {
+pub(crate) enum Slot {
     Eq(usize),
     Art(usize),
     /// Зонд в списке зондов игрока на орбитах.
@@ -302,7 +308,7 @@ impl World {
         let eq = &s.gear.equipment;
         let worn = |kind: u8| eq.iter().position(|i| i.kind == kind && i.installed);
         let mut rng = ShipRng(s.ai.rng);
-        let mut loss: Vec<(Slot, f64)> = Vec::new();
+        let mut loss: Vec<(Slot, u32, f64)> = Vec::new();
         if moving {
             let k = crate::econ::remap(
                 self.ship_mass(s),
@@ -313,28 +319,28 @@ impl World {
             );
             let (ue, ut) = (rng.unit(), rng.unit());
             if let Some(i) = worn(ENGINE) {
-                loss.push((Slot::Eq(i), ue * wear.engine * k * v));
+                loss.push((Slot::Eq(i), eq[i].id, ue * wear.engine * k * v));
             }
             if let Some(i) = worn(TANK) {
-                loss.push((Slot::Eq(i), ut * wear.tank * v));
+                loss.push((Slot::Eq(i), eq[i].id, ut * wear.tank * v));
             }
         }
         for kind in [RADAR, SCANNER, DEFENSE] {
             if let Some(i) = worn(kind) {
-                loss.push((Slot::Eq(i), rng.unit() * wear.installed * v));
+                loss.push((Slot::Eq(i), eq[i].id, rng.unit() * wear.installed * v));
             }
         }
         let f = rng.real(wear.random_min * v, wear.random_max * v);
         for (i, a) in s.gear.artifacts.iter().enumerate() {
             if art_wears(a.kind) && a.installed && !a.broken {
-                loss.push((Slot::Art(i), f));
+                loss.push((Slot::Art(i), a.id, f));
             }
         }
         let s = self.ships.get_mut(&sid).expect("корабль есть");
         s.ai.rng = rng.0;
         mend_artifacts(&mut s.gear.artifacts);
-        for (slot, x) in loss {
-            self.use_item_wear(sid, slot, x);
+        for (slot, id, x) in loss {
+            self.queued_wear(sid, slot, id, x);
         }
         self.no_power_jump(sid);
     }
@@ -466,12 +472,26 @@ impl World {
         let Some(s) = self.ships.get(&sid) else {
             return;
         };
-        let worn: Vec<usize> = (s.gear.artifacts.iter().enumerate())
+        let worn: Vec<_> = (s.gear.artifacts.iter().enumerate())
             .filter(|(_, a)| art_wears(a.kind) && a.installed && !a.broken)
-            .map(|(i, _)| i)
+            .map(|(i, a)| (i, a.id))
             .collect();
-        for i in worn {
-            self.use_item_wear(sid, Slot::Art(i), x);
+        for (i, id) in worn {
+            self.queued_wear(sid, Slot::Art(i), id, x);
+        }
+    }
+
+    fn queued_wear(&mut self, sid: ShipId, slot: Slot, id: u32, x: f64) {
+        let Some(s) = self.ships.get(&sid) else {
+            return;
+        };
+        let current = match slot {
+            Slot::Eq(i) => item_index(&s.gear.equipment, i, id).map(Slot::Eq),
+            Slot::Art(i) => item_index(&s.gear.artifacts, i, id).map(Slot::Art),
+            Slot::Sat(i) => item_index(&s.ai.satellites, i, id).map(Slot::Sat),
+        };
+        if let Some(slot) = current {
+            self.use_item_wear(sid, slot, x);
         }
     }
 
@@ -513,14 +533,18 @@ impl World {
             x /= 1.0 + wear.tech * f64::from(tech);
         }
         x *= self.item_fragility(it);
-        // П. 6: событие скрипта; код мог убрать или переложить предмет — он ищется заново по номеру.
-        let id = it.id;
+        self.finish_item_use(sid, slot, it.id, x);
+    }
+
+    /// Пункты 6…8: после скрипта ищем предмет заново по номеру и сообщаем игроку о поломке.
+    pub(crate) fn finish_item_use(&mut self, sid: ShipId, slot: Slot, id: u32, x: f64) {
         let x = self
             .wear_event(sid, crate::scripts::events::ON_REDUCE_EQ_USE, id, x)
             .max(0.0);
         let Some(s) = self.ships.get_mut(&sid) else {
             return;
         };
+        let player = s.player.is_some() || s.human;
         let (list, i) = match slot {
             Slot::Eq(i) => (&mut s.gear.equipment, i),
             Slot::Art(i) => (&mut s.gear.artifacts, i),
@@ -536,7 +560,10 @@ impl World {
         it.broken = true;
         it.target = (0, 0);
         // Зонд на орбите не надет. Его поломка также меняет сводку склада, даже без новых открытий.
-        if matches!(slot, Slot::Sat(_)) && player {
+        if !player {
+            return;
+        }
+        if matches!(slot, Slot::Sat(_)) {
             if let Some(pid) = it.satellite.map(|t| t.planet).filter(|&id| id != 0) {
                 let probe = it.clone();
                 if let (Some(text), Some(planet)) = (

@@ -150,16 +150,7 @@ fn fresh_name(name: &str, own: &str, players: &[mv_proto::PlayerInfo], free: &[S
 
 /// Адрес хоста с портом: без порта — [`PORT`].
 pub fn with_port(a: &str) -> String {
-    let a = a.trim();
-    let has_port = a
-        .rsplit_once(':')
-        .is_some_and(|(h, p)| !h.ends_with(':') && p.parse::<u16>().is_ok())
-        && !a.ends_with(']');
-    if has_port || a.is_empty() {
-        a.to_string()
-    } else {
-        format!("{a}:{PORT}")
-    }
+    super::settings::server_addr(a).unwrap_or_default()
 }
 
 /// Строка партии: слева — создатель, справа — сутки и сколько в сети (из скольких рейнджеров).
@@ -215,7 +206,7 @@ pub fn party_settings(p: &HubParty) -> String {
         })
     };
     format!(
-        "Ходы: {turns}.\nКазна: {}. Склад: {}. Звёздные карты: {}.\nИсследование планет: {}. Зонды и находки: {}.\nШтраф за гибель: {}.{capsule}{prison}\nЧат партии: {}. Игроков: до {}.\n\
+        "Ходы: {turns}.\nКазна: {}. Склад: {}. Звёздные карты: {}.\nИсследование планет: {}. Зонды и находки: {}.\nПереход к пиратам: {}. Сюжет пиратов: {}.\nШтраф за гибель: {}.{capsule}{prison}\nЧат партии: {}. Игроков: до {}.\n\
          Планетарные бои: {}{}. Аркадные бои: {}.\nУчастие: планетарные бои - {}, квесты - {}, аркада - {}.\n\
          Ответ в квестах: {}.",
         w(if p.private_treasury {
@@ -242,6 +233,16 @@ pub fn party_settings(p: &HubParty) -> String {
             "MvProbesPersonal"
         } else {
             "MvProbesShared"
+        }),
+        w(if p.private_clan_side {
+            "MvClanSideOwn"
+        } else {
+            "MvClanSideAll"
+        }),
+        w(if p.private_clan_story {
+            "MvClanStoryOwn"
+        } else {
+            "MvClanStoryShared"
         }),
         w(&format!("MvDeath{penalty}")),
         w(if p.chat { "MvYes" } else { "MvNo" }),
@@ -495,6 +496,8 @@ pub struct PartyLobby {
     editing: bool,
     /// Имя рейнджера для входа.
     name: String,
+    /// Выбранная при начале входа партия. Поздний список не меняет адресата пароля.
+    entering: Option<(u32, String)>,
     /// Вход: адрес, имя, связь.
     probe: Option<(String, String, crate::net::Net)>,
     pilots: Option<Pilots>,
@@ -512,7 +515,7 @@ pub struct PartyLobby {
     show: Option<u32>,
     checking: bool,
     out: Option<Out>,
-    last_click: Option<(usize, Instant)>,
+    last_click: Option<(u32, Instant)>,
     fetched: Instant,
 }
 
@@ -621,6 +624,7 @@ impl PartyLobby {
             update: update_card(selfupdate::state()),
             addr,
             name,
+            entering: None,
             probe: None,
             pilots: None,
             fail: None,
@@ -771,11 +775,22 @@ impl PartyLobby {
 
     /// Строки, кнопки и карточка — по состоянию.
     fn refresh(&mut self, form: &mut Form, res: &Res) {
+        if self.probe.is_none() && self.pass.is_none() && self.pilots.is_none() {
+            self.entering = None;
+        }
+        if self.last_click.is_some_and(|(id, _)| {
+            self.selected().is_none_or(|(_, room)| room.id != id)
+                || self.probe.is_some()
+                || self.pass.is_some()
+                || self.pilots.is_some()
+        }) {
+            self.last_click = None;
+        }
         self.rows = if let Some(p) = &self.pilots {
             (0..=p.names.len()).map(Row::Pilot).collect()
         } else if let Some(p) = &self.pass {
-            let title = match self.selected() {
-                Some((_, r)) => format!("Партия: {}", r.title),
+            let title = match &self.entering {
+                Some((_, title)) => format!("Партия: {title}"),
                 None => format!("Хост: {}", p.addr),
             };
             vec![Row::Note(title), Row::Pass]
@@ -865,7 +880,11 @@ impl PartyLobby {
 
     /// Текст карточки справа.
     fn card(&self) -> String {
-        if let Some(text) = &self.update {
+        if let Some(text) = &self.update
+            && !self.pilots.as_ref().is_some_and(|p| p.sure)
+            && self.pass.is_none()
+            && self.fail.is_none()
+        {
             return text.clone();
         }
         if let Some(p) = &self.pilots {
@@ -891,15 +910,15 @@ impl PartyLobby {
         }
         let mut s = String::new();
         if let Some((addr, _, _)) = &self.probe {
-            let what = match self.selected() {
-                Some((_, r)) if self.hub.is_some() => format!("к партии \"{}\"", r.title),
+            let what = match &self.entering {
+                Some((_, title)) => format!("к партии \"{title}\""),
                 _ => format!("к {addr}"),
             };
             return format!("Подключение {what}...\n\nEsc - отменить вход.");
         }
         if let Some(p) = &self.pass {
-            let what = match self.selected() {
-                Some((_, r)) => format!("\"{}\"", r.title),
+            let what = match &self.entering {
+                Some((_, title)) => format!("\"{title}\""),
                 None => p.addr.clone(),
             };
             if p.wrong {
@@ -1027,8 +1046,9 @@ impl PartyLobby {
                 ),
                 Row::Pass => (
                     format!(
-                        "Пароль партии: {}_",
-                        self.pass.as_ref().map_or("", |p| p.text.as_str())
+                        "Пароль партии: {}{}",
+                        self.pass.as_ref().map_or("", |p| p.text.as_str()),
+                        if self.chat.focus { "" } else { "_" }
                     ),
                     String::new(),
                     COLOR,
@@ -1166,15 +1186,40 @@ impl PartyLobby {
         self.fail = None;
         let name = self.name.trim().to_string();
         let net = crate::net::start_probe(addr.clone(), name.clone());
-        self.probe = Some((addr, name, net));
+        self.begin_probe(addr, name, net);
         self.refresh(form, res);
+    }
+
+    fn begin_probe(&mut self, addr: String, name: String, net: crate::net::Net) {
+        if self.entering.is_none() {
+            self.entering = self.selected().map(|(_, r)| (r.id, r.title.clone()));
+        }
+        self.probe = Some((addr, name, net));
+    }
+
+    /// Успешный ответ списка может прийти и до, и после запроса пароля.
+    fn check_entry(&mut self) {
+        let (Some((id, title)), Some(h)) = (&self.entering, &mut self.hub) else {
+            return;
+        };
+        if let Some(i) = h.rooms.iter().position(|r| r.id == *id) {
+            h.pick(i);
+            return;
+        }
+        self.fail = Some(format!("партия «{title}» закрылась. Вход отменён."));
+        self.entering = None;
+        self.probe = None;
+        self.pass = None;
+        self.pilots = None;
+        self.last_click = None;
     }
 
     /// Хост `addr` просит пароль: своя партия — сразу с паролем из настроек, иначе спросить игрока.
     fn need_password(&mut self, addr: &str, wrong: bool) -> bool {
         let own = self
-            .selected()
-            .is_some_and(|(_, r)| r.title.trim() == self.name.trim());
+            .entering
+            .as_ref()
+            .is_some_and(|(_, title)| title.trim() == self.name.trim());
         let mine = crate::screens::settings::party_password();
         if !wrong && own && !mine.is_empty() {
             crate::net::remember_password(addr, &mine);
@@ -1220,6 +1265,9 @@ impl PartyLobby {
                     }
                     None => self.fail = Some("партия уже закрылась".into()),
                 }
+            }
+            if self.hub_err.is_none() {
+                self.check_entry();
             }
         }
         dirty |= self.load_tick();
@@ -1313,6 +1361,8 @@ impl PartyLobby {
                 if self.need_password(&addr, wrong) {
                     let net = crate::net::start_probe(addr.clone(), name.clone());
                     self.probe = Some((addr, name, net));
+                } else {
+                    self.chat.blur(form);
                 }
                 dirty = true;
             } else if fail.is_some() || out.is_some() || self.pilots.is_some() {
@@ -1355,9 +1405,30 @@ impl PartyLobby {
         }
     }
 
+    fn click_party(&mut self, i: usize, now: Instant) -> bool {
+        let Some(h) = self.hub.as_mut() else {
+            return false;
+        };
+        let Some(id) = h.rooms.get(i).map(|r| r.id) else {
+            return false;
+        };
+        h.pick(i);
+        self.fail = None;
+        let double = self.last_click.is_some_and(|(prev, at)| {
+            prev == id && now.duration_since(at) < Duration::from_millis(DOUBLE_MS)
+        });
+        self.last_click = (!double).then_some((id, now));
+        double
+    }
+
     /// Нажатие (форма уже знает о нём): строка — сразу; двойной щелчок по партии — вход.
     pub fn mouse_down(&mut self, form: &mut Form, res: &mut Res) {
-        if self.chat.mouse_down(form) {
+        let focused = self.chat.focus;
+        let chat = self.chat.mouse_down(form);
+        if self.pass.is_some() && focused != self.chat.focus {
+            self.refresh(form, res);
+        }
+        if chat {
             return;
         }
         if self.lq.mouse_down(form) {
@@ -1380,16 +1451,7 @@ impl PartyLobby {
         }
         match row {
             Row::Party(i) => {
-                let double = self
-                    .last_click
-                    .is_some_and(|(k, t)| k == i && t.elapsed() < Duration::from_millis(DOUBLE_MS));
-                if let Some(h) = self.hub.as_mut() {
-                    h.pick(i);
-                }
-                self.fail = None;
-                self.last_click = Some((i, Instant::now()));
-                if double {
-                    self.last_click = None;
+                if self.click_party(i, Instant::now()) {
                     self.join(form, res);
                     return;
                 }
@@ -1471,6 +1533,9 @@ impl PartyLobby {
         ctrl: bool,
     ) -> Option<Out> {
         if self.chat.key(form, code, text, ctrl) {
+            if self.pass.is_some() && !self.chat.focus {
+                self.refresh(form, res);
+            }
             return None;
         }
         if let Some(p) = &mut self.pilots {

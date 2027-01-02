@@ -125,10 +125,10 @@ const ILLEGAL: [(usize, i32, &[u8]); 11] = [
 ];
 
 /// Закупочная часть продажи `n` штук: `min(n, куплено)` штук по средней цене покупки.
-fn bought_part(c: &crate::model::CargoSlot, n: u32) -> (u32, i64) {
+pub(crate) fn bought_part(c: &crate::model::CargoSlot, n: u32) -> (u32, i64) {
     let m = n.min(c.bought);
-    let avg = f64::from(c.paid) / f64::from(c.bought.max(1));
-    (m, (avg * f64::from(m)).round_ties_even() as i64)
+    let unit = (f64::from(c.paid) / f64::from(c.bought.max(1))).round_ties_even();
+    (m, unit as i64 * i64::from(m))
 }
 
 /// Законна ли торговля товаром `k` на планете для корабля `s`: у больного еда и
@@ -481,9 +481,7 @@ impl World {
         let part = bought_part(&self.ships[&sid].ai.cargo[k], count);
         let s = self.ship_mut(source)?;
         let c = &mut s.ai.cargo[k];
-        let left = have - count;
-        c.cost = (f64::from(c.cost) * f64::from(left) / f64::from(have)).round_ties_even() as i32;
-        c.count = left;
+        crate::death::take_cargo(c, count);
         s.gear.cargo = s.gear.cargo.saturating_sub(count);
         // Событие 48 уже видит проданный товар вычтенным из трюма.
         let illegal = self.illegal_deal(sid, at, k, gain, (count, Some(part)));
@@ -849,7 +847,7 @@ impl World {
         if noted_space(s) < it.size {
             return Err(Reject::NoSpace);
         }
-        let it = self.take_from_shop(at, idx, false)?;
+        let it = self.take_from_shop(at, idx)?;
         let bought = it.id;
         self.trade_event(true, &it, price, Some(at.place()));
         let s = self.ship_mut(sid)?;
@@ -873,6 +871,14 @@ impl World {
         let it = shop.iter().find(|i| i.id == id && i.kind == HULL)?;
         let price = buy_price_with(&self.rules.balance.factors, it);
         Some(price > i64::from(self.ships.get(&sid)?.ai.money))
+    }
+
+    /// Цена предмета `id` в магазине игрока сейчас, без зачёта корпуса; нет предмета — `None`.
+    pub fn shop_price(&self, player: PlayerId, id: u32) -> Option<i64> {
+        let sid = self.players.get(&player)?.ship;
+        let shop = self.shop_list(self.shop_place(sid).ok()?);
+        let it = shop.iter().find(|i| i.id == id)?;
+        Some(buy_price_with(&self.rules.balance.factors, it))
     }
 
     /// Окно о корпусе, купленном на склад, закрыто — любая следующая команда игрока (клиент шлёт её с ответом окна), самое
@@ -902,8 +908,9 @@ impl World {
         );
     }
 
-    /// Предмет `idx` магазина места `at` — покупателю: надетый (`on`) или нет, без цели.
-    fn take_from_shop(&mut self, at: GoodsAt, idx: usize, on: bool) -> Result<GearItem, Reject> {
+    /// Предмет `idx` магазина места `at` — покупателю: не надетый, без цели. Отметка «надет» корпуса прежняя: 1 — у
+    /// снятого и проданного игроком.
+    fn take_from_shop(&mut self, at: GoodsAt, idx: usize) -> Result<GearItem, Reject> {
         let shop = match at {
             GoodsAt::Planet(p) => &mut self.planets.get_mut(&p).ok_or(Reject::NoItem)?.shop,
             GoodsAt::Station(st) => &mut self.shop_station_mut(st).ok_or(Reject::NoItem)?.shop,
@@ -912,7 +919,7 @@ impl World {
             return Err(Reject::NoItem);
         }
         let mut it = shop.remove(idx);
-        it.installed = on;
+        it.installed &= it.kind == HULL;
         it.target = (0, 0);
         Ok(it)
     }
@@ -926,12 +933,12 @@ impl World {
         let money = i64::from(s.ai.money);
         if price <= money {
             let (place_kind, place) = at.place();
-            let item = self.take_from_shop(at, idx, false)?;
+            let item = self.take_from_shop(at, idx)?;
             let bought = item.id;
             self.trade_event(true, &item, price, Some(at.place()));
             add_money(&mut self.ship_mut(sid)?.ai.money, -price);
             // Корпус без обмена — на склад: 35, а 43 с местом — после окна о покупке.
-            self.store(
+            self.store_hull(
                 sid,
                 crate::shipcmd::Place {
                     kind: place_kind,
@@ -976,8 +983,8 @@ impl World {
         } else {
             idx
         };
-        // Отметка «надет» у товара магазина 0 и такой остаётся; ячейка — 0.
-        let mut new = self.take_from_shop(at, idx, false)?;
+        // Отметка «надет» у товара магазина обычно 0 и такой остаётся; ячейка — 0.
+        let mut new = self.take_from_shop(at, idx)?;
         new.cell = 0;
         self.trade_event(true, &new, full, Some(at.place()));
         self.trade_event(false, &old_item, back, Some(at.place()));
@@ -1294,10 +1301,10 @@ impl World {
         }
         let need = self.repair_nodes(it);
         let have = self.service_nodes(sid, place);
-        if i64::from(need) > have {
+        if need > have {
             // «Требуется ещё <NeedNode>» — недостача (`FormShip.RepairMsgNeedNode`).
-            let short = (i64::from(need) - have).clamp(0, i64::from(u16::MAX));
-            return Err(Reject::NeedNodes(short as u16));
+            let short = need.saturating_sub(have);
+            return Err(Reject::NeedNodes(short));
         }
         if need > 0 && !nodes {
             return Err(Reject::AskNodes(need, id));
@@ -1307,7 +1314,7 @@ impl World {
         let it = &mut s.gear.equipment[idx];
         it.condition = 100.0;
         it.broken = false;
-        self.spend_service_nodes(sid, place, i64::from(need));
+        self.spend_service_nodes(sid, place, need);
         self.wear_from_hand(sid, id);
         Ok(())
     }

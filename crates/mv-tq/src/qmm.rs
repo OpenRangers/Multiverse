@@ -70,10 +70,10 @@ pub struct Param {
 
 impl Param {
     /// Некритичные границы.
-    pub fn safe_bounds(&self) -> (i32, i32) {
+    pub fn safe_bounds(&self) -> (i64, i64) {
         let c = !matches!(self.crit, Crit::None | Crit::Win);
-        let lo = self.min + i32::from(c && self.crit_on_min);
-        let hi = self.max - i32::from(c && !self.crit_on_min);
+        let lo = i64::from(self.min) + i64::from(c && self.crit_on_min);
+        let hi = i64::from(self.max) - i64::from(c && !self.crit_on_min);
         (lo, hi)
     }
 }
@@ -102,7 +102,7 @@ impl ValueList {
         }
         let hit = self.values.iter().any(|&x| {
             if multiple {
-                x != 0 && v % x == 0
+                x != 0 && i64::from(v) % i64::from(x) == 0
             } else {
                 v == x
             }
@@ -627,8 +627,8 @@ impl Quest {
                     return false;
                 }
                 let (lo, hi) = params[c.param - 1].safe_bounds();
-                let open = c.min <= lo
-                    && c.max >= hi
+                let open = i64::from(c.min) <= lo
+                    && i64::from(c.max) >= hi
                     && c.values.values.is_empty()
                     && c.multiples.values.is_empty();
                 !(noop(c) && open)

@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 mod array;
-pub(crate) use array::keep_links;
 pub use array::{Array, Items};
+pub(crate) use array::{keep_links, named_mut};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Value {
@@ -220,10 +220,14 @@ pub fn float_text(x: f64) -> String {
 /// Дробное → целое: младшие 32 бита после перевода в знаковое 64-битное число.
 /// При переполнении и для NaN игра получает i64::MIN, у которого они нулевые.
 pub(crate) fn float_int(x: f64) -> i32 {
+    float_int64(x) as i32
+}
+
+pub(crate) fn float_int64(x: f64) -> i64 {
     if x.abs() < -(i64::MIN as f64) {
-        x as i64 as i32
+        x as i64
     } else {
-        0
+        i64::MIN
     }
 }
 
@@ -256,7 +260,7 @@ impl Value {
         }
     }
 
-    /// Истинно: число и ссылка — не ноль, строка — непустая
+    /// Логическое преобразование для действий: число и ссылка — не ноль, строка — непустая
     /// (`'0'` тоже истина), массив — непустой; пусто, вид, библиотека — ложь.
     pub fn truthy(&self) -> bool {
         match self {

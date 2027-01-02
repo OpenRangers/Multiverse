@@ -65,7 +65,10 @@ pub fn new_game_created(
         data,
         shop,
         race: party.race,
-        rules: Rules::from_party(&party.rules),
+        rules: Rules {
+            tech_difficulty: party.difficulty[4],
+            ..Rules::from_party(&party.rules)
+        },
         stock: goods.map(|b| b.stock),
     };
     let sys = stage2a(&inp, &lay);

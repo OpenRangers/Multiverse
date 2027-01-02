@@ -487,10 +487,12 @@ impl ShopGrid {
             return false;
         }
         for c in &mut self.cells {
-            if c.item
-                .as_ref()
-                .is_some_and(|i| !v.items.iter().any(|n| n.id == i.id))
+            // Предмет тот же, а цену скрипт мог сменить: вопрос о покупке и подсказка — по нынешним данным.
+            if let Some(i) = &mut c.item
+                && let Some(n) = v.items.iter().find(|n| n.id == i.id)
             {
+                i.clone_from(n);
+            } else if c.item.is_some() {
                 c.item = None;
                 f.clear_added_of(c.panel);
                 c.plate = None;
@@ -691,6 +693,14 @@ impl ShopGrid {
         self.cells
             .iter()
             .position(|c| c.item.is_some() && f.nodes[c.panel].clip.has(x, y))
+    }
+
+    pub(super) fn item_under(&self, f: &Form) -> Option<u32> {
+        self.cells.get(self.under(f)?)?.item.as_ref().map(|i| i.id)
+    }
+
+    pub(super) fn scrolling(&self) -> bool {
+        self.scroll != self.target
     }
 
     /// Мышь сдвинулась: плашка под мышью — `2SlotA`, карточка предмета под мышью.
@@ -951,7 +961,7 @@ fn fill_card_in(
 ) -> (&'static str, i32, i32) {
     f.shown_card = Some(Box::new(it.clone()));
     {
-        let hull = it.kind == HULL && !space;
+        let hull = it.kind == HULL && !space && !at.found;
         let k = if space {
             &CARD_SPACE
         } else if hull {

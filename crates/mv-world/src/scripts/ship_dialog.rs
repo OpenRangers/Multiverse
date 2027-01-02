@@ -262,6 +262,8 @@ impl World {
             }
             // Код окна — у того, кому вызов принят.
             let old = self.script_speaker.replace(me);
+            // Новый вход в разговор: прежние правила `AddDialogBlock` сняты.
+            self.blocks_clear(me);
             let Some(c) = self.dialog_again(c) else {
                 self.script_speaker = old;
                 continue;

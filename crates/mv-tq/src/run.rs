@@ -572,10 +572,10 @@ impl Game {
                 return Some(ev[last].clone());
             }
         }
-        (1..=n)
-            .map(|k| (last + k) % n)
-            .find(|&i| !ev[i].text.is_empty())
-            .map(|i| ev[i].clone())
+        // Непустое по кругу начиная с `i + 2`; непустых нет — само `i + 2`: картинка и звук у события без текста есть.
+        let round = |k: usize| (last + 2 + k) % n;
+        let i = (0..n).map(round).find(|&i| !ev[i].text.is_empty());
+        Some(ev[i.unwrap_or(round(0))].clone())
     }
 
     /// Переход доступен: условие (итог 0 без ошибки — нет) и ограничения.
@@ -592,7 +592,7 @@ impl Game {
             }
             let v = self.values[c.param - 1];
             let (lo, hi) = p.safe_bounds();
-            !((hi > c.max && v > c.max) || (lo < c.min && v < c.min))
+            !((hi > i64::from(c.max) && v > c.max) || (lo < i64::from(c.min) && v < c.min))
                 && c.values.passes(v, false)
                 && c.multiples.passes(v, true)
         })

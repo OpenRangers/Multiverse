@@ -684,19 +684,38 @@ impl Live {
             return true;
         }
         self.keep_hull(w, ship);
+        let battle_hp = self.player_hp(p);
         let Some(h) = self.hull_in.get_mut(&p).filter(|h| h.day == w.day) else {
             return false;
         };
         if h.id != id {
-            (h.id, h.start) = (id, now);
+            *h = HullIn {
+                id,
+                start: now,
+                world: battle_hp,
+                drift: 0,
+                day: w.day,
+            };
         }
         w.arcade_hull_back(ship, h.world);
         false
     }
 
+    /// Служебное событие не меняет удержания клиента и не повторяет разовые действия.
+    fn held_input(&self, p: PlayerId) -> ArcadeInput {
+        let input = self
+            .queued
+            .get(&p)
+            .and_then(|q| q.first())
+            .filter(|(tick, _)| *tick == self.step)
+            .map(|(_, i)| i)
+            .or_else(|| self.last.get(&p));
+        merge(input.copied().unwrap_or_default(), &[])
+    }
+
     /// Корпус участника `p` разбит на экране корабля: корабль гибнет в ближайшем такте, у всех копий боя в одном.
     pub(crate) fn wreck(&mut self, p: PlayerId) {
-        let last = merge(self.last.get(&p).copied().unwrap_or_default(), &[]);
+        let last = self.held_input(p);
         let input = ArcadeInput { quit: true, ..last };
         self.push(p, self.step, input);
     }
@@ -771,10 +790,24 @@ impl Live {
             let who = ship(self.start.participants.get(slot)?)?;
             Some((who, heap_item(heap)))
         };
-        let lies = |(i, (p, it)): (usize, &(PlayerId, mv_world::GearItem))| {
-            let gone = self.given.contains(&(heaps + i));
-            (!gone).then(|| Some((ship(p)?, it.clone()))).flatten()
-        };
+        let mut taken: Vec<_> = self.given.iter().filter_map(taken).collect();
+        let mut thrown = Vec::new();
+        for (i, (owner, item)) in self.thrown.iter().enumerate() {
+            let Some(from) = ship(owner) else { continue };
+            let index = heaps + i;
+            if !self.given.contains(&index) {
+                thrown.push((from, item.clone()));
+            } else if item.kind <= 7
+                && let Some(slot) = self.battle.field.pickups.get(index).and_then(|p| p.taken)
+                && let Some(to) = self.start.participants.get(slot).and_then(ship)
+                && from != to
+            {
+                // Поднятый напарником товар уже смешан с его грузом. Откатываем обе стороны
+                // передачи, даже если товар выбрасывали и подбирали несколько раз.
+                thrown.push((from, item.clone()));
+                taken.push((to, item.clone()));
+            }
+        }
         // Корпус до боя — со всем, что случилось с ним в мире за бой.
         let hull = |&(who, id, hp): &(mv_world::ShipId, u32, i32)| {
             let now = (w.arcade_hull(who)).filter(|now| now.0 == id);
@@ -785,8 +818,8 @@ impl Live {
             (who, id, hp)
         };
         mv_world::autosave::ArenaHolds {
-            taken: self.given.iter().filter_map(taken).collect(),
-            thrown: self.thrown.iter().enumerate().filter_map(lies).collect(),
+            taken,
+            thrown,
             hulls: self.hulls.iter().map(hull).collect(),
         }
     }
@@ -885,7 +918,7 @@ impl Live {
 
     /// Экран корабля закрыт: орудия `arms` — вводом владельца к следующему такту (у всех копий боя одинаково).
     pub fn rearm(&mut self, owner: PlayerId, arms: ArcadeArms) {
-        let last = merge(self.last.get(&owner).copied().unwrap_or_default(), &[]);
+        let last = self.held_input(owner);
         self.push(
             owner,
             self.step,
@@ -898,7 +931,7 @@ impl Live {
 
     /// Чит-код хозяина `p` или сменившийся режим партии — его вводом к следующему такту.
     pub fn cheat(&mut self, p: PlayerId, cheat: ArcadeCheat) {
-        let last = merge(self.last.get(&p).copied().unwrap_or_default(), &[]);
+        let last = self.held_input(p);
         self.push(
             p,
             self.step,
@@ -931,9 +964,13 @@ impl Live {
     }
 
     /// Разговор Келлера кончился: итог — вводом владельца к следующему такту (у всех копий боя одинаково).
-    pub fn keller_resume(&mut self, kill: bool, leave: bool) {
+    pub fn keller_resume(&mut self, w: &World, kill: bool, leave: bool) {
         let owner = self.start.owner;
-        let last = self.last.get(&owner).copied().unwrap_or_default();
+        let last = self.held_input(owner);
+        if let Some(player) = w.players.get(&owner) {
+            let hold = w.arcade_hold(player.ship);
+            self.rearm(owner, ArcadeArms::only_hold([hold.free, hold.hook]));
+        }
         self.push(
             owner,
             self.step,
@@ -957,11 +994,15 @@ impl Live {
             q.retain_mut(|(_, input)| {
                 *input = ArcadeInput {
                     rearm: input.rearm,
+                    quit: input.quit,
                     keller: input.keller,
                     cheat: input.cheat,
                     ..Default::default()
                 };
-                input.rearm.is_some() || input.keller.is_some() || input.cheat.is_some()
+                input.quit
+                    || input.rearm.is_some()
+                    || input.keller.is_some()
+                    || input.cheat.is_some()
             });
         }
         if p == self.start.owner && self.battle.paused {
@@ -1038,9 +1079,10 @@ impl Live {
                 self.died.push(k);
             }
         }
-        // Выход через зону после победы — у того, кто заканчивает бой; у владельца его проверяет сам бой.
+        // Выход через зону после победы — у того, кто заканчивает бой; участник один — его проверяет сам бой.
+        // Корабль отключившегося хозяина в зону заносит и без него.
         if self.won()
-            && let Some(p) = self.leader().filter(|&p| p != self.start.owner)
+            && let Some(p) = self.leader()
             && self.ship_of(p).is_some_and(|s| self.battle.in_exit(s))
         {
             self.left = true;

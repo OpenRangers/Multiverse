@@ -57,7 +57,7 @@ impl Host<'_> {
     }
 
     /// `ShipInScript(к[, флаг])`: 1, если корабль привязан к любому скрипту или (флага нет или он не 0) у него
-    /// абсолютный приказ; иначе 0.
+    /// абсолютный приказ; иначе 0. Гость партии — как её хозяин ([`World::party_guest`]).
     fn ship_in_script(&mut self, a: &[Value]) -> Res {
         let Some(v) = a.first() else {
             return Err(few("ShipInScript"));
@@ -65,13 +65,11 @@ impl Host<'_> {
         let Some(sid) = Self::obj(v, REF_SHIP).filter(|id| self.w.ships.contains_key(id)) else {
             return Ok(Value::Int(0));
         };
-        let bound = self
-            .w
-            .ai
-            .scripts
-            .scripts
-            .iter()
-            .any(|r| r.ships.iter().any(|x| x.ship == sid));
+        let in_group = |id: ShipId| {
+            let scripts = &self.w.ai.scripts.scripts;
+            scripts.iter().any(|r| r.ships.iter().any(|x| x.ship == id))
+        };
+        let bound = in_group(sid) || self.w.party_guest(sid).is_some_and(in_group);
         let abs = a.get(1).is_none_or(Value::truthy) && self.w.ships[&sid].ai.script_absolute != 0;
         Ok(Value::Int(i32::from(bound || abs)))
     }
@@ -96,8 +94,10 @@ impl Host<'_> {
             .then(|| point(self.w, from).zip(point(self.w, to)))
             .flatten()
             .map(|(a, b)| crate::missile::bearing(a, b));
-        // Точка приказа — вылет из своей звезды, как у любого прыжка: в гипере она не нужна, но в сейве есть.
-        let (x, y) = (self.w.departure_point(&self.w.ships[&sid], to)).unwrap_or_default();
+        // Точка приказа — вылет, как у любого прыжка, но от звезды «откуда», а не от той, где корабль стоял: в гипере она
+        // не нужна, но в сейве есть.
+        let seed = self.w.ships[&sid].seed;
+        let (x, y) = self.w.departure_from(from, seed, to).unwrap_or_default();
         let pos = self.w.next_list_pos;
         self.w.next_list_pos += 1;
         let s = self.w.ships.get_mut(&sid).expect("проверено");
@@ -113,7 +113,7 @@ impl Host<'_> {
         if s.ai.last_planet == 0 {
             s.ai.last_planet = s.ai.home;
         }
-        // `звезда` = `откуда` — приказ прежний, меняется только состояние; без скорости — «нет приказа».
+        // `звезда` = `откуда` — приказ прежний, меняется только состояние; без скорости — «нет приказа», точка прежняя.
         if from != to {
             let jump = s.speed > 0.0;
             s.order = if jump {
@@ -125,7 +125,11 @@ impl Host<'_> {
                     ..Order::none()
                 }
             } else {
-                Order::none()
+                Order {
+                    x: s.order.x,
+                    y: s.order.y,
+                    ..Order::none()
+                }
             };
             s.ai.absolute = jump;
         }

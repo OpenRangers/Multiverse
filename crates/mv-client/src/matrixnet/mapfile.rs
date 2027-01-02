@@ -101,7 +101,7 @@ fn walk(
     let mut pos = 4usize;
     for _ in 0..reccnt {
         if pos >= d.len() {
-            break;
+            return None;
         }
         let (rname, p) = wstr(d, pos);
         let rname = rname.to_lowercase();
@@ -113,7 +113,7 @@ fn walk(
         }
         for _ in 0..icnt {
             if pos + 8 > d.len() {
-                break;
+                return None;
             }
             let (iname, p) = wstr(d, pos);
             let iname = iname.to_lowercase();
@@ -177,7 +177,7 @@ fn databuf(b: &[u8]) -> Vec<i32> {
     }
     for i in 0..acnt {
         let Some((disp, cnt)) = databuf_arr(b, atd, i) else {
-            break;
+            return Vec::new();
         };
         // Массивы могут ссылаться на один и тот же участок таблицы.
         if cnt > b.len() / ets - res.len() {
@@ -186,7 +186,7 @@ fn databuf(b: &[u8]) -> Vec<i32> {
         for j in 0..cnt {
             let o = disp + j * ets;
             if o + ets > b.len() {
-                break;
+                return Vec::new();
             }
             res.push(match ets {
                 1 => i32::from(b[o]),
@@ -210,7 +210,7 @@ fn strings(b: &[u8]) -> Vec<String> {
     let mut left = b.len() / ets;
     for i in 0..acnt {
         let Some((disp, cnt)) = databuf_arr(b, atd, i) else {
-            break;
+            return Vec::new();
         };
         if cnt > left || disp + cnt * 2 > b.len() {
             return Vec::new();
@@ -554,8 +554,53 @@ pub fn sets(d: &[u8]) -> (Vec<String>, Option<String>) {
     (res, None)
 }
 
+/// При установке обходим все записи, даже если стороны уже удалось прочитать.
+/// Проверяем границы массивов, в том числе у столбца данных встроенных файлов.
+fn complete(d: &[u8], set: bool) -> bool {
+    let Some(body) = body(d) else {
+        return false;
+    };
+    let mut valid = true;
+    let mut names = None;
+    let mut data = None;
+    let result = walk(&body, |r, i, get| {
+        valid = (|| {
+            let b = get()?;
+            let (atd, n, size) = databuf_head(&b)?;
+            if size == 0 || atd.checked_add(n.checked_mul(12)?)? > b.len() {
+                return None;
+            }
+            for k in 0..n {
+                let (start, len) = databuf_arr(&b, atd, k)?;
+                if start.checked_add(len.checked_mul(size)?)? > b.len()
+                    || (set && r == "flpack" && i == "data" && len == 0)
+                {
+                    return None;
+                }
+            }
+            match (r, i) {
+                ("flpack", "name") if size == 2 => names = Some(n),
+                ("flpack", "data") if size == 1 => data = Some(n),
+                ("flpack", "name" | "data") => return None,
+                _ => {}
+            }
+            Some(())
+        })()
+        .is_some();
+        !valid
+    });
+    result.is_some() && valid && names == data
+}
+
+pub fn map_sane(d: &[u8]) -> bool {
+    complete(d, false) && sides_from(d).is_some_and(|(s, _)| s.len() >= 2)
+}
+
 /// Файл набора моделей (`SetSane`): пак только из `models/*.vo`, `*.png`, `*.skel`.
 pub fn set_sane(d: &[u8]) -> bool {
+    if !complete(d, true) {
+        return false;
+    }
     let Some((list, _)) = pack_table(d) else {
         return false;
     };

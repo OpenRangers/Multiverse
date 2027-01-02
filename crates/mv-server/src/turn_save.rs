@@ -7,7 +7,12 @@
 use super::{
     AUTOSAVE, ConnId, Party, PlayerId, SaveFail, TURNSAVE, World, savegame, transport::Outbox,
 };
-use std::{path::Path, sync::Arc, thread::JoinHandle, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+    thread::JoinHandle,
+    time::Duration,
+};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -110,21 +115,47 @@ impl AutoFile {
 }
 
 /// Одно сохранение у одного подключения: когда ушло и есть ли на сервере новее (придержанное).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Pushed {
     at: Option<Instant>,
     held: bool,
+    /// Подтверждение из потока рассылки. Пока его нет, выход тоже подбирает этот файл.
+    sent: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Жив, пока файл читают, сжимают и ставят в очереди.
+    work: Weak<()>,
 }
 
 impl Pushed {
+    /// Файл ещё готовится: большое сохранение на занятом сервере сжимается дольше секунды, и второй такой же поток лишь
+    /// отодвинул бы его.
+    fn going(&self) -> bool {
+        self.work.strong_count() > 0
+    }
+
+    fn pending(&self) -> bool {
+        self.sent
+            .as_ref()
+            .is_some_and(|s| !s.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn held(&self) -> bool {
+        self.held || self.pending()
+    }
+
     /// Когда можно отдать следующее; ещё ничего не уходило — сразу.
     fn due(&self) -> Option<Instant> {
-        self.at.map(|t| t + PUSH_EVERY)
+        self.at.map(|t| {
+            t + if self.pending() {
+                Duration::from_secs(1)
+            } else {
+                PUSH_EVERY
+            }
+        })
     }
 }
 
 /// Что из сохранений без окна ушло подключению.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct AutoPush([Pushed; 2]);
 
 /// Сохранения без окна, которые не записались: пишут фоновые потоки, забирает
@@ -185,14 +216,45 @@ impl Drop for Pending {
     }
 }
 
-pub(super) fn send_file(path: &Path, stem: &str, targets: &[Outbox]) {
-    if targets.is_empty() {
-        return;
+#[derive(Default)]
+pub(super) struct Batch {
+    targets: Vec<Outbox>,
+    sent: Arc<std::sync::atomic::AtomicBool>,
+    work: Arc<()>,
+}
+
+impl Batch {
+    fn add(&mut self, c: &mut super::Conn, file: AutoFile, now: Instant) {
+        c.auto_push.0[file as usize] = Pushed {
+            at: Some(now),
+            held: false,
+            sent: Some(self.sent.clone()),
+            work: Arc::downgrade(&self.work),
+        };
+        self.targets.push(c.tx.clone());
     }
-    match std::fs::read(path) {
-        Ok(raw) => send_raw(&raw, stem, targets),
-        Err(e) => warn!("сохранение игрокам: {}: {e}", path.display()),
+
+    pub(super) fn send(self, path: &Path, stem: &str) {
+        if self.targets.is_empty() {
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(raw) => self.queue(&raw, stem),
+            Err(e) => warn!("сохранение игрокам: {}: {e}", path.display()),
+        }
     }
+
+    fn queue(self, raw: &[u8], stem: &str) {
+        send_raw(raw, stem, &self.targets);
+        self.sent.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(super) fn send_file(path: &Path, stem: &str, targets: &[Outbox]) -> std::io::Result<()> {
+    if !targets.is_empty() {
+        send_raw(&std::fs::read(path)?, stem, targets);
+    }
+    Ok(())
 }
 
 /// Сжать сохранение `raw` и отдать его подключениям `targets`.
@@ -244,18 +306,17 @@ impl Party {
 
     /// Кому сейчас уходит только что записанное сохранение без окна: игрокам хаба, у кого срок прошёл. Остальным оно
     /// придержано — отдаст [`Self::push_held`].
-    pub(super) fn auto_targets(&mut self, file: AutoFile) -> Vec<Outbox> {
+    pub(super) fn auto_targets(&mut self, file: AutoFile) -> Batch {
         if self.hub.is_none() {
-            return Vec::new();
+            return Batch::default();
         }
         let now = Instant::now();
-        let mut out = Vec::new();
+        let mut out = Batch::default();
         for c in self.conns.values_mut().filter(|c| c.player.is_some()) {
             let p = &mut c.auto_push.0[file as usize];
-            p.held = p.due().is_some_and(|t| t > now);
+            p.held = p.going() || p.due().is_some_and(|t| t > now);
             if !p.held {
-                p.at = Some(now);
-                out.push(c.tx.clone());
+                out.add(c, file, now);
             }
         }
         out
@@ -264,8 +325,8 @@ impl Party {
     /// Ближайший срок придержанного сохранения.
     pub(super) fn push_due(&self) -> Option<Instant> {
         let due = (self.conns.values().filter(|c| c.player.is_some()))
-            .flat_map(|c| c.auto_push.0)
-            .filter(|p| p.held)
+            .flat_map(|c| &c.auto_push.0)
+            .filter(|p| p.held())
             .filter_map(|p| p.due())
             .min()?;
         Some(self.push_retry.map_or(due, |t| t.max(due)))
@@ -287,10 +348,14 @@ impl Party {
         }
         self.push_retry = None;
         for file in AutoFile::ALL {
-            let ready = |c: &super::Conn| {
+            let ripe = |c: &super::Conn| {
                 let p = &c.auto_push.0[file as usize];
-                c.player.is_some() && p.held && p.due().is_none_or(|t| t <= now)
+                c.player.is_some() && p.held() && p.due().is_none_or(|t| t <= now)
             };
+            let ready = |c: &super::Conn| ripe(c) && !c.auto_push.0[file as usize].going();
+            if self.conns.values().any(|c| ripe(c) && !ready(c)) {
+                self.push_retry = Some(now + Duration::from_secs(1));
+            }
             if !self.conns.values().any(ready) {
                 continue;
             }
@@ -298,13 +363,9 @@ impl Party {
                 self.push_retry = Some(now + Duration::from_secs(1));
                 continue;
             }
-            let mut targets = Vec::new();
+            let mut targets = Batch::default();
             for c in self.conns.values_mut().filter(|c| ready(c)) {
-                c.auto_push.0[file as usize] = Pushed {
-                    at: Some(now),
-                    held: false,
-                };
-                targets.push(c.tx.clone());
+                targets.add(c, file, now);
             }
             self.push_file(file, targets);
         }
@@ -318,7 +379,7 @@ impl Party {
 
     /// Записанный файл `file` — подключениям `targets`: чтение здесь (следующую запись начинает этот же поток),
     /// сжатие — фоном.
-    fn push_file(&self, file: AutoFile, targets: Vec<Outbox>) {
+    fn push_file(&self, file: AutoFile, targets: Batch) {
         let Some(path) = self.file_of(file) else {
             return;
         };
@@ -326,7 +387,7 @@ impl Party {
             Ok(raw) => {
                 let span = tracing::Span::current();
                 std::thread::spawn(move || {
-                    span.in_scope(|| send_raw(&raw, file.stem(), &targets));
+                    span.in_scope(|| targets.queue(&raw, file.stem()));
                 });
             }
             Err(e) => warn!("сохранение игрокам: {}: {e}", path.display()),
@@ -343,6 +404,8 @@ impl Party {
         for c in self.conns.values_mut() {
             c.auto_push.0[file as usize] = Pushed::default();
         }
+        // И запасной копии на диске нет: следующая — со следующими сутками, а не через пять минут.
+        self.saved_at = None;
     }
 
     /// Игрок подключения `id` выходит из партии хаба сам: ему — сохранение на этот миг под именем автосейва. Снять мир
@@ -350,9 +413,11 @@ impl Party {
     /// игроку не отдал.
     pub(super) fn leave_save(&mut self, id: ConnId) {
         let Some((player, tx, pushed)) = (self.conns.get(&id))
-            .and_then(|c| Some((c.player?, c.tx.clone(), c.auto_push)))
+            .and_then(|c| Some((c.player?, c.tx.clone(), c.auto_push.clone())))
             .filter(|_| self.hub.is_some())
         else {
+            // Вне хаба сохранений у гостей нет — ждать ему нечего.
+            self.send(id, &mv_proto::ServerMsg::Leaving { files: 0 });
             return;
         };
         self.tails.push((tx.tail(), Instant::now()));
@@ -364,11 +429,22 @@ impl Party {
         let banned = self.save_ban().is_some() || self.battle_on() || w.requests_pending();
         if banned && !shut || w.ai.game_end.is_some() || super::fallen(w) {
             // Вошедшему после последней записи она не уходила вовсе.
-            for file in AutoFile::ALL {
-                let p = pushed.0[file as usize];
-                if (p.held || p.at.is_none()) && self.file_of(file).is_some_and(|f| f.is_file()) {
-                    self.push_file(file, vec![tx.clone()]);
-                }
+            let mut due = AutoFile::ALL.to_vec();
+            due.retain(|&file| {
+                let p = &pushed.0[file as usize];
+                (p.held() || p.at.is_none()) && self.file_of(file).is_some_and(|f| f.is_file())
+            });
+            let files = due.len() as u8;
+            self.send(id, &mv_proto::ServerMsg::Leaving { files });
+            let tx = tx.exiting(files);
+            for file in due {
+                self.push_file(
+                    file,
+                    Batch {
+                        targets: vec![tx.clone()],
+                        ..Default::default()
+                    },
+                );
             }
             return;
         }
@@ -385,6 +461,8 @@ impl Party {
         let head = savegame::header(&snapshot, AUTOSAVE, place);
         let history = self.film_hist.clone();
         info!("игрок {player} выходит — сохранение ему");
+        self.send(id, &mv_proto::ServerMsg::Leaving { files: 1 });
+        tx.last_save();
         // Тот же файл — и в папке комнаты: загрузит его снова — сервер возьмёт свой, без отправки.
         // Папки ещё может не быть: её заводит первое сохранение партии.
         let copy = self.save_dir.clone().map(|dir| {
@@ -402,7 +480,12 @@ impl Party {
                 span.in_scope(
                     || match savegame::to_bytes_shared(&snapshot, &head, &history) {
                         Ok(raw) => {
-                            send_raw(&raw, AUTOSAVE, &[tx]);
+                            let gz = super::hub::gzip(&raw);
+                            info!(
+                                "сохранение на выходе игроку {player}: {} КБ",
+                                gz.len() / 1024
+                            );
+                            tx.send_last(Arc::new(gz));
                             if let Some((dir, path)) = copy
                                 && let Err(e) = std::fs::create_dir_all(&dir)
                                     .map_err(anyhow::Error::from)
@@ -432,8 +515,8 @@ impl Party {
     /// Пора ли запасной копии: в космосе автосейва нет, а
     /// «Пошаговые сохранения» по умолчанию выключены — без неё обрыв стирал всё после последнего взлёта.
     pub(super) fn backup_due(&self) -> bool {
-        let (at, day) = self.saved_at;
-        self.hub.is_some() && self.world.day != day && at.elapsed() >= PUSH_EVERY
+        let late = |(at, day): (Instant, u32)| self.world.day != day && at.elapsed() >= PUSH_EVERY;
+        self.hub.is_some() && self.saved_at.is_none_or(late)
     }
 
     /// Точка отката — снимок `saved` с отметкой `mark`. Снятый раньше нынешней точки её не меняет: копия
@@ -488,7 +571,7 @@ impl Party {
         }
         self.pending_turn.mark = mark;
         self.pending_turn.step = step;
-        self.saved_at = (Instant::now(), day);
+        self.saved_at = Some((Instant::now(), day));
         let span = tracing::Span::current();
         self.pending_turn.job = Some(
             std::thread::Builder::new()
@@ -505,7 +588,7 @@ impl Party {
                         .inspect_err(|_| fails.push(player, SaveFail::Turn))?;
                     let stored = t.elapsed();
                     info!("сохранение по суткам: сутки {day}, {}", path.display());
-                    send_file(&path, TURNSAVE, &targets);
+                    targets.send(&path, TURNSAVE);
                     if let Some((shots, ship)) = vanilla {
                         export(&snapshot, ship, TURNSAVE, &path, &shots);
                     }

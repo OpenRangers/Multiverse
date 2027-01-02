@@ -205,17 +205,23 @@ impl<'a, 'w> Ctx<'a, 'w> {
             8 => self.rng.int(self.v.w.rules.balance.stock.war_min, 100),
             _ => 100,
         };
-        o.upgrade = self.rng.int(0, 100);
+        // Особый модуль предложения (в такте он отдельно).
+        let special = (self.tact_mod.map(|m| m as i32))
+            .or(o.special.and_then(|(_, m)| m))
+            .map(ModRef::at_place)
+            .or(o.hull_special);
+        // Орудие флагмана — «подвид 3», тяги улучшения нет, как у планеты.
+        o.upgrade = if self.flagship && o.kind == super::shop::OFFER_WEAPON {
+            super::shop::UPGRADE_FLAGSHIP
+        } else {
+            super::shop::improve_roll(&self.v.w.rules.shop, &mut self.rng, special)
+        };
         if self.kind + 6 == 12 {
             let v = self.v;
             let tables = &v.w.rules.shop;
             let rates = &v.w.rules.balance.stock;
             let base = &self.base;
-            // Особый модуль предложения (в такте он отдельно) может запретить обычный.
-            let special = (self.tact_mod.map(|m| m as i32))
-                .or(o.special.and_then(|(_, m)| m))
-                .map(ModRef::at_place)
-                .or(o.hull_special);
+            // Особый модуль может запретить обычный.
             o.mm = module_attempts(
                 rates,
                 &mut self.rng,
@@ -316,13 +322,13 @@ impl Ctx<'_, '_> {
         if owner != self.hull.owner {
             return;
         }
-        // Пробы особого модуля (п. 6) — только покупателю с особым модулем корпуса: первая; не выпал — вторая и серия.
+        // Пробы особого модуля (п. 6) — покупателю с особым модулем корпуса, без оглядки на вид корабля, долю особых
+        // модулей и ТУ: первая; не выпал — вторая и серия.
         // Модуль с первой пробы — серии нет (тяг генератора галактики нет).
         let inv7 = i32::from(p.econ.inventions[7]);
-        let probe = self.special_ship && self.hull.special.is_some();
         let mut found = None;
         let mut first = false;
-        if probe {
+        if self.hull.special.is_some() {
             let roll = self.rng.int(1, 100);
             found = self.pick_special(roll, &["Hull"], owner, inv7);
             first = found.is_some();
@@ -389,8 +395,15 @@ impl Ctx<'_, '_> {
         let v = self.v;
         let at = self.ref_rngs.iter().position(|(id, _)| *id == p.id);
         let mut prng = ShipRng(at.map_or_else(|| v.planet_rng(p), |i| self.ref_rngs[i].1));
-        let made =
-            super::shop::planet_hull_one(v, self.hull, p, &mut prng, &mut self.galaxy, false);
+        let made = super::shop::planet_hull_one(
+            v,
+            self.hull,
+            p,
+            &mut prng,
+            &mut self.galaxy,
+            false,
+            self.flagship,
+        );
         match at {
             Some(i) => self.ref_rngs[i].1 = prng.0,
             None => self.ref_rngs.push((p.id, prng.0)),
@@ -625,7 +638,8 @@ pub fn offer_set_at(v: &View, s: &Ship, st: &Ship, d: &Draws, first_id: u32) -> 
         access,
         special_ship: can_special(s, v.tech),
         akrin: v.w.akrin(),
-        flagship: hull.hull_kind == 10,
+        // По подвиду военного, как у планеты.
+        flagship: s.is_military_flagship(),
         offers: Vec::new(),
         series: Vec::new(),
         tact: false,

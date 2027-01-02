@@ -79,6 +79,12 @@ impl World {
     /// остаётся в космосе. Сроки стоят и у погибшего. Под автоботом — летит, куда ведёт автобот; погибшему под ним, пока
     /// хозяина нет в сети, «Далее» нажимать некому: он воскресает сам (капсулу, которую могут довезти, сперва ждёт).
     pub fn hold_away(&mut self, away: &[PlayerId]) {
+        self.guard_away(away, true);
+    }
+
+    /// В стазисе дата не сменилась. Срок уже продлён, но кораблю
+    /// может снова понадобиться приказ на посадку в этом ходу.
+    pub fn guard_away(&mut self, away: &[PlayerId], extend: bool) {
         for &p in away {
             let Some(pl) = self.players.get(&p) else {
                 continue;
@@ -89,8 +95,10 @@ impl World {
                 continue;
             };
             // Сроки — до проверки гибели: погибший, который вышел из партии, тоже отсутствует.
-            for q in s.ai.quests.iter_mut().filter(|q| !q.done) {
-                q.deadline = q.deadline.saturating_add(1);
+            if extend {
+                for q in s.ai.quests.iter_mut().filter(|q| !q.done) {
+                    q.deadline = q.deadline.saturating_add(1);
+                }
             }
             if dead {
                 if bot && self.absent(sid) {

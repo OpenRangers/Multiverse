@@ -262,7 +262,8 @@ impl Host<'_> {
                     s.owner == OWNER_PIRATES
                 }))
             }
-            "ShipFreeSpace" => Value::Int(crate::ai::items::free_space(&w.ships[&sid])),
+            // Запомненное последним пересчётом.
+            "ShipFreeSpace" => Value::Int(crate::ai::items::noted_space(&w.ships[&sid])),
             "ShipRefuel" => {
                 if let Some(t) = w.ships.get_mut(&sid).and_then(|s| {
                     s.gear
@@ -311,7 +312,7 @@ impl Host<'_> {
             _ => {
                 let s = &w.ships[&sid];
                 Value::Int(if s.look.label == crate::ai::view::LABEL_PIRATE {
-                    i32::from(s.ai.sub_kind)
+                    i32::from(s.look.pirate_kind)
                 } else {
                     0
                 })

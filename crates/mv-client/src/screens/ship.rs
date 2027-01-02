@@ -256,6 +256,7 @@ pub fn scan_view(s: &ScanView) -> ShipView {
         slots: s.slots,
         free: s.free_space,
         mass: s.mass,
+        defense: Some((s.defense, s.armor)),
         speed: s.speed,
         damaged: ring_damage(s.hull, s.hull_max),
         hull_short: s.hull < s.hull_max,
@@ -376,6 +377,10 @@ pub enum Hand {
 }
 
 impl Hand {
+    fn own_hull(&self) -> bool {
+        matches!(self, Hand::Item { it, from: Src::Slot(_) } if it.kind == shop::HULL)
+    }
+
     fn key(&self) -> HoldKey {
         match self {
             Hand::Item { it, .. } => HoldKey::Item(it.id),
@@ -385,6 +390,10 @@ impl Hand {
 
     /// Запись трюма, которую держит рука: взятое с корабля (склад своих ячеек трюма не занимает).
     fn own_key(&self) -> Option<HoldKey> {
+        if self.own_hull() {
+            // Взятый корпус по-прежнему надет и не занимает ячейку трюма.
+            return None;
+        }
         match self {
             Hand::Item {
                 from: Src::Storage, ..
@@ -429,6 +438,10 @@ fn item_in(v: &ShipView, id: u32) -> Option<&ItemInfo> {
 /// складе этого места.
 fn hand_still(v: &ShipView, h: &Hand) -> bool {
     match h {
+        Hand::Item { it, .. } if h.own_hull() => v
+            .gear
+            .iter()
+            .any(|i| i.id == it.id && i.installed && i.no_drop == 0),
         Hand::Item { it, .. } => item_in(v, it.id).is_some(),
         Hand::Goods {
             kind, store: true, ..
@@ -1127,6 +1140,8 @@ pub struct ShipGrid {
     /// Щелчок рукой по месту схемы ничего не сделал — экран всё равно перестраивается.
     idle: bool,
     goods_sent: Option<GoodsSent>,
+    /// Новый щелчок с рукой делает снимок и ответ прежнего щелчка недействительными.
+    pub(super) goods_serial: u64,
     /// Щелчок без перестройки: стопка влита в стопку, не корпус на корпус.
     still: bool,
     /// Первая показанная ячейка трюма.
@@ -1470,6 +1485,10 @@ impl ShipGrid {
         if let Some(id) = f.find("ForsageBut") {
             f.nodes[id].btn.down = on;
         }
+        // Панель пилота заполняют fill_ship и fill_scan после сборки. Листание ячеек её не меняет.
+        for n in ["RankAdd", "RankAdd2", "PRankForm", "RankI2"] {
+            f.set_active(n, false);
+        }
         self.draw(f, lang);
     }
 
@@ -1789,6 +1808,7 @@ impl ShipGrid {
 
     /// Вход на экран корабля `ship` (`None` — свой): рука пуста, полоса без дыр; у другого корабля ячейки с начала.
     pub fn enter(&mut self, ship: Option<u32>) {
+        self.next_goods_action();
         self.drop_hand();
         self.acted();
         self.arrive.clear();
@@ -2436,6 +2456,10 @@ impl ShipGrid {
         self.hand.as_ref()
     }
 
+    fn can_take_slot(&self, it: &ItemInfo) -> bool {
+        it.kind != shop::HULL || (!self.drone && self.locked.is_empty() && it.no_drop == 0)
+    }
+
     /// Курсор экрана корабля: предмет в руке — его значок (`…s`), товар в руке — значок товара
     /// `Bm.Items.2<вид>`; рука пуста и под мышью то, что можно взять, — `Take`; иначе
     /// `None` (обычный).
@@ -2452,7 +2476,7 @@ impl ShipGrid {
             Zone::Slot(n) => self
                 .slots
                 .iter()
-                .any(|(s, it)| *s == n && it.as_ref().is_some_and(|it| it.kind != shop::HULL)),
+                .any(|(s, it)| *s == n && it.as_ref().is_some_and(|it| self.can_take_slot(it))),
             Zone::Hold(i) => self.cells().get(i).is_some_and(|h| h.key().is_some()),
             Zone::Storage(i) => self.store_goods(i).is_some() || self.store_item(i).is_some(),
             Zone::Gate | Zone::Use => false,
@@ -2910,11 +2934,6 @@ impl ShipGrid {
                 .iter()
                 .any(|g| g.installed && g.refill.is_some_and(|r| !r.fuel));
         f.set_active("LoadRocketsInSlots", rockets);
-        // Правая панель: «+» звания и пиратское звание скрыты; капитан, звание, «+» звания
-        // (`PilotInfo::rank_add`) и навыки — `pilot::fill_ship` (данные пилота).
-        for n in ["RankAdd", "RankAdd2", "PRankForm", "RankI2"] {
-            f.set_active(n, false);
-        }
         // Полоса наград (протокол 39).
         super::rewards::fill_strip(f, &self.view.rewards, self.view.rewards_visible);
         let cell_key = |list: &[Hold], i: usize| {
@@ -3098,7 +3117,7 @@ impl ShipGrid {
 
     /// «Полный ремонт»: сумма ремонта надетого, что требует ремонта (`FormShip.RepairAll`, при нуле —
     /// `FormShip.FullRepareNo`); кнопка недоступна при нуле.
-    fn full_repair(&self, f: &mut Form, lang: &dyn Fn(&str) -> Option<String>) {
+    pub(super) fn full_repair(&self, f: &mut Form, lang: &dyn Fn(&str) -> Option<String>) {
         let sum = self.repair_sum();
         let text = if sum > 0 {
             lang("FormShip.RepairAll").map_or_else(
@@ -3245,6 +3264,9 @@ impl ShipGrid {
         if self.scan && !matches!(button, Some("S_Left" | "S_Right")) {
             return vec![];
         }
+        if !matches!(button, Some("S_Left" | "S_Right")) {
+            self.next_goods_action();
+        }
         // Комплектация `k`: выбрать и надеть (не выбранная, свой корабль).
         if let Some(k) = button
             .and_then(|b| b.strip_prefix("Compl"))
@@ -3253,7 +3275,7 @@ impl ShipGrid {
             return match &self.view.configs {
                 Some((sel, _)) if *sel != k => vec![ShipCmd::ComplPick {
                     k,
-                    install: true,
+                    install: !self.ctrl,
                     hand: self.held_item(),
                 }],
                 _ => vec![],
@@ -3362,7 +3384,6 @@ impl ShipGrid {
             self.refusal_sound = true;
             return vec![];
         }
-        self.goods_sent = None;
         let sold_price = match &self.hand {
             Some(Hand::Item { it, .. }) => it.sell.filter(|_| it.no_drop == 0),
             _ => None,
@@ -3437,6 +3458,7 @@ impl ShipGrid {
                 Some(Zone::Slot(slot)) => self.on_slot(&slot, hand, lang),
                 Some(Zone::Hold(c)) => self.on_hold(c, hand, lang),
                 Some(Zone::Storage(c)) => self.on_storage(c, hand),
+                Some(Zone::Gate) if hand.own_hull() => vec![],
                 Some(Zone::Gate) => {
                     self.after = Some(After::Squeeze);
                     match hand {
@@ -3673,7 +3695,9 @@ impl ShipGrid {
         // Корпус с запретом выброса не заменить: ни окна, ни событий, рука та же.
         if slot == "S_Hull_0"
             && matches!(&hand, Hand::Item { it, .. } if it.kind == shop::HULL)
-            && target.as_ref().is_some_and(|t| t.no_drop != 0)
+            && (self.drone
+                || !self.locked.is_empty()
+                || target.as_ref().is_some_and(|t| t.no_drop != 0))
         {
             return vec![];
         }
@@ -3864,6 +3888,11 @@ impl ShipGrid {
         }
     }
 
+    fn next_goods_action(&mut self) {
+        self.goods_serial += 1;
+        self.goods_sent = None;
+    }
+
     /// Товар уходит на предмет трюма `target`: ячейки — до итога события.
     fn goods_onto(&mut self, target: Option<u32>, short: bool) {
         self.goods_sent = target.map(|target| GoodsSent {
@@ -3915,6 +3944,17 @@ impl ShipGrid {
     /// `c + 1`, а счётная стопка и туда ложится новой записью. Взятое с корабля дыры в полосе не
     /// оставляет.
     fn on_storage(&mut self, c: usize, hand: Hand) -> Vec<ShipCmd> {
+        if hand.own_hull() {
+            let Some(id) = self
+                .store_item(c)
+                .filter(|i| i.kind == shop::HULL)
+                .map(|i| i.id)
+            else {
+                return vec![];
+            };
+            self.hand = None;
+            return vec![ShipCmd::SwapHull { id }];
+        }
         if hand.own_key().is_some() {
             self.after = Some(After::Squeeze);
         }
@@ -3951,6 +3991,9 @@ impl ShipGrid {
         let Some(hand) = hand else {
             return vec![];
         };
+        if hand.own_hull() {
+            return vec![];
+        }
         self.left.retain(|k| *k != hand.key());
         self.rebuild_hold();
         // После возврата в раскрытый трюм порядок полосы — порядок клеток, без дыр.
@@ -4128,7 +4171,7 @@ impl ShipGrid {
                 .iter()
                 .find(|(n, _)| *n == slot)
                 .and_then(|(_, it)| it.clone())
-                .filter(|it| it.kind != shop::HULL)
+                .filter(|it| self.can_take_slot(it))
                 .map(|it| Hand::Item {
                     it,
                     from: Src::Slot(slot),
@@ -4219,9 +4262,29 @@ impl ShipGrid {
         if self.scan || self.redraw_only() {
             return vec![];
         }
-        self.goods_sent = None;
+        self.next_goods_action();
         if self.hand.is_some() {
             return self.cancel(f, lang);
+        }
+        if !self.rh
+            && let Some(b) = f.hover.filter(|&b| !f.nodes[b].btn.disable && f.shown(b))
+        {
+            let dir = match f.nodes[b].name.as_str() {
+                "S_Left" => -1,
+                "S_Right" => 1,
+                _ => 0,
+            };
+            if dir != 0 {
+                self.hold_off = self
+                    .hold_off
+                    .saturating_add_signed(dir * HOLD_CELLS as isize)
+                    .min(self.strip_last());
+                if let Some(sound) = f.nodes[b].param("SoundClick") {
+                    f.events.push(Event::Sound(sound.trim().to_string()));
+                }
+                self.draw(f, lang);
+                return vec![];
+            }
         }
         if self.zone(f).is_some_and(|z| self.leaving(&z)) {
             return vec![];

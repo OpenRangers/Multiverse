@@ -226,7 +226,11 @@ fn scatter_planet_with(
 impl Fight<'_> {
     /// Радиус 5 вместо случайного: в звезде игрока на последних 20 шагах.
     fn fixed_radius(&self, k: usize) -> bool {
-        self.steps == 200 && k + 20 > self.steps
+        self.steps == crate::sim::STEPS_PLAYER_STAR && k + 20 > self.steps
+    }
+
+    fn shot_fixed_radius(&self, k: usize) -> bool {
+        self.between_player_days || self.fixed_radius(k + 1)
     }
 
     /// Предметов в звезде сейчас: в начале суток и выпавшие, без уничтоженных.
@@ -331,14 +335,15 @@ impl Fight<'_> {
             let dmg = self.event(t, Fire::new(ON_TAKING_DAMAGE, aref(rid), none(), base));
             let dmg = if god { dmg.min(0) } else { dmg };
             let hp = self.hp(t);
-            if hp - dmg <= 0 && !boss {
+            let fatal = dmg >= hp && !boss;
+            if fatal {
                 self.event(t, Fire::new(ON_DEATH, none(), aref(rid), 0));
             }
             if let Some(s) = self.work.get_mut(&t)
                 && let Some(h) = s.gear.equipment.iter_mut().find(|x| x.kind == HULL)
             {
-                if h.hp - dmg <= 0 && !boss {
-                    damage = h.hp;
+                if fatal {
+                    damage = hp;
                     h.hp = 0;
                     killed = true;
                     s.ai.death_cause = crate::aidata::DEATH_ASTEROID;
@@ -469,7 +474,7 @@ impl Fight<'_> {
             total,
             z,
             p,
-            self.fixed_radius(k),
+            self.shot_fixed_radius(k),
         );
         // Текущая средняя цена минералов галактики.
         let unit = i64::from(self.w.price_bounds()[4].mid);
@@ -599,26 +604,16 @@ impl Fight<'_> {
         {
             return;
         }
-        let shot = self.out.shots.len();
         let no_gun = self.script_gun.is_some() && gun.item == 0;
         let weapon = if no_gun {
             crate::combat_events::none()
         } else {
             iref(gun.item)
         };
-        if !no_gun {
-            self.shot_camera(k, from, Some(gun.shot), a, p);
-        }
-        self.shot_at(from, gun, id, mv_film::TO_ITEM, k);
-        if no_gun {
-            let h = &mut self.out.shots[shot];
-            h.from = 0;
-            h.effect = ShotEffect::NoGraph;
-            h.sound = false;
-        }
-        self.out.shots[shot].killed = false;
-        // События 1 стрелку и 22 у предмета одной цепочкой с 0: код сменил цель орудия,
-        // целившегося в этот предмет, — выстрел кончается; итог > 0 — взрыв, итог — слагаемое `д` урона взрыва.
+        // События 1 стрелку и 22 у предмета одной цепочкой с 0, между ними признак уничтожения 0
+        // становится 1. Код события 22 сменил цель орудия, целившегося в этот предмет, — выстрела нет и в плёнке, а сам
+        // предмет с признаком уйдёт в уборке ([`Self::clear_marked_items`]); итог > 0 — взрыв, итог — слагаемое `д` урона
+        // взрыва.
         let aimed = |f: &Self| {
             f.work.get(&from).is_some_and(|s| {
                 s.gear
@@ -627,29 +622,76 @@ impl Fight<'_> {
                     .any(|g| g.id == gun.item && g.target == (TARGET_ITEM, id))
             })
         };
-        let was = aimed(self);
         let d = self.event(from, Fire::new(ON_WEAPON_SHOT, iref(id), weapon.clone(), 0));
+        self.mark_struck(id);
+        let was = aimed(self);
         let d = self.item_event(
             (it.kind, &it.config_name, id),
             from,
             Fire::new(ON_ITEM_HIT, weapon, star_ref(self.star), d),
             false,
         );
-        let source = Some(self.out.shots[shot].effect);
         if was && !aimed(self) {
-            self.item_impact(k, &it, source, 6);
             return;
         }
+        if !no_gun {
+            self.shot_camera(k, from, Some(gun.shot), a, p);
+        }
+        let shot = self.out.shots.len();
+        self.shot_at(from, gun, id, mv_film::TO_ITEM, k);
+        if no_gun {
+            let h = &mut self.out.shots[shot];
+            h.from = 0;
+            h.effect = ShotEffect::NoGraph;
+            h.sound = false;
+        }
+        let source = Some(self.out.shots[shot].effect);
         let blow = Blow {
             d,
             boom: d > 0,
             ..Blow::default()
         };
-        let bomb = self.item_explodes(&it) || blow.boom;
+        // Каким способом предмет гибнет на экране: признак сброшен кодом в 0 —
+        // просто снят, даже взрывной; взрывается — бомба; иначе — разрушенный астероид.
+        let method = match self.destroy_mark(id) {
+            Some(0) => 6,
+            _ if self.item_explodes(&it) || blow.boom => 1,
+            _ => 3,
+        };
         self.strike_item(from, gun.mining, &it, k, blow);
         self.out.shots[shot].killed = self.gone.contains(&id);
         if self.out.shots[shot].killed {
-            self.item_impact(k, &it, source, if bomb { 1 } else { 3 });
+            self.item_impact(k, &it, source, method);
+        }
+    }
+
+    /// Признак уничтожения предмета звезды; полной записи нет — `None`.
+    fn destroy_mark(&self, id: u32) -> Option<i32> {
+        self.w.ai.space_gear.get(&id).map(|g| g.destroy)
+    }
+
+    /// Полная запись предмета звезды `id`: у минералов без неё она заводится здесь.
+    fn item_record(&mut self, id: u32) -> Option<&mut GearItem> {
+        if !self.w.ai.space_gear.contains_key(&id)
+            && let Some(g) = self.w.space_item_gear(self.star, id)
+        {
+            self.w.ai.space_gear.insert(id, g);
+        }
+        self.w.ai.space_gear.get_mut(&id)
+    }
+
+    /// Предмет под ударом: признак уничтожения 0 становится 1 до события 22 — код видит его и может
+    /// записать своё значение.
+    pub(crate) fn mark_struck(&mut self, id: u32) {
+        // Цистерна старого слепка без записи считается полной ([`Self::explosive`]) — запись с пустым баком ей не заводим.
+        let bare = !self.w.ai.space_gear.contains_key(&id);
+        if bare && self.space.iter().any(|i| i.id == id && i.kind == 72) {
+            return;
+        }
+        if let Some(g) = self.item_record(id)
+            && g.destroy == 0
+        {
+            g.destroy = 1;
         }
     }
 
@@ -682,7 +724,13 @@ impl Fight<'_> {
         blow: Blow,
     ) {
         let (id, p) = (it.id, (it.x, it.y));
-        if self.item_explodes(it) || blow.boom {
+        // Признак ≥ 2 взрывает от выстрела, но не от снаряда.
+        let bursts = if blow.missile == 0 {
+            self.item_explodes(it)
+        } else {
+            self.explosive(it)
+        };
+        if bursts || blow.boom {
             self.blast(id, from, k, blow);
             return;
         }
@@ -717,7 +765,7 @@ impl Fight<'_> {
                 q,
                 z,
                 p,
-                self.fixed_radius(k),
+                self.shot_fixed_radius(k),
             );
             self.drop_minerals(&parts, p, k);
         }
@@ -761,12 +809,7 @@ impl Fight<'_> {
             if self.gone.contains(&id) {
                 continue;
             }
-            if !self.w.ai.space_gear.contains_key(&id)
-                && let Some(g) = self.w.space_item_gear(self.star, id)
-            {
-                self.w.ai.space_gear.insert(id, g);
-            }
-            if let Some(g) = self.w.ai.space_gear.get_mut(&id) {
+            if let Some(g) = self.item_record(id) {
                 g.destroy = g.destroy.max(1);
             }
         }
@@ -828,6 +871,10 @@ impl Fight<'_> {
             .collect();
         let player = self.w.ships.values().any(|s| self.w.is_player_ship(s));
         for (t, dmg) in hits {
+            // Обычный взрыв обходит бессмертного игрока до события 6.
+            if only.is_none() && self.w.god(t) {
+                continue;
+            }
             // Погибшего пропускает только обход соседей.
             if self.dead.contains_key(&t) && only.is_none() || self.falling.contains(&t) {
                 continue;
@@ -851,8 +898,7 @@ impl Fight<'_> {
             if it.kind == 24
                 && shooter != 0
                 && shooter != t
-                && let (Some(a), Some(b)) =
-                    (self.work.get(&shooter).cloned(), self.work.get(&t).cloned())
+                && let (Some(a), Some(b)) = (self.now(shooter).cloned(), self.now(t).cloned())
             {
                 self.react(&a, &b);
             }
@@ -867,7 +913,7 @@ impl Fight<'_> {
                 && (crate::ai::keller::keller_id(self.w) == Some(t) || !self.player_out());
             let god = self.w.god(t);
             let reveal = self.work.get(&t).and_then(|target| {
-                let pilot = self.work.get(&shooter)?;
+                let pilot = self.now(shooter)?;
                 let series = crate::combat::series_of(target)?;
                 (series < 3
                     && pilot.star == target.star
@@ -937,7 +983,7 @@ impl Fight<'_> {
             if shooter != 0 && shooter != t {
                 self.bury(t, k);
                 // Убит бомбой игрока — счётчик суток для `BOMBER`.
-                if it.kind == 24 && self.work.get(&shooter).is_some_and(crate::death::human) {
+                if it.kind == 24 && self.now(shooter).is_some_and(crate::death::human) {
                     *self.out.bomb_kills.entry(shooter).or_default() += 1;
                 }
                 self.kill_credit(shooter, t, true);
@@ -974,6 +1020,11 @@ impl Fight<'_> {
             -1.0,
             -self.w.rules.balance.fragments.anger,
         ));
+        if b.look.label == crate::ai::view::LABEL_RANGER && b.ai.partner == by {
+            // Проверка ухода до назначения врага, с точками кораблей на шаге взрыва.
+            self.with_world_updates(Some(t), |w| w.bump_relation(t, by, delta));
+            return;
+        }
         let (star, enemy) = (b.star, b.ai.enemy);
         let after = if b.look.label == crate::ai::view::LABEL_MILITARY {
             let home = b.ai.home;
@@ -982,11 +1033,13 @@ impl Fight<'_> {
                 return;
             };
             // За эти сутки планета могла уже испортить отношение другими записями боя.
-            let before: i32 = (self.out.planet_rel.iter())
+            let before = self
+                .out
+                .planet_rel
+                .iter()
                 .filter(|(p, i, _)| (*p, *i) == (home, index))
-                .map(|x| x.2)
-                .sum();
-            let after = (i32::from(*rel) + before + delta).clamp(0, 100);
+                .fold(i32::from(*rel), |value, x| (value + x.2).clamp(0, 100));
+            let after = (before + delta).clamp(0, 100);
             self.out.planet_rel.push((home, index, delta));
             after
         } else {
@@ -1029,25 +1082,32 @@ impl Fight<'_> {
             let Some(it) = self.space.iter().find(|x| x.id == id).cloned() else {
                 continue;
             };
-            let bomb = self.item_explodes(&it);
-            if bomb {
+            let method = match self.destroy_mark(id) {
+                Some(n) if n > 1 => 1,
+                _ => 3,
+            };
+            if self.item_explodes(&it) {
                 self.blast(id, 0, k, Blow::default());
             } else {
                 self.item_gone(id);
             }
-            self.item_impact(k, &it, Some(ShotEffect::NoGraph), if bomb { 1 } else { 3 });
+            self.item_impact(k, &it, Some(ShotEffect::NoGraph), method);
         }
     }
 
-    fn item_explodes(&self, it: &SpaceItem) -> bool {
+    /// Взрывной сам по себе: бомба и цистерна с топливом.
+    fn explosive(&self, it: &SpaceItem) -> bool {
         let gear = self.w.ai.space_gear.get(&it.id);
         // Старый слепок без полной записи цистерны не сообщает запас топлива.
-        it.kind == 24
-            || (it.kind == 72 && gear.is_none_or(|g| g.fuel > 0))
-            || gear.is_some_and(|g| g.destroy >= 2)
+        it.kind == 24 || (it.kind == 72 && gear.is_none_or(|g| g.fuel > 0))
     }
 
-    /// Полёт предметов скрипта. Между шагами скрипт может остановить предмет.
+    fn item_explodes(&self, it: &SpaceItem) -> bool {
+        self.explosive(it) || self.destroy_mark(it.id).is_some_and(|n| n >= 2)
+    }
+
+    /// Полёт выброшенного до шагов суток: решения кораблей, разговоры, скрипты. Между шагами скрипт может
+    /// остановить предмет.
     pub(crate) fn script_items_step(&mut self, k: usize) {
         if self.w.ai.script_landing.is_empty() {
             return;
@@ -1058,7 +1118,7 @@ impl Fight<'_> {
         let Some(st) = self.w.stars.get_mut(&self.star) else {
             return;
         };
-        let mut burnt = Vec::new();
+        let (mut burnt, mut fresh) = (Vec::new(), Vec::new());
         for origin in pending {
             let id = origin.id;
             if self.gone.contains(&id) {
@@ -1070,8 +1130,11 @@ impl Fight<'_> {
             let to = (target.x, target.y);
             let at = if let Some(it) = st.items.iter_mut().find(|i| i.id == id) {
                 let left = (self.steps - k) as f64;
-                it.x += (to.0 - it.x) / left;
-                it.y += (to.1 - it.y) / left;
+                (it.x, it.y) = if left > 1.0 {
+                    (it.x + (to.0 - it.x) / left, it.y + (to.1 - it.y) / left)
+                } else {
+                    to
+                };
                 if let Some(ai) = st.ai.items.iter_mut().find(|i| i.id == id) {
                     (ai.x, ai.y) = (it.x, it.y);
                 }
@@ -1085,6 +1148,9 @@ impl Fight<'_> {
                 st.ai.items.push(ai);
                 st.items.push(origin.clone());
                 self.space.push(origin.clone());
+                fresh.push(origin.clone());
+                // Теперь он в списке предметов звезды: в счёте предметов и в проверке близости точек.
+                self.items.push(to);
                 self.out.script_drops.push((
                     k,
                     EventKind::ItemDropped {
@@ -1096,8 +1162,16 @@ impl Fight<'_> {
                 ));
                 (origin.x, origin.y)
             };
+            // Летящий лежит в списке звезды: крюк тянет и его.
+            self.hooks.put_item(id, k, at);
             if at.0 * at.0 + at.1 * at.1 < self.radius * self.radius {
                 burnt.push(origin.clone());
+            }
+        }
+        // Вид и запись — пока они есть: пропавший за эти же сутки виден в плёнке ([`World::film_items`]).
+        for it in fresh {
+            if let Some(gear) = self.w.space_item_gear(self.star, it.id) {
+                self.out.thrown.push((it, gear));
             }
         }
         for it in burnt {
@@ -1200,7 +1274,7 @@ impl World {
         for id in &day.items_gone {
             self.ai.space_gear.remove(id);
             // Дрон, упакованный в артефакт, пропадает вместе с ним.
-            self.drone_records.remove(id);
+            self.drone_lost(*id);
         }
         if let Some(st) = self.stars.get_mut(&star) {
             if let Some((rocks, rng)) = &day.rocks {

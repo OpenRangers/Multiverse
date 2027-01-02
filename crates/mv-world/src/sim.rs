@@ -30,6 +30,8 @@ pub struct DayResult {
     pub day: u32,
     /// Плёнки звёзд.
     pub films: BTreeMap<StarId, Film>,
+    /// Предметы звёзд игроков, выброшенные и пропавшие за этот же день: вид и запись для плёнки.
+    pub fallen: Vec<(StarId, crate::look::SpaceItem, GearItem)>,
     connections: BTreeMap<(StarId, ShipId), u16>,
 }
 
@@ -113,7 +115,6 @@ pub trait Brain {
         false
     }
 
-    /// После решений кораблей звезды `star` и выдачи приказов, до целей оружия и путей.
     fn after_decisions(&mut self, _world: &mut World, _star: StarId) {}
 
     /// Конец расчёта: номер дня уже увеличен, подготовка звёзд игроков сделана.
@@ -255,8 +256,8 @@ fn track_keys(start: Node, nodes: &[Node], steps: usize, idle: &[usize]) -> Vec<
 
 impl World {
     /// Посчитать день: мир переходит к следующему дню, возвращаются плёнки звёзд.
-    /// Выброшенное скриптом с целью долетело: из «летящих» звезды — в её
-    /// предметы в точке цели (конец суток звезды).
+    /// Выброшенное ([`World::let_fly`]) долетело: запись «летящих» звезды снимается; не вставшее в звезду на шагах ложится
+    /// в точку цели.
     fn land_script_items(&mut self, star: StarId) {
         let Some(items) = self.ai.script_landing.remove(&star) else {
             return;
@@ -362,7 +363,9 @@ impl World {
         if keller.is_some() {
             self.script_speaker = None;
         }
+        let pages = self.pages_seen();
         let r = self.day_observed(brain, stage, keller);
+        self.pages_aged(pages);
         if (self.players.values()).any(|p| p.ship_talk.is_some() && keller == Some(p.ship)) {
             self.script_speaker = keller;
         }
@@ -381,6 +384,7 @@ impl World {
             self.hull_window_closed(p);
             self.recheck_takeoff(p);
         }
+        self.clan_story();
         self.wb_departures();
         // Чей экран места открыт к концу хода — до суток: они могут увести корабль или посадить другой.
         let opened = self.open_places();
@@ -394,6 +398,8 @@ impl World {
         self.place_screens_day();
         self.script_film_flags.clear();
         // Плёнка суток пишется с их начала: дыры, созданные кодом до движения, — уже в ней ([`Self::hole_made`]).
+        let holes_before = self.hole_marks();
+        self.holes_film.clear();
         self.film_stars = self.player_stars();
         self.fought.clear();
         // «Конец хода» и взлёт чистят сообщения до всего расчёта.
@@ -407,7 +413,8 @@ impl World {
             .values()
             .filter_map(|p| self.ships.get(&p.ship))
             .filter(|s| {
-                s.order.kind == OrderKind::TakeOff && (s.planet.is_some() || s.docked.is_some())
+                (s.order.kind == OrderKind::TakeOff || self.locked_takeoff(s.id))
+                    && (s.planet.is_some() || s.docked.is_some())
             })
             // После боя с Терроном — ни ходовых кодов, ни запуска.
             .filter(|s| !after_terron.contains(&s.id))
@@ -416,6 +423,7 @@ impl World {
         for (sid, star) in leaving {
             // Коды дня скриптов — сразу после принятого приказа «взлёт», до запуска.
             self.player_scripts_turn(sid);
+            self.locked_goods_back(sid);
             self.player_launch(sid, star, 1, None);
         }
         let reissue = !brain.decides_takeoffs();
@@ -453,6 +461,8 @@ impl World {
                 }
             }
         }
+        // Отсюда до подготовки — сутки звёзд и галактики: артефактам трюма нужны два артефактора.
+        self.two_artefactors = true;
         // «Конец хода»: сутки игрока, ещё не прошедшие в подготовке, — первыми, до решений
         // остальных кораблей звезды; севший и взлетающий пройдут их на своём месте списка.
         let first: Vec<ShipId> = (self.players.values())
@@ -461,7 +471,10 @@ impl World {
             .map(|s| s.id)
             .collect();
         for sid in first {
-            self.player_day(sid);
+            // Прочие корабли звезды прибавку «дней без игрока» получат после: у всех будет 1.
+            if self.player_day(sid) {
+                self.seen_by_player(sid, false);
+            }
         }
         stage("players");
         brain.begin_day(self);
@@ -478,7 +491,6 @@ impl World {
         let bare: Vec<StarId> = (star_ids.iter().copied())
             .filter(|s| self.bare_day(*s))
             .collect();
-        let holes_before = self.hole_marks();
         // Звезда сюжетного игрока: её дыры снимаются посреди её суток, если они идут
         // с плёнкой; без неё — общими делами галактики.
         self.hole_mid_star = crate::scripts::script_player(self)
@@ -486,7 +498,6 @@ impl World {
             .map(|s| s.star)
             .filter(|s| pstars.contains(s) && !still && self.star_films(*s));
         self.holes_mid.clear();
-        self.holes_film.clear();
         self.film_stars.clone_from(&pstars);
         // «Дни без игрока» и уровень присутствия звёзд игроков; прочие звёзды — в начале своих суток, ниже.
         for &sid in &pstars {
@@ -497,7 +508,7 @@ impl World {
         // гипере в начале суток теряет «победы в текущей системе».
         let today = i32::try_from(self.day).unwrap_or(i32::MAX);
         let questing = self.questing_ships();
-        let party: Vec<ShipId> = self.players.values().map(|p| p.ship).collect();
+        let party = self.own_day_ships();
         for s in self.ships.values_mut() {
             let own = s.human || s.player.is_some();
             // Стазис: номер суток стоит, у кораблей мира сутки не идут.
@@ -521,6 +532,8 @@ impl World {
         let econ_after = std::mem::take(&mut self.econ_after);
         // Звёзды игроков, чьи планеты прошли орбиту этих суток вместе со звездой.
         let mut turned: Vec<StarId> = Vec::new();
+        // Звёзды, чьи сутки пишут плёнку.
+        let mut filmed: Vec<StarId> = Vec::new();
         for &sid in star_ids.iter().filter(|s| pstars.contains(s)) {
             #[cfg(feature = "rngtrace")]
             crate::ai::rng::trace::ctx(10_000 + sid);
@@ -529,6 +542,9 @@ impl World {
             let as_normal = !still && (unprepared || econ_after.contains(&sid));
             // Пишется ли плёнка, решается один раз, до самих суток.
             self.filming = Some((sid, self.star_films(sid)));
+            if self.filming == Some((sid, true)) {
+                filmed.push(sid);
+            }
             // Стазис: из суток звезды до шагов — только сутки её игроков (они уже прошли, выше).
             if still {
                 self.flagships_energy(sid);
@@ -576,7 +592,7 @@ impl World {
                 Vec::new()
             };
             let sound = self.sound_gear(sid);
-            let (film, j) = self.run_star(sid, reissue, &[], stage, Vec::new());
+            let (film, j) = self.run_star(brain, sid, reissue, &[], stage, Vec::new());
             flight.note_broken(self, &sound);
             for (pid, speed) in spins {
                 if let Some(p) = self.planets.get_mut(&pid) {
@@ -598,9 +614,6 @@ impl World {
             }
             // Ожидающая цель игрока ушла — снять.
             self.player_follow_end(sid);
-            // Сутки игрока после суток кораблей звезды: игрок в обычном космосе — корабли в обычном космосе звезды
-            // «увидены».
-            self.seen_by_players(sid);
             if short {
                 self.land_flying(sid, |_| true);
             }
@@ -623,10 +636,20 @@ impl World {
             .filter(|id| !self.lies_dead(*id))
             .collect();
         self.ai.player_jumped = !fresh.is_empty();
+        // Б2 — до переноса ушедших в гипер, суток прочих звёзд и скриптов: банк,
+        // пропажа сданных узлов, новогодний подарок.
+        if !still {
+            self.bank_day();
+            self.nodes_day();
+            self.new_year_day();
+        }
         self.transfer_hyper(&mut jumped);
+        self.locked_takeoffs_end();
         // Плёнка суток кончилась: коды дня у вошедших в дыру, экран перелёта и бой гипера, последние сутки гипера — до
         // суток галактики.
         self.player_travel_runs();
+        // Сутки события текстового квеста: деньги и `ext_…` он берёт до остальных суток галактики.
+        self.tq_day();
         if still {
             self.hole_events(&holes_before, &pstars, &mut films);
             return self.stasis_end(day, films, &flight, &opened);
@@ -638,9 +661,7 @@ impl World {
         crate::ai::rng::trace::ctx(20_001);
         stage("galaxy");
         self.special_ship_day();
-        // Б2: номер подарка — раньше предметов, созданных в сутках прочих звёзд и скриптами.
-        self.new_year_day();
-        // Там же, после подарка: форсаж игрока снимается при износе двигателя.
+        // Б2, после банка и подарка (выше): форсаж игрока снимается при износе двигателя.
         let burner_off = self.afterburner_day();
         brain.galaxy_start(self);
         let after_jump = (!fresh.is_empty()
@@ -665,9 +686,8 @@ impl World {
         // У остальных звёзд до их суток считаем независимую физику сразу
         // для всей галактики. При одном потоке сохраняем обычный пошаговый путь.
         stage("orbits");
-        let rest: Vec<_> = star_ids
-            .iter()
-            .copied()
+        let rest: Vec<_> = crate::ai::view::saved_star_order(self)
+            .into_iter()
             .filter(|s| !skip.contains(s))
             .collect();
         stage("plan_stars");
@@ -738,6 +758,7 @@ impl World {
             #[cfg(feature = "rngtrace")]
             crate::ai::rng::trace::ctx(56_000 + sid);
             let (film, j) = self.run_star(
+                brain,
                 sid,
                 reissue,
                 &fresh,
@@ -792,7 +813,8 @@ impl World {
         // Г5: код дня скриптов по порядку списка, до смены номера суток.
         #[cfg(feature = "rngtrace")]
         crate::ai::rng::trace::ctx(20_002);
-        // После движения код дня пишет в первый кадр хвоста плёнки игрока.
+        // Плёнка игрока уже снята: корабли, снаряды и предметы кода дня встают в первый кадр её хвоста, звуков и эффектов в
+        // ней нет.
         self.film_step = crate::scripts::script_player(self)
             .and_then(|id| self.ships.get(&id))
             .map(|s| s.star)
@@ -814,19 +836,11 @@ impl World {
             }
         }
         self.film_step = None;
-        for (z, fx) in std::mem::take(&mut self.film_fx) {
-            if let Some(film) = films.get_mut(&z) {
-                film.fx.push(fx)
-            }
-        }
-        self.bank_day();
-        self.nodes_day();
+        self.film_fx_out(&mut films);
         // Заряд маяков игроков +1.
         self.beacons_day();
-        // Сутки медполиса игроков.
-        self.policy_day();
-        // Сутки пиратской лицензии игроков.
-        self.license_day();
+        // Что код суток сделал с деньгами игрока, квест в его сутках уже не увидит.
+        self.tq_day_scripts();
         self.day += 1;
         // Событие гибели прошлого дня для экрана уже не «сегодняшнее»: разбитый кодом дня Г5 погибнет завтра с общим
         // текстом.
@@ -863,8 +877,16 @@ impl World {
         // Дроны с «вернись», дошедшие до хозяина, — в его трюм: конец суток звезды, планеты уже на
         // новых местах. У севшего игрока подготовки звезды нет, и дрон ждал бы взлёта.
         for z in self.player_stars() {
+            // Код упаковки — ещё сутки звезды, после «начала хвоста»: звук и эффект — на кадре 203.
+            if filmed.contains(&z) {
+                self.filming = Some((z, true));
+                self.film_step = Some((z, mv_film::TAIL_START + 1));
+            }
             self.drones_return(z);
+            (self.filming, self.film_step) = (None, None);
         }
+        self.film_fx_out(&mut films);
+        self.two_artefactors = false;
         let solo = self.solo_star();
         self.scripts_before_health(|_| true);
         self.prepared.clear();
@@ -884,12 +906,10 @@ impl World {
         crate::ai::rng::trace::ctx(20_004);
         self.hole_events(&holes_before, &pstars, &mut films);
         self.hole_mid_star = None;
-        // Провал заданий по сроку — после смены номера суток; сообщения заданий.
-        self.quest_failures();
-        self.daily_messages();
+        // Карьеры, сроки и сообщения заданий у людей сейва, пока партия пуста; у игроков партии — в их сутках
+        // ([`Self::player_day`]).
+        self.idle_people_day();
         self.own_news_day();
-        // Разбор активности карьер игроков; NPC-рейнджеры — в начале своих суток.
-        self.careers_day();
         // Программы на доминаторах: снятие по сроку, «абсолютное оружие».
         self.dom_programs_day();
         // Записи предметов в космосе — только у лежащих в звёздах и летящих к своему месту.
@@ -917,7 +937,9 @@ impl World {
                 self.prepare_rocks(sid, films.get_mut(&sid));
                 self.star_standings(sid);
                 self.filming = Some((sid, true));
+                self.two_artefactors = true;
                 self.decide_unseen(brain, sid);
+                self.two_artefactors = false;
                 self.filming = None;
                 self.prepared.push(sid);
                 self.econ_after.push(sid);
@@ -957,12 +979,9 @@ impl World {
         flight: &crate::flight::FlightStart,
         opened: &[(ShipId, StandPlace)],
     ) -> DayResult {
+        self.two_artefactors = false;
         self.player_global_runs();
-        for (z, fx) in std::mem::take(&mut self.film_fx) {
-            if let Some(film) = films.get_mut(&z) {
-                film.fx.push(fx)
-            }
-        }
+        self.film_fx_out(&mut films);
         for p in self.players.values_mut() {
             p.ready = false;
             p.one_day = false;
@@ -984,6 +1003,15 @@ impl World {
         self.day_tail();
         self.shop_grids(opened);
         self.day_result(day, films)
+    }
+
+    /// Звуки и эффекты кода, исполненного после суток звезды, — в её готовую плёнку.
+    fn film_fx_out(&mut self, films: &mut BTreeMap<StarId, Film>) {
+        for (z, fx) in std::mem::take(&mut self.film_fx) {
+            if let Some(film) = films.get_mut(&z) {
+                film.fx.push(fx)
+            }
+        }
     }
 
     /// Итог суток: плёнки с кораблями и предметами, которые скрипты добавили после шагов.
@@ -1012,6 +1040,7 @@ impl World {
         DayResult {
             day,
             films,
+            fallen: std::mem::take(&mut self.film_items),
             connections,
         }
     }
@@ -1078,10 +1107,13 @@ impl World {
             self.radio_greetings(sid);
         }
         self.preparing = None;
-        // Не дошедшие до своих суток (вне решений звезды) получат прибавку в начале суток, как все.
+        // Не дошедшие до своих суток (вне решений звезды) получат прибавку в начале суток, как все; «увиденные» игроком
+        // остаются со своим числом.
+        let seen = self.player_in_open_space(sid);
         for id in bumped {
             if let Some(s) = self.ships.get_mut(&id)
                 && s.ai.last_day < today
+                && !(seen && crate::targets::in_space(s))
             {
                 s.ai.no_player_days = s.ai.no_player_days.saturating_sub(1);
             }
@@ -1095,12 +1127,15 @@ impl World {
             .values_mut()
             .filter(|s| s.star == sid && s.ai.last_day < today && (s.human || s.player.is_some()))
         {
-            s.ai.no_player_days = s.ai.no_player_days.saturating_add(1);
+            // В обычном космосе счётчик обнуляют его же сутки (уже прошли на его месте списка).
+            s.ai.no_player_days = if crate::targets::in_space(s) {
+                0
+            } else {
+                s.ai.no_player_days.saturating_add(1)
+            };
             s.stay_day(questing.contains(&s.id));
             s.ai.last_day = today;
         }
-        // Сутки игрока идут после суток кораблей его звезды: обнуление — после прибавки (`r007tape_A` 346, 347).
-        self.seen_by_players(sid);
     }
 
     /// Проверка вылета перед решениями следующих суток.
@@ -1133,18 +1168,19 @@ impl World {
     }
 
     /// Сутки игрока партии `sid`: раз за номер суток, на его месте в списке кораблей
-    /// звезды — в подготовке, а без неё в сутках звезды; приказ — тот, что стоит сейчас. По порядку: счётчики, прибавка
-    /// выхода двигателя, дроид и утечка бака, износ, код скриптов, здоровье, пересчёт скорости — с
-    /// ней он и летит.
-    pub(crate) fn player_day(&mut self, sid: ShipId) {
+    /// звезды — в подготовке, а без неё в сутках звезды; приказ — тот, что стоит сейчас. По порядку: счётчики, прибавка выхода двигателя, дроид и утечка бака, износ, спад боевых состояний,
+    /// карьеры, задания, код скриптов, медполис и лицензия, здоровье, пересчёт скорости — с ней он и летит. `false` — эти сутки у него уже были.
+    pub(crate) fn player_day(&mut self, sid: ShipId) -> bool {
         let today = i32::try_from(self.day).unwrap_or(i32::MAX);
         let quest = self.questing_ships().contains(&sid);
         let Some(s) = self.ships.get_mut(&sid).filter(|s| s.ai.last_day < today) else {
-            return;
+            return false;
         };
         s.ai.last_day = today;
         s.ai.no_player_days = s.ai.no_player_days.saturating_add(1);
         s.stay_day(quest);
+        let two = self.two_artefactors || !crate::targets::in_space(s);
+        let day_rule = std::mem::replace(&mut self.two_artefactors, two);
         // Перемирие кончается в начале суток на планете и в гипере — и у игрока.
         if s.planet.is_some() || s.hyper {
             s.ai.clear_truces();
@@ -1152,18 +1188,85 @@ impl World {
         self.engine_recovers(sid);
         self.player_droid_ship_day(sid);
         self.player_wear(sid);
+        // Спад боевых состояний — до проверки, кто атакует.
+        if let Some(mut s) = (self.ships.get(&sid))
+            .filter(|s| !s.ai.effects.is_empty())
+            .cloned()
+        {
+            self.decay_ship_effects(&mut s);
+            self.ships.get_mut(&sid).expect("есть").ai.effects = s.ai.effects;
+        }
+        self.career_analysis(sid);
+        self.quests_day(sid);
         self.player_script_days(sid);
+        self.policy_day(sid);
+        self.license_day(sid);
         self.health_ship_day(sid);
         if let Some(v) = self.ships.get(&sid).map(|s| self.day_speed(s))
             && let Some(s) = self.ships.get_mut(&sid)
         {
             s.speed = v;
         }
+        self.two_artefactors = day_rule;
+        true
     }
 
-    /// Корабль вошедшего в партию игрока: свои сутки он проходит в [`Self::player_day`].
+    /// Место игрока `id` в проходе кораблей его звезды: его сутки, в их конце корабли в обычном космосе «увидены» (у
+    /// корабля человека из сейва, пока партия пуста, — только это).
+    pub(crate) fn player_turn(&mut self, id: ShipId) {
+        if !self.has_player_day(id) || self.player_day(id) {
+            self.seen_by_player(id, true);
+        }
+    }
+
+    /// Корабли, проходящие свои сутки в [`Self::player_day`]: игроков партии, а в предпрогоне новой игры, пока партии нет,
+    /// — заведённого игрока.
+    pub(crate) fn own_day_ships(&self) -> Vec<ShipId> {
+        if self.ai.prerun && self.players.is_empty() {
+            let people = self.ships.values().filter(|s| s.human);
+            return people.map(|s| s.id).collect();
+        }
+        self.players.values().map(|p| p.ship).collect()
+    }
+
+    /// Корабль `id` проходит свои сутки в [`Self::player_day`].
     pub(crate) fn has_player_day(&self, id: ShipId) -> bool {
         self.players.values().any(|p| p.ship == id)
+            || (self.ai.prerun
+                && self.players.is_empty()
+                && self.ships.get(&id).is_some_and(|s| s.human))
+    }
+
+    /// Игрок корабля `id` «взлетел» под замком приказов, и сутки идут как при взлёте ([`crate::Player::locked_takeoff`]).
+    pub(crate) fn locked_takeoff(&self, id: ShipId) -> bool {
+        (self.players.values()).any(|p| p.ship == id && p.locked_takeoff)
+    }
+
+    /// «Взлёт» от станции под замком приказов: товар временного магазина возвращён месту до запуска со входом 1, и открытие
+    /// станции после плёнки — снова «первое». У необитаемой планеты этого шага нет.
+    fn locked_goods_back(&mut self, id: ShipId) {
+        if self.ships.get(&id).is_some_and(|s| s.docked.is_some())
+            && let Some(p) = (self.players.values_mut()).find(|p| p.ship == id && p.locked_takeoff)
+        {
+            (p.visited, p.shop_seen, p.shop_left) = (None, None, None);
+        }
+    }
+
+    /// Плёнка «взлёта» под замком кончилась, корабль на месте: у стоящего на необитаемой планете — износ двигателя, как за
+    /// посадку, с тягой.
+    fn locked_takeoffs_end(&mut self) {
+        let locked = self.players.values_mut().filter(|p| p.locked_takeoff);
+        let ships: Vec<ShipId> = locked
+            .map(|p| {
+                p.locked_takeoff = false;
+                p.ship
+            })
+            .collect();
+        for id in ships {
+            if let Some(p) = self.ships.get(&id).and_then(|s| s.planet) {
+                self.wear_landing(id, p);
+            }
+        }
     }
 
     /// Урезанные сутки звезды в предпрогоне новой игры: у прочих звёзд — в номере 0, у
@@ -1192,7 +1295,9 @@ impl World {
                     && if s.hyper {
                         s.order.state & 0xFFFF <= 1
                     } else {
-                        crate::targets::in_space(s) || s.order.kind == OrderKind::TakeOff
+                        crate::targets::in_space(s)
+                            || s.order.kind == OrderKind::TakeOff
+                            || self.locked_takeoff(s.id)
                     }
             })
     }
@@ -1278,10 +1383,13 @@ impl World {
             self.give_order(id, order);
         }
         // Обработчик решений без общего прохода кораблей: сутки игроков звезды — здесь (прошедшие не повторяются).
-        for id in self.players.values().map(|p| p.ship).collect::<Vec<_>>() {
-            if self.ships.get(&id).is_some_and(|s| s.star == sid) {
-                self.player_day(id);
-            }
+        let mut heroes: Vec<(u32, ShipId)> = (self.ships.in_star(sid))
+            .filter(|s| self.has_player_day(s.id) || (self.players.is_empty() && s.human))
+            .map(|s| (s.list_pos, s.id))
+            .collect();
+        heroes.sort_unstable();
+        for (_, id) in heroes.into_iter().rev() {
+            self.player_turn(id);
         }
         // Если обработчик решений не провёл сутки станций, считаем их отдельно до боя.
         #[cfg(feature = "rngtrace")]
@@ -1304,7 +1412,6 @@ impl World {
         #[cfg(feature = "rngtrace")]
         crate::ai::rng::trace::ctx(53_000 + sid);
         stage("after");
-        brain.after_decisions(self, sid);
         if brain.assigns_targets() {
             stage("targets");
             self.assign_targets(sid);
@@ -1335,24 +1442,20 @@ impl World {
     /// Звёзды игроков: звезда корабля каждого игрока, в том числе идущего в
     /// гипере (он числится в звезде назначения). Вошедший в партию — корабль с игроком; пока партия пуста — корабли
     /// людей слепка (`human`). Решения ИИ и сутки планет таких звёзд считаются в подготовке дня.
-    /// Корабли в обычном космосе звезды `star`, где в обычном космосе есть игрок партии: «дней без игрока» := 0. Обнуляют сутки самого игрока, а корабли звезды живут с последнего в списке: кто стоит в нём
-    /// раньше игрока, проживает сутки после обнуления, и счётчик у него 1.
-    fn seen_by_players(&mut self, star: StarId) {
-        let open =
-            |s: &Ship| s.star == star && s.planet.is_none() && s.docked.is_none() && !s.hyper;
-        let Some(first) = self
-            .ships
-            .in_star(star)
-            .filter(|s| self.is_player_ship(s) && open(s))
-            .map(|s| s.list_pos)
-            .min()
+    /// Конец суток игрока `id`, стоящего в обычном космосе: у кораблей звезды в обычном космосе «дней без игрока» := 0. Корабли живут с последнего в списке: кто стоит после игрока, решил ещё со
+    /// старым счётчиком, кто раньше — решит с 1. `counted` — прибавка этих суток у
+    /// всех уже стоит, и тем, кто ещё не ходил, она возвращается.
+    fn seen_by_player(&mut self, id: ShipId, counted: bool) {
+        let Some((star, place)) = (self.ships.get(&id))
+            .filter(|s| crate::targets::in_space(s))
+            .map(|s| (s.star, s.list_pos))
         else {
             return;
         };
         for id in self.ships.ids_in(star).iter() {
-            if open(&self.ships[id]) {
+            if crate::targets::in_space(&self.ships[id]) {
                 let s = self.ships.get_mut(id).unwrap();
-                s.ai.no_player_days = u16::from(s.list_pos < first);
+                s.ai.no_player_days = u16::from(counted && s.list_pos < place);
             }
         }
     }
@@ -1601,7 +1704,7 @@ impl World {
             .is_some_and(|s| self.is_player_ship(s));
         // Игрок в дыре — заявка на бой аркады: из звезды отправления в звезду выхода.
         if player && let Some(h) = self.holes.get(&hole) {
-            let from = self.ships[&ship].from_star;
+            let from = self.ships[&ship].star;
             let to = h.star(1 - h.side_in(from));
             self.arcade_hole(ship, hole, from, to);
         }
@@ -1735,11 +1838,12 @@ impl World {
     pub fn steps_of(&self, star: StarId) -> usize {
         // В одиночном перелёте система назначения уже ведёт сутки игрока
         // (t348p, путь прихода — 299,5, а не 294,25 единицы).
+        // В сети в сутки прихода тоже пишется плёнка, даже если иных игроков здесь нет.
         let solo = self.players.len() == 1;
-        let player_here = self
-            .ships
-            .in_star(star)
-            .any(|s| (!s.hyper || solo) && self.is_player_ship(s));
+        let network = self.players.len() > 1;
+        let player_here = self.ships.in_star(star).any(|s| {
+            (!s.hyper || solo || network && s.order.state & 0xFFFF <= 1) && self.is_player_ship(s)
+        });
         if player_here {
             STEPS_PLAYER_STAR
         } else {
@@ -1805,13 +1909,27 @@ impl World {
     }
 
     /// Приказ функции скрипта: замок `OrderLock` снимается на
-    /// время вызова и возвращается.
+    /// время вызова и возвращается. Полёт, прыжок, посадка, взлёт и «в дыру» при последней посчитанной скорости ≤ 0, а
+    /// взлёт и у корабля в космосе не ставятся, но прежний приказ и «абсолютный» снимают.
     pub(crate) fn give_order_unlocked(&mut self, id: ShipId, order: Order) -> bool {
+        use OrderKind::{Fly, Hole, Jump, Land, TakeOff};
         let lock = |w: &mut World, v: u8| {
             (w.ships.get_mut(&id)).map_or(0, |s| std::mem::replace(&mut s.ai.script_absolute, v))
         };
         let saved = lock(self, 0);
-        let ok = self.give_order(id, order);
+        let moves = matches!(order.kind, Fly | Jump | Land | TakeOff | Hole);
+        let still = moves && self.ships.get(&id).is_some_and(|s| s.speed <= 0.0);
+        let ok = !still && self.give_order(id, order);
+        if moves
+            && !ok
+            && let Some(s) = self.ships.get_mut(&id)
+        {
+            s.order = Order {
+                state: s.order.state,
+                ..Order::none()
+            };
+            s.ai.absolute = false;
+        }
         lock(self, saved);
         ok
     }
@@ -1829,7 +1947,14 @@ impl World {
         }
         match order.kind {
             OrderKind::TakeOff => {
-                if s.planet.is_none() && s.docked.is_none() {
+                // «Договор с игроком» снимает сама выдача, и в космосе.
+                let grounded = s.planet.is_some() || s.docked.is_some();
+                if self.day_speed(s) > 0.0
+                    && let Some(s) = self.ships.get_mut(&id)
+                {
+                    s.ai.cargo_pact = 0;
+                }
+                if !grounded {
                     return false;
                 }
                 let others = self.takeoff_neighbours(id);
@@ -1866,6 +1991,7 @@ impl World {
 
     fn run_star(
         &mut self,
+        brain: &mut dyn Brain,
         sid: StarId,
         reissue_takeoffs: bool,
         skip: &[ShipId],
@@ -1875,6 +2001,28 @@ impl World {
         stage("motion");
         let day = self.day;
         let steps = self.steps_of(sid);
+        // Стазис: ходят только корабли игроков, прочие стоят и лишь получают урон.
+        let still = self.cheat_stasis();
+        let list = |w: &World| -> Vec<ShipId> {
+            (w.ships.in_star(sid))
+                .filter(|s| !skip.contains(&s.id))
+                .map(|s| s.id)
+                .collect()
+        };
+        let walking = |w: &World, ids: &[ShipId]| -> Vec<ShipId> {
+            (ids.iter().copied())
+                .filter(|id| !still || w.is_player_ship(&w.ships[id]))
+                .collect()
+        };
+        // Негодный телепорт снят ещё в начале суток корабля, поэтому проверка стыковок его уже не видит.
+        let ids = walking(self, &list(self));
+        self.drop_dead_teleports(&ids);
+        // Проверка стыковок — после решений и кода предметов, до плана выстрелов и путей.
+        self.docking_check(sid);
+        // Келлер открывает дыру и уходит в неё здесь же, и в подготовленной звезде; подкрепления ходят в эти же сутки.
+        if !still && !self.bare_day(sid) {
+            brain.after_decisions(self, sid);
+        }
         // Дыры звезды сюжетного игрока на начало её суток — для снятия посреди суток ([`crate::ai::keller::drop_holes_mid`]).
         let holes0: BTreeMap<u32, (i32, i32)> = if self.hole_mid_star == Some(sid) {
             self.holes
@@ -1885,22 +2033,8 @@ impl World {
         } else {
             BTreeMap::new()
         };
-        let ids: Vec<ShipId> = self
-            .ships
-            .in_star(sid)
-            .filter(|s| !skip.contains(&s.id))
-            .map(|s| s.id)
-            .collect();
-        // Стазис: ходят только корабли игроков, прочие стоят и лишь получают урон.
-        let still = self.cheat_stasis();
-        let ids_all = ids;
-        let ids: Vec<ShipId> = (ids_all.iter().copied())
-            .filter(|id| !still || self.is_player_ship(&self.ships[id]))
-            .collect();
-        // Негодный телепорт снят ещё в начале суток корабля, поэтому проверка стыковок его уже не видит.
-        self.drop_dead_teleports(&ids);
-        // Проверка стыковок — после решений и кода предметов, до плана выстрелов и путей.
-        self.docking_check(sid);
+        let ids_all = list(self);
+        let ids = walking(self, &ids_all);
         // «Похищен кланом» снимается в начале движения каждых суток с приказом «прыжок» в обычном космосе — до нового
         // похищения.
         for id in &ids {
@@ -1914,9 +2048,6 @@ impl World {
         // Перегруз на шаге движения: до скоростей — перегруженный стоял бы все сутки.
         self.motion_overload(&ids);
         self.day_speeds(&ids, self.bare_day(sid));
-        // Износ двигателя от форсажа — в начале движения звезды, по признаку после решений суток: у NPC
-        // без вызова включения он уже снят в `day_speeds`.
-        self.afterburner_wear(&ids);
         // Цели орудий игроков бой берёт как есть: назначения у игрока нет.
         // Взлёты NPC без «мозга» выдаются заново с текущим номером дня (игрок исполняет сохранённый приказ).
         if reissue_takeoffs {
@@ -1972,7 +2103,9 @@ impl World {
             self.ai.script_paths = plans.iter().map(|(&id, p)| (id, p.nodes.clone())).collect();
         }
         // Перехватчики флагманов: после путей, до первого шага — бьют в те же сутки.
-        self.flagships_launch(sid);
+        // Тот же обход по списку звезды — износ форсажа каждого корабля сразу
+        // после выпуска. Событие 39 уже не может поменять построенный путь суток.
+        self.launch_and_wear(&walking(self, &listed));
         stage("combat");
         let (mut combat, mut hooks) =
             self.combat_with_orbits(sid, &listed, &plans, steps, hooks, forecast);
@@ -2001,12 +2134,12 @@ impl World {
             .collect();
         let mut tracks: Vec<ShipTrack> = Vec::new();
         let mut jumped: Vec<(ShipId, StarId)> = Vec::new();
-        // Места ушедших в гипер в списке звезды отправления — до применения.
-        let pos_before: BTreeMap<ShipId, u32> = plans
-            .keys()
-            .filter_map(|id| self.ships.get(id).map(|s| (*id, s.list_pos)))
-            .collect();
         self.cut_dead_players(&combat.dead, &mut plans, &mut events);
+        // Порядок ухода из звезды — порядок прихода в список звезды назначения:
+        // телепорты, затем прыжки и входы в дыру по шагам, на одном шаге — по списку.
+        let left_at: BTreeMap<ShipId, (usize, u32)> = (plans.iter())
+            .filter_map(|(id, p)| Some((*id, (p.leave_step(), self.ships.get(id)?.list_pos))))
+            .collect();
         // Севшие в эти сутки игроки: разбор карьеры и износ посадки — после переноса боя, ниже.
         let berthed: Vec<(ShipId, Option<PlanetId>)> = (plans.iter())
             .filter_map(|(id, p)| match p.end {
@@ -2033,7 +2166,7 @@ impl World {
         for (id, plan) in plans {
             self.apply_plan(id, plan, steps, &mut events, &mut tracks, &mut jumped);
         }
-        jumped.sort_by_key(|(id, _)| pos_before.get(id).copied().unwrap_or(u32::MAX));
+        jumped.sort_by_key(|(id, _)| left_at.get(id).copied().unwrap_or((usize::MAX, u32::MAX)));
         if self.hole_mid_star == Some(sid) {
             self.holes_mid_day(sid, steps, &holes0, &mut events);
         }
@@ -2094,6 +2227,8 @@ impl World {
             &mut events,
             &mut tracks,
         );
+        // Ушедшего в гипер код мог в эти же сутки вернуть или поставить на планету — звезды он уже не меняет.
+        jumped.retain(|(id, _)| self.ships.get(id).is_none_or(|s| s.hyper));
         for (id, planet) in berthed {
             if combat.dead.iter().any(|d| d.0 == id) {
                 continue;
@@ -2141,7 +2276,12 @@ impl World {
                 s.hyper = false;
             }
         }
+        // Гибель пристыкованных — после «начала хвоста»: звуки и эффекты её кода — на следующем кадре.
+        if self.filming == Some((sid, true)) {
+            self.film_step = Some((sid, mv_film::TAIL_START + 1));
+        }
         let rescued = self.star_day_deaths(sid, &combat.dead, &seated);
+        self.film_step = None;
         jumped.extend(rescued);
         // Перехватчики на корабле не в обычном космосе (сел, пристыковался, ушёл в гипер) снимаются в конце суток.
         for id in self.ships.ids_in(sid).iter() {
@@ -2149,10 +2289,17 @@ impl World {
             if self.ships.get(id).is_some_and(hidden)
                 && let Some(s) = self.ships.get_mut(id)
             {
-                s.ai.swarm = (0, 0);
+                crate::flagship::set_swarm(s, 0, 0);
             }
         }
         self.clean_targets(sid);
+        for (look, gear) in std::mem::take(&mut combat.thrown) {
+            let stays =
+                (self.stars.get(&sid)).is_some_and(|st| st.items.iter().any(|i| i.id == look.id));
+            if steps == STEPS_PLAYER_STAR && !stays {
+                self.film_items.push((sid, look, gear));
+            }
+        }
 
         // Пути астероидов за день — из боя.
         let asteroids = std::mem::take(&mut combat.rock_tracks);
@@ -2802,8 +2949,8 @@ impl World {
                     s.planet = None;
                     s.docked = None;
                 }
+                // Звезду-источник пишет перенос.
                 s.hyper = true;
-                s.from_star = star;
                 s.order.state = days;
                 s.afterburner = false;
                 to = stop_frame;
@@ -2850,8 +2997,8 @@ impl World {
                 s.hyper = true;
                 // Вход в дыру снимает «похищен кланом».
                 s.ai.kidnapped = false;
-                // Звезда-источник := звезда входа — у всех.
-                s.from_star = star;
+                // Звезду-источник пишет перенос, и только в другую звезду: у Келлера, ушедшего в дыру миссии, она прежняя
+                // (`r007tape_A` 360…366: 66 — звезда до переноса к цели).
                 s.order.state = 2 | (side << 16);
                 s.afterburner = false;
                 to = stop_frame;
@@ -2929,10 +3076,11 @@ impl World {
             End::TeleportOut { to: dest } => {
                 s.hyper = true;
                 s.afterburner = false;
-                s.from_star = star;
                 if dest != star {
                     s.ai.kidnapped = false;
                     jumped.push((id, dest));
+                } else {
+                    s.from_star = star;
                 }
                 to = shifted(TELEPORT_FADE_STEPS.min(steps));
                 events.push(Event {

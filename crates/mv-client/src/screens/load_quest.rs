@@ -248,7 +248,13 @@ pub(crate) fn scaled(src: &Rgba, w: u32, h: u32) -> Rgba {
 
 /// Картинка квеста 196×226 со срезанным правым верхним углом.
 pub fn card_picture(src: &Rgba) -> Option<Rgba> {
-    if src.px.len() != src.w as usize * src.h as usize * 4 {
+    if src.w == 0
+        || src.h == 0
+        || (src.w as usize)
+            .checked_mul(src.h as usize)
+            .and_then(|n| n.checked_mul(4))
+            != Some(src.px.len())
+    {
         return None;
     }
     let mut out = scaled(src, PIC.0, PIC.1);
@@ -293,7 +299,7 @@ pub struct LoadQuest {
     tex: Option<TexId>,
     last_click: Option<(usize, std::time::Instant)>,
     /// Второе нажатие по той же строке — «Старт» на отпускании.
-    start_req: bool,
+    start_req: Option<usize>,
     /// Размеры концов бегунка полосы (`Bm.SB.2V1_*`).
     frame: std::collections::HashMap<String, (i32, i32, u32, u32)>,
     /// Нажатые части полос списка и описания.
@@ -325,7 +331,7 @@ impl LoadQuest {
             pic_dirty: false,
             tex: None,
             last_click: None,
-            start_req: false,
+            start_req: None,
             sb: Default::default(),
             msg_sb: Default::default(),
             font: super::textscroll::font_key(form, &super::textscroll::MESSAGE)
@@ -360,6 +366,8 @@ impl LoadQuest {
 
     /// Вкладка: список с начала, выбор — первая запись.
     pub fn set_tab(&mut self, form: &mut Form, res: &Res, k: i32) {
+        self.last_click = None;
+        self.start_req = None;
         self.tab = k;
         self.rows = tab(&self.list, k);
         self.groups = group_index(&self.list, &self.rows, k);
@@ -629,20 +637,27 @@ impl LoadQuest {
         };
         if !self.available(n) {
             self.last_click = None;
-            self.start_req = false;
+            self.start_req = None;
+            self.select(form, res, None);
             return;
         }
         let now = std::time::Instant::now();
+        let entry = self.rows[n];
         self.start_req = self
             .last_click
-            .is_some_and(|(r, t)| r == n && now.duration_since(t).as_millis() < 500);
-        self.last_click = Some((n, now));
+            .is_some_and(|(r, t)| r == entry && now.duration_since(t).as_millis() < 500)
+            .then_some(entry);
+        self.last_click = Some((entry, now));
         self.select(form, res, Some(n));
     }
 
     /// Отпускание после двойного нажатия по строке — «Старт».
     pub fn take_start(&mut self) -> Option<Out> {
-        if std::mem::take(&mut self.start_req) {
+        if self
+            .start_req
+            .take()
+            .is_some_and(|i| self.sel.is_some_and(|n| self.rows[n] == i))
+        {
             self.start()
         } else {
             None

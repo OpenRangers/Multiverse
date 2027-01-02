@@ -185,6 +185,9 @@ pub struct TqRun {
     pub planet: PlanetId,
     pub from: PlanetId,
     pub number: u32,
+    /// У скрипта число может быть хэшем имени. Для старых прохождений без признака сохраняем прежнее поведение.
+    #[serde(default)]
+    script_numbered: bool,
     game: mv_tq::Game,
     rng: mv_tq::QuestRng,
     /// Общий генератор партии для равенства голосов.
@@ -206,6 +209,10 @@ pub struct TqRun {
     /// Сколько квест дал игроку с начала (траты — с минусом).
     #[serde(default)]
     gained: i64,
+    /// Из них сверх предела [`TqRun::money_cap`]: в параметре квеста они есть, а в кошелёк не идут — общую казну тратят и
+    /// товарищи, и на выходе снимать было бы нечего.
+    #[serde(default)]
+    held: i64,
     /// Дни квеста, которые сервер должен отработать полными сутками мира.
     pub days: u32,
     /// Мир до квеста. Новые квесты его не хранят: гибель в квесте — провал задания, а не возврат мира;
@@ -223,6 +230,13 @@ pub struct TqRun {
     /// Дни тюремного квеста: мир стоит, а дата в его текстах идёт.
     #[serde(default)]
     inner_days: u32,
+    /// Последние сутки события, прошедшие в мире: их номер. Деньги и `ext_…` взяты из мира посреди них, и следующий показ
+    /// ещё со вчерашней датой. `None` — с последнего показа суток не было.
+    #[serde(default)]
+    day_seen: Option<u32>,
+    /// Что с деньгами игрока сделали эти сутки после того, как квест их взял (код скриптов): показ параметров это затирает.
+    #[serde(default)]
+    unseen_money: i64,
     /// Тюремный квест: исход — выход из тюрьмы, дни мира не идут.
     pub prison: bool,
 }
@@ -258,9 +272,10 @@ impl TqRun {
         };
         let max = i64::from(i32::MAX);
         let value = i64::from(self.game.values[i]);
-        let pending = value - self.money_seen.unwrap_or(value);
+        // Своё у квеста: ещё не отданное и то, что сверх предела.
+        let own = value - self.money_seen.unwrap_or(value - self.held);
         let wallet = i64::from(wallet).min(max);
-        self.game.values[i] = (wallet + pending).clamp(0, max) as i32;
+        self.game.values[i] = (wallet + own).clamp(0, max) as i32;
         self.money_seen = Some(wallet);
     }
 
@@ -270,17 +285,26 @@ impl TqRun {
             return;
         };
         let value = i64::from(self.game.values[i]);
-        let delta = value - self.money_seen.unwrap_or(value);
-        let sum = (i64::from(*wallet) + delta).clamp(0, i64::from(u32::MAX));
-        *wallet = sum as u32;
+        let delta = value - self.held - self.money_seen.unwrap_or(value - self.held);
+        let unseen = std::mem::take(&mut self.unseen_money);
         self.gained += delta;
-        self.money_seen = Some(value);
+        let over = self.over_cap();
+        let given = delta - (over - self.held);
+        let sum = (i64::from(*wallet) + given - unseen).clamp(0, i64::from(u32::MAX));
+        *wallet = sum as u32;
+        self.held = over;
+        self.money_seen = Some(value - over);
     }
 
-    /// Предел денег на выходе: лишнее из данного квестом — с кошелька. Заработок товарищей за время квеста и
-    /// остальную казну не трогает.
+    /// Сколько из данного квестом — сверх предела денег на выходе.
+    fn over_cap(&self) -> i64 {
+        (self.money_start + self.gained - self.money_cap).max(0)
+    }
+
+    /// Предел денег на выходе: лишнее из данного квестом — с кошелька, кроме того, что в него и не шло
+    /// ([`TqRun::held`]). Заработок товарищей за время квеста и остальную казну не трогает.
     pub(crate) fn money_limit(&self, wallet: &mut u32) {
-        let extra = (self.money_start + self.gained - self.money_cap).max(0);
+        let extra = (self.over_cap() - self.held).max(0);
         *wallet = (i64::from(*wallet) - extra).max(0) as u32;
     }
 
@@ -308,6 +332,12 @@ impl World {
         let map = list
             .into_iter()
             .map(|(n, name, q, item)| {
+                // В задании правительства номер хранится в u16, скрипты принимают полный u32.
+                if u16::try_from(n).is_err() {
+                    self.script_log.push(format!(
+                        "квест «{name}»: номер {n} превышает 65535, правительство его не предложит"
+                    ));
+                }
                 (
                     n,
                     TqEntry {
@@ -389,9 +419,9 @@ impl World {
 
     /// Планета — цель невыполненного планетного квеста у игрока партии, кроме корабля `sid`.
     fn tq_target_taken(&self, sid: ShipId, planet: PlanetId) -> bool {
-        (self.players.values().map(|p| p.ship))
-            .filter(|&x| x != sid)
-            .filter_map(|x| self.ships.get(&x))
+        self.ships
+            .values()
+            .filter(|s| s.id != sid && self.party_ship(s.id))
             .flat_map(|s| &s.ai.quests)
             .any(|q| q.kind == PLANET_QUEST && !q.done && q.target == planet)
     }
@@ -414,6 +444,9 @@ impl World {
                 let Some(n) = p.ai.text_quest else {
                     continue;
                 };
+                let Ok(number) = u16::try_from(n) else {
+                    continue;
+                };
                 if p.no_landing
                     || p.owner == OWNER_DOMINATORS
                     || planet_relation(v, p, s) < self.rules.balance.authority.min_relation
@@ -423,7 +456,7 @@ impl World {
                     continue;
                 }
                 let dist = v.dist_round(from.star, star);
-                return Some(self.tq_quest_offer(s, from, p, n, star, dist));
+                return Some(self.tq_quest_offer(s, from, p, number, star, dist));
             }
         }
         None
@@ -485,10 +518,11 @@ impl World {
         s: &Ship,
         from: &Planet,
         to: &Planet,
-        n: u32,
+        number: u16,
         star: StarId,
         dist: i64,
     ) -> crate::gov::Offer {
+        let n = u32::from(number);
         let e = &self.tq[&n];
         let mut d = self.rules.balance.quests.quest_days
             * (dist / self.rules.balance.quests.quest_distance + 1) as f64;
@@ -511,7 +545,7 @@ impl World {
         );
         let q = Quest {
             kind: PLANET_QUEST,
-            number: n as u16,
+            number,
             deadline: deadline as i32,
             planet: from.id,
             target: to.id,
@@ -572,6 +606,7 @@ impl World {
         self.tq_run = Some(Box::new(TqRun {
             name: e.name.clone(),
             script: None,
+            script_numbered: false,
             announced: true,
             owner: player,
             ship: sid,
@@ -588,12 +623,15 @@ impl World {
             money_start: money,
             money_seen: Some(money.min(i64::from(i32::MAX))),
             gained: 0,
+            held: 0,
             days: 0,
             snapshot: None,
             others_played: false,
             members: None,
             tags,
             inner_days: 0,
+            day_seen: None,
+            unseen_money: 0,
             prison: false,
         }));
         self.script_log
@@ -645,7 +683,8 @@ impl World {
         prison: bool,
         force: &[(usize, i32)],
     ) -> bool {
-        let entry = match name.trim().parse::<u32>() {
+        let number = name.trim().parse::<u32>();
+        let entry = match number {
             Ok(n) => self.tq.get(&n).cloned().map(|e| (n, e)),
             Err(_) => self
                 .tq_named
@@ -730,6 +769,7 @@ impl World {
         self.tq_run = Some(Box::new(TqRun {
             name: e.name.clone(),
             script: q,
+            script_numbered: number.is_ok(),
             announced: false,
             owner: player,
             ship: sid,
@@ -750,12 +790,15 @@ impl World {
             money_start: money,
             money_seen: Some(money.min(i64::from(i32::MAX))),
             gained: 0,
+            held: 0,
             days: 0,
             snapshot: snapshot.map(Box::new),
             others_played: false,
             members: None,
             tags,
             inner_days: 0,
+            day_seen: None,
+            unseen_money: 0,
             prison,
         }));
         self.tq_screen();
@@ -860,9 +903,10 @@ impl World {
                 tags.extend(Self::external_tag(&p.name, *v));
             }
         });
-        // `<CurDate>` — дата на сейчас: квест с днями двигает сутки, а тексты после них — уже с новой датой.
+        // `<CurDate>` — дата на миг показа; сразу после суток события она ещё вчерашняя, со следующего показа верная.
+        let today = i64::from(run.day_seen.take().unwrap_or(self.day));
         let set_date = |w: &World, tags: &mut Vec<(String, String)>, inner: u32| {
-            let date = clr(&w.date_text(i64::from(w.day) + i64::from(inner)));
+            let date = clr(&w.date_text(today + i64::from(inner)));
             if let Some(t) = tags.iter_mut().find(|t| t.0 == "<CurDate>") {
                 t.1 = date;
             }
@@ -876,7 +920,7 @@ impl World {
             match a {
                 Action::Days(d) if d > 0 && run.prison => {
                     run.inner_days += d as u32;
-                    set_date(self, &mut tags, run.inner_days);
+                    set_date(self, &mut tags, run.inner_days - 1);
                 }
                 Action::Text(t) => run.screen.text = Self::tq_subst(&tags, &t),
                 Action::Image(i) => run.screen.image = Some(i),
@@ -1027,11 +1071,53 @@ impl World {
             .map_or(0, |r| std::mem::take(&mut r.days).min(DAYS_MAX))
     }
 
-    /// После суток мира — деньги игрока обратно в параметр «деньги», затем исполнитель продолжает вызов с места `Days`; новые дни — снова серверу.
+    /// Сутки события, посреди которых квест стоит: сутки звезды игрока прошли, остальная галактика и код суток скриптов —
+    /// нет. Квест берёт из мира деньги и `ext_…` здесь и того, что скрипты сделают в последние сутки, не увидит.
+    pub(crate) fn tq_day(&mut self) {
+        let Some(mut run) = self.tq_run.take() else {
+            return;
+        };
+        if !run.prison && run.game.is_paused() {
+            run.unseen_money = 0;
+            self.tq_read(&mut run);
+            run.day_seen = Some(self.day);
+        }
+        self.tq_run = Some(run);
+    }
+
+    /// Конец тех же суток, код суток скриптов прошёл: на сколько он изменил деньги игрока.
+    pub(crate) fn tq_day_scripts(&mut self) {
+        if let Some(run) = (self.tq_run.as_mut()).filter(|r| r.day_seen == Some(self.day))
+            && run.money_param().is_some()
+            && let Some(s) = self.ships.get(&run.ship)
+            && let Some(seen) = run.money_seen
+        {
+            run.unseen_money = i64::from(s.ai.money.min(i32::MAX as u32)) - seen;
+        }
+    }
+
+    /// После суток мира исполнитель продолжает вызов с места `Days`; новые дни — снова серверу. Суток в мире не было (дни прошли только внутри квеста) — деньги и
+    /// `ext_…` берутся здесь.
     pub fn tq_after_days(&mut self) {
         let Some(mut run) = self.tq_run.take() else {
             return;
         };
+        if run.day_seen.is_none() {
+            self.tq_read(&mut run);
+        }
+        let paused = run.game.is_paused();
+        if paused {
+            run.game.resume(&mut run.rng);
+        }
+        self.tq_run = Some(run);
+        if paused {
+            self.tq_screen();
+            self.settle_accounts();
+        }
+    }
+
+    /// Деньги игрока и `ext_…` — из мира в квест.
+    fn tq_read(&mut self, run: &mut TqRun) {
         if let Some(s) = self.ships.get(&run.ship) {
             run.money_in(s.ai.money);
         }
@@ -1050,14 +1136,6 @@ impl World {
                 }
             }
         });
-        let paused = run.game.is_paused();
-        if paused {
-            run.game.resume(&mut run.rng);
-        }
-        self.tq_run = Some(run);
-        if paused {
-            self.tq_screen();
-        }
     }
 
     /// Подсчёт голосов: решают все игроки в сети `online`; большинство, при равенстве — случайный из лидеров
@@ -1114,6 +1192,8 @@ impl World {
             leaders[0]
         };
         self.tq_apply(pick);
+        // Деньги квеста — в казну сразу: товарищ до своей следующей команды тратил бы то, чего уже нет.
+        self.settle_accounts();
         true
     }
 
@@ -1196,6 +1276,15 @@ impl World {
         if let Some(q) = &run.script {
             if let Some(s) = self.ships.get_mut(&run.ship) {
                 run.money_limit(&mut s.ai.money);
+            }
+            if o == TqOutcome::Win
+                && run.script_numbered
+                && self
+                    .ships
+                    .get(&run.ship)
+                    .is_some_and(|s| !matches!(s.ai.pirate_rank, 4 | 6))
+            {
+                self.tq_credit(&run);
             }
             self.quest_pass(run.ship, run.planet);
             let r = if o == TqOutcome::Win { 2 } else { 3 };
@@ -1299,7 +1388,11 @@ impl World {
         }
         let bonus = e.map_or(0, |e| e.quest.relation_bonus);
         self.tq_win_relation(run.planet, run.ship, bonus);
-        // Квест с номером (дорога 3, задание вида 2) — `QUEST` +1.
+        self.tq_credit(run);
+    }
+
+    /// Зачёт победы в номерном квесте, в том числе из очереди скриптов.
+    fn tq_credit(&mut self, run: &TqRun) {
         self.ach_add(run.ship, "QUEST", 1);
         self.script_log
             .push(format!("квест {}: победа, достижение QUEST", run.number));
@@ -1349,43 +1442,17 @@ impl World {
         self.parcel_item(name, id)
     }
 
-    /// Сдача вида 2 у выдавшей планеты: предмет-доказательство в трюме — забрать и отметить «выполнено».
-    pub(crate) fn tq_hand_in_item(&mut self, sid: ShipId, planet: PlanetId) {
-        let tq = Arc::clone(&self.tq);
-        let mut taken = false;
-        let Some(s) = self.ships.get_mut(&sid) else {
-            return;
-        };
-        for q in s.ai.quests.iter_mut() {
-            if q.kind != PLANET_QUEST || q.done || q.planet != planet {
-                continue;
-            }
-            let Some(entry) = tq.get(&u32::from(q.number)) else {
-                continue;
-            };
-            let Some(item) = entry.item.as_deref() else {
-                let key = format!("PlanetQuest.ItemForPlanetQuest.{}", q.number);
-                q.done = self
-                    .ai
-                    .texts
-                    .get(&key)
-                    .is_some_and(|v| matches!(v.trim(), "" | "None"));
-                continue;
-            };
-            if let Some(j) =
-                s.gear.equipment.iter().position(|it| {
-                    it.kind == crate::gov::USELESS && !it.installed && it.name == item
-                })
-            {
-                s.gear.equipment.remove(j);
-                q.done = true;
-                taken = true;
-            }
+    /// Сдача вида 2 у заказчика. Нет записи — сдавать нельзя.
+    /// Есть запись — требуется названное доказательство либо можно сдать без него.
+    pub(crate) fn tq_proof(&self, q: &Quest) -> Option<Option<&str>> {
+        let entry = self.tq.get(&u32::from(q.number))?;
+        if let Some(item) = entry.item.as_deref() {
+            return Some(Some(item));
         }
-        // Пересчёт — сразу после изъятия, до выплаты награды.
-        if taken {
-            self.refresh_without_slots(sid);
-        }
+        // В отличие от загрузки, здесь сравнение с None чувствительно к регистру.
+        let key = format!("PlanetQuest.ItemForPlanetQuest.{}", q.number);
+        let raw = self.ai.texts.get(&key)?;
+        matches!(raw.trim(), "" | "None").then_some(None)
     }
 
     /// Сообщение правительства об успехе вида 2 (текст квеста).
@@ -1514,8 +1581,6 @@ impl World {
             if self.in_prison_quest(run.owner) {
                 "начат заново с оставшимся сроком"
             } else {
-                // Тюремных квестов в установке нет — сидеть негде.
-                self.prison_release(run.owner, run.ship, run.planet, false);
                 "прерван, вы на свободе"
             }
         } else if run.script.is_some() {
@@ -1536,8 +1601,15 @@ impl World {
             self.settle_request(q.script, &q.file, "GQuestStatus", 3);
             self.script_speaker = old;
         } else if gone && let Some(s) = self.ships.get_mut(&run.ship) {
-            (s.ai.quests)
-                .retain(|q| !(q.kind == PLANET_QUEST && q.target == run.planet && !q.done));
+            let ai = &mut s.ai;
+            ai.quests.retain(|q| {
+                if q.kind != PLANET_QUEST || q.target != run.planet || q.done {
+                    return true;
+                }
+                let key = format!("ZP_{}_{}", q.planet, q.number);
+                ai.messages.retain(|m| m.kind != 3 || m.key != key);
+                false
+            });
         }
     }
 

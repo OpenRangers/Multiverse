@@ -125,6 +125,13 @@ pub(crate) fn hire_months(world: &World, sum: f64, w: f64, rel: f64) -> u32 {
     rd(m).max(0) as u32
 }
 
+/// Цель приказа `К` — та же, что у игрока: вид приказа `К` и звезда, где он
+/// стоит, не важны.
+fn same_goal(me: &Ship, k: &Ship) -> bool {
+    use crate::ai::ranger::order_object;
+    order_object(&me.order) == order_object(&k.order)
+}
+
 impl World {
     // ---------------------------------------------------------------- меню
 
@@ -242,25 +249,22 @@ impl World {
                         act: ShipAct::Mate(MateOrder::Land),
                     });
                 }
-                if me.order.kind == OrderKind::Jump && me.order.obj != k.star {
-                    let star = self
-                        .stars
-                        .get(&me.order.obj)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default();
+                if me.order.kind == OrderKind::Jump && !same_goal(me, k) {
                     out.push(ShipLine {
                         text: self
                             .player_says(me, k, &format!("Talk.{b}.FlyToStar"))
-                            .replace("<Star>", &yellow(&star)),
+                            .replace("<Star>", &yellow(&self.star_name(me.order.obj))),
                         act: ShipAct::Mate(MateOrder::Jump),
                     });
                 }
-                // Свой корпус и без отметки «надет» — не груз.
+                // Свой корпус и без отметки «надет» — не груз; именной предмет скрипта — тоже, а
+                // безымянная привязка и запрет выброса не мешают.
                 let hull = crate::shipcmd::own_hull(&k.gear.equipment);
-                let mut hold = k.gear.equipment.iter();
-                let loose = hold.any(|i| !i.installed && Some(i.id) != hull)
-                    || k.gear.artifacts.iter().any(|i| !i.installed)
-                    || k.ai.cargo.iter().any(|c| c.count > 0);
+                let free = |i: &GearItem| {
+                    !i.installed && Some(i.id) != hull && !crate::aim::named_script_item(self, i.id)
+                };
+                let loose = k.ai.cargo.iter().any(|c| c.count > 0)
+                    || (k.gear.equipment.iter().chain(&k.gear.artifacts)).any(free);
                 if (loose || !self.scan_pierces(me, k)) && !pirate {
                     out.push(line("Talk.Partner.PlayerSendDropCargo", ShipAct::DropCargo));
                 }
@@ -615,10 +619,7 @@ impl World {
         let price = skill_price(&self.rules.balance.factors, buy, base, self.trade_skill(i));
         // Предел — по навыку собеседника, а сделка идёт целиком: чего ему не хватило, берётся ниоткуда.
         let gain = (n * price).min(i64::from(i32::MAX)) as u32;
-        let cargo = &i.ai.cargo[g];
-        let bought = count.min(cargo.bought);
-        let average = f64::from(cargo.paid) / f64::from(cargo.bought.max(1));
-        let paid = (average * f64::from(bought)).round_ties_even() as i64;
+        let part = crate::planetcmd::bought_part(&i.ai.cargo[g], count);
         if let Some(s) = self.ships.get_mut(&k) {
             s.ai.money = s.ai.money.saturating_sub(gain);
             let c = &mut s.ai.cargo[g];
@@ -629,22 +630,12 @@ impl World {
         let k_trade = self.rules.balance.difficulty.event(self.ai.difficulty[1]);
         if let Some(i) = self.ships.get_mut(&me) {
             i.ai.money = i.ai.money.saturating_add(gain);
-            let c = &mut i.ai.cargo[g];
-            let left = have - count;
-            c.cost =
-                (f64::from(c.cost) * f64::from(left) / f64::from(have)).round_ties_even() as i32;
-            c.count = left;
+            crate::death::take_cargo(&mut i.ai.cargo[g], count);
             i.gear.cargo = i.gear.cargo.saturating_sub(count);
         }
         // Продажа кораблю — тоже `DEALER`.
         self.ach_add(me, "DEALER", gain);
-        let illegal = self.goods_deal_event(
-            me,
-            kind,
-            (count, i64::from(gain)),
-            Some((bought, paid)),
-            false,
-        );
+        let illegal = self.goods_deal_event(me, kind, (count, i64::from(gain)), Some(part), false);
         if let Some(i) = self.ships.get_mut(&me) {
             let smuggle = illegal && i.owner == crate::ai::view::OWNER_PIRATES;
             crate::career::sell_exp_with(i, g, count, price, smuggle, k_trade, &self.rules.balance);
@@ -948,11 +939,8 @@ impl World {
         if q == 0 {
             return;
         }
-        let keep = f64::from(cg.count - q) / f64::from(cg.count);
-        let price =
-            (f64::from(cg.cost) / f64::from(cg.count) * f64::from(q)).round_ties_even() as i32;
-        cg.cost = (f64::from(cg.cost) * keep).round_ties_even() as i32;
-        cg.count -= q;
+        let price = crate::death::drop_price(cg, q);
+        crate::death::take_cargo(cg, q);
         s.gear.cargo = s.gear.cargo.saturating_sub(q);
         let (star, x, y) = (s.star, s.x, s.y);
         let item = crate::look::SpaceItem {
@@ -1075,9 +1063,22 @@ impl World {
     ///
     /// «Дни без игрока» у корабля игрока растут, но не читаются: на время решений их нет, иначе
     /// стоящий на планете получал бы «невидимый прогресс» — даровые деньги, опыт, звание и вещи.
+    ///
+    /// На планете расы или пиратов первым делом, до тюрьмы, сдаётся одно готовое задание игрока — без экрана и текста
+    /// ответа.
     pub(crate) fn rerun_ship_day(&mut self, k: ShipId) {
         if self.autobot_waits(k) {
             return;
+        }
+        let host = (self.ships.get(&k))
+            .filter(|s| self.is_player_ship(s) && !s.hyper)
+            .and_then(|s| self.planets.get(&s.planet?))
+            .filter(|p| matches!(p.owner, 0..=4 | OWNER_PIRATES));
+        if let Some(planet) = host.map(|p| p.id) {
+            // Распорядок ниже показатели пересчитает: «не пересчитывать» — только для команды в правительстве.
+            let keep = self.keep_measures;
+            self.hand_ready(k, planet);
+            self.keep_measures = keep;
         }
         let today = i32::try_from(self.day).unwrap_or(i32::MAX);
         let hero = (self.ships.get_mut(&k)).filter(|s| s.player.is_some() || s.human);
@@ -1301,18 +1302,41 @@ impl World {
         crate::ship_talk::stop_following(s, leader);
     }
 
-    /// Имя цели посадки игрока для «садись на …»: приказ игрока — посадка, не та же, что у `К`.
+    /// Имя цели посадки игрока для «садись на …»: приказ игрока — посадка, а цель приказа `К` — не это же место.
     fn land_object(&self, me: &Ship, k: &Ship) -> Option<String> {
-        if me.order.kind != OrderKind::Land
-            || (k.order.kind == OrderKind::Land && k.order.obj == me.order.obj)
-        {
-            return None;
+        (me.order.kind == OrderKind::Land && !same_goal(me, k))
+            .then(|| self.land_place(me.order.obj))?
+    }
+
+    /// `<ObjectName>` цели посадки `obj`: планета — имя; станция — краткий вид
+    /// (`ShipType.TypeName.<ключ>Small`, у особого ключа — его) и имя: «ЦР Сапфир».
+    pub(crate) fn land_place(&self, obj: u32) -> Option<String> {
+        if obj & OBJ_SHIP_BIT == 0 {
+            return self.planets.get(&obj).map(|p| p.name.clone());
         }
-        let obj = me.order.obj;
-        if obj & 0x8000_0000 != 0 {
-            self.ships.get(&(obj & 0x7FFF_FFFF)).map(|s| s.name.clone())
-        } else {
-            self.planets.get(&obj).map(|p| p.name.clone())
+        let s = self.ships.get(&(obj & !OBJ_SHIP_BIT))?;
+        let key = match s.ai.type_key.as_str() {
+            "" => self.type_name_key(s).unwrap_or_default(),
+            own => own,
+        };
+        Some(
+            match self.card_text(&format!("ShipType.TypeName.{key}Small")) {
+                Some(kind) => format!("{kind} {}", s.name),
+                None => s.name.clone(),
+            },
+        )
+    }
+
+    /// Имена цели приказа `o` в ответе напарника: `<ObjectName>` посадки и `<Star>` прыжка — по приказу игрока.
+    fn mate_place(&self, me: ShipId, o: MateOrder, text: String) -> String {
+        let obj = self.ships[&me].order.obj;
+        match o {
+            MateOrder::Land => text.replace(
+                "<ObjectName>",
+                &yellow(&self.land_place(obj).unwrap_or_default()),
+            ),
+            MateOrder::Jump => text.replace("<Star>", &yellow(&self.star_name(obj))),
+            _ => text,
         }
     }
 
@@ -1375,6 +1399,7 @@ impl World {
     fn mate_order(&mut self, me: ShipId, k: ShipId, o: MateOrder) -> ShipTalk {
         if let Some(key) = self.mate_refusal(me, k, o) {
             let text = self.ship_says(&self.ships[&me], &self.ships[&k], key);
+            let text = self.mate_place(me, o, text);
             // Отказ прыгать — с «назад»; отказ садиться — вопрос «всем» по прежнему приказу, как после согласия.
             return if o == MateOrder::Jump {
                 self.back_only(me, k, text)
@@ -1396,6 +1421,7 @@ impl World {
         let text = self
             .ship_says(&self.ships[&me], &self.ships[&k], &self.mate_key(k, key))
             .replace("<ShipName>", &name.unwrap_or_default());
+        let text = self.mate_place(me, o, text);
         self.mate_question(me, k, o, text)
     }
 
@@ -1613,10 +1639,7 @@ impl World {
         {
             s.ai.dropped.push(item.id);
         }
-        if let Some(st) = self.stars.get_mut(&star) {
-            st.ai.flying.push(item);
-            self.ai.script_landing.entry(star).or_default().push(look);
-        }
+        self.fly_as(star, item, look);
     }
 
     /// «Финансы»: деньги `К`; «подарок», если у игрока есть деньги; «понятно» — назад.

@@ -12,14 +12,12 @@ pub struct Msg {
 
 /// Эфир к игроку: сообщение вида 1, у которого свой корабль — среди кораблей 1…3, становится видом 10
 /// (значок, звук и порядок — как у вида 10).
-pub fn ether_to_player(mut me: mv_proto::MeView) -> mv_proto::MeView {
-    let ship = me.ship;
-    for m in &mut me.messages {
-        if m.kind == 1 && ship != 0 && m.ships.contains(&ship) {
-            m.kind = 10;
-        }
+pub fn ether_to_player(m: &mv_proto::MessageInfo, ship: u32) -> u8 {
+    if m.kind == 1 && ship != 0 && m.ships.contains(&ship) {
+        10
+    } else {
+        m.kind
     }
-    me
 }
 
 /// Мигает ли значок: непрочитанные виды 0 и 6.
@@ -60,18 +58,24 @@ pub fn blink(f: &mut Form, msgs: &[Msg], now: u64) {
 /// (например, остатка дней задания) звук не повторяет. Смена вида 3 → 4 / 5 звучит.
 /// Вид, сменившийся молча (`silent`), — тоже нет. Без ключа различаем записи по тексту. Звучат виды 0…6 и 8, по первому совпадению: вид 4 —
 /// `QuestOk`, вид 5 — `QuestCancel`, иначе `NewMsg`; каждый звук — не больше раза.
-pub fn sounds(old: &[mv_proto::MessageInfo], new: &[mv_proto::MessageInfo]) -> Vec<&'static str> {
+pub fn sounds(
+    ship: u32,
+    old: &[mv_proto::MessageInfo],
+    new: &[mv_proto::MessageInfo],
+) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for m in new {
+        let kind = ether_to_player(m, ship);
         let seen = old.iter().any(|o| {
+            let old_kind = ether_to_player(o, ship);
             o.key == m.key
                 && if m.key.is_empty() {
-                    o.kind == m.kind && o.text == m.text
+                    old_kind == kind && o.text == m.text
                 } else {
-                    o.kind == m.kind || m.silent
+                    old_kind == kind || m.silent
                 }
         });
-        if seen || !matches!(m.kind, 0..=6 | 8) {
+        if seen || !matches!(kind, 0..=6 | 8) {
             continue;
         }
         let pick = [
@@ -177,9 +181,9 @@ pub fn under(f: &Form) -> Option<(usize, Rect)> {
 /// Номер сообщения и рамка значка в точке `(x, y)`.
 pub fn under_at(f: &Form, (x, y): (i32, i32)) -> Option<(usize, Rect)> {
     let panel = f.find("PM_PanelMsg")?;
-    f.nodes.iter().find_map(|n| {
+    f.nodes.iter().enumerate().find_map(|(id, n)| {
         let idx: usize = n.name.strip_prefix("MvMsg")?.parse().ok()?;
-        (n.active && n.parent == Some(panel) && n.rect.has(x, y)).then_some((idx, n.rect))
+        (n.parent == Some(panel) && n.clip.has(x, y) && f.shown(id)).then_some((idx, n.rect))
     })
 }
 

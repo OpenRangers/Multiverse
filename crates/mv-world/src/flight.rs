@@ -347,14 +347,19 @@ impl World {
             {
                 false
             }
+            // За игроком летим по его готовности, пока он в космосе этой звезды.
+            // За NPC в космосе — до радиуса слежения, пока за сутки есть сближение.
+            // При посадке, стыковке и телепорте внутри звезды сравниваем суточный ход с расстоянием
+            // до записанного места цели. Якорь камеры может быть уже у планеты или станции.
             OrderKind::Follow => self.ships.get(&s.order.obj).is_some_and(|t| {
                 t.star == s.star
                     && s.speed > 0.0
                     && if t.player.is_some() {
                         crate::targets::in_space(t)
+                    } else if crate::targets::in_space(t) {
+                        self.closing_in(s, t, st.anchor.get(&p))
                     } else {
                         crate::path::dist2(me, (t.x, t.y)) >= s.speed * s.speed
-                            || self.closing_in(s, t, st.anchor.get(&p))
                     }
             }),
             _ => self.next_path(sid),
@@ -366,11 +371,10 @@ impl World {
         const GAIN: f64 = 0.05;
         /// Запас к радиусу слежения: корабли у цели расступаются. От дистанции выстрела (0,85 дальности) — не за неё.
         const SLACK: f64 = 0.15;
-        // Севшая или пристыкованная цель — у своей планеты или хозяина: туда корабль и летит.
-        let (Some(was), Some(at)) = (was, self.target_at(t.id)) else {
+        let Some(was) = was else {
             return false;
         };
-        let left = crate::path::dist((s.x, s.y), at);
+        let left = crate::path::dist((s.x, s.y), (t.x, t.y));
         let before = crate::path::dist(was.start, was.at);
         left > self.follow_ring(s, t).0 * (1.0 + SLACK) && left < before - s.speed * GAIN
     }

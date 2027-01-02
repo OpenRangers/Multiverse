@@ -129,12 +129,18 @@ pub(crate) fn hook_power(v: &View, s: &Ship) -> i32 {
     v.hook(s).map_or(0, |h| v.w.hook_strength(s, h))
 }
 
-/// Крюк корабля может поднять предмет и корабль берёт его в учёт: не спутник (вид 73), по силе крюка, не в списке
-/// «недавно выброшенных» этим кораблём; именной предмет скрипта, «пример астероида» и помеченный «уничтожить» NPC не берёт, как и крюк ([`crate::aim::hook_takes`]).
+/// Крюк корабля может поднять предмет, и корабль берёт его в учёт: [`takes`], и не в списке «недавно выброшенных» этим
+/// кораблём.
 fn liftable(w: &World, s: &Ship, power: i32, i: &AiItem) -> bool {
+    !s.ai.dropped.contains(&i.id) && takes(w, s, power, i)
+}
+
+/// Захват силы `power` корабля ИИ «может взять» предмет: не спутник (вид 73), по силе крюка;
+/// именной предмет скрипта, «пример астероида» и помеченный «уничтожить» NPC не берёт, как и крюк
+/// ([`crate::aim::hook_takes`]).
+fn takes(w: &World, s: &Ship, power: i32, i: &AiItem) -> bool {
     i.kind != 73
         && i.size <= power.max(0)
-        && !s.ai.dropped.contains(&i.id)
         && w.ai.space_gear.get(&i.id).is_none_or(|g| g.destroy <= 0)
         && !crate::aim::named_script_item(w, i.id)
         && !crate::aim::example_asteroid(w, s.star, i.id, i.kind)
@@ -161,19 +167,28 @@ fn candidates<'a>(v: &'a View, s: &'a Ship) -> impl Iterator<Item = (&'a AiItem,
 
 /// Вид корабля принимает предмет в список подбора: пираты и рейнджеры — любой;
 /// флагман военных — протоплазму и, у пилотов рас 1…3, останки доминаторов; обычный военный — ничего; станции
-/// 6…13 — товары и снаряжение (владелец предмета в слое не известен — не проверяется); торговцы, лайнеры, дипломаты и
+/// 6…13 — товары и снаряжение не доминаторов, у «Доминиона» свой набор; торговцы, лайнеры, дипломаты и
 /// доминаторы — никогда.
 fn kind_accepts(v: &View, o: &Ship, it: &AiItem) -> bool {
     match o.look.label {
         LABEL_PIRATE | LABEL_RANGER => true,
         LABEL_MILITARY => {
-            v.hull(o).is_some_and(|h| h.hull_kind == 10)
+            o.is_military_flagship()
                 && (it.kind == 69
                     || (1..=3).contains(&o.race)
                         && (v.w.ai.space_gear.get(&it.id))
                             .is_some_and(crate::ship_support::dominator_remains))
         }
-        _ => (6..=13).contains(&kind_of(o)) && (it.kind <= 7 || (42..=68).contains(&it.kind)),
+        _ if kind_of(o) == 12 => matches!(it.kind, 0..=22 | 26..=34 | 36..=68 | 71),
+        _ => {
+            (6..=13).contains(&kind_of(o))
+                && (it.kind <= 7 || (42..=68).contains(&it.kind))
+                && v.w
+                    .ai
+                    .space_gear
+                    .get(&it.id)
+                    .is_none_or(|g| i32::from(g.owner) != OWNER_DOMINATORS)
+        }
     }
 }
 
@@ -210,6 +225,29 @@ pub fn pickup_list(v: &View, s: &Ship) -> Vec<u32> {
         }
     }
     list
+}
+
+/// «Подбирать ближние предметы» состояния скрипта: в список `list` — все предметы звезды в радиусе крюка, которые он может взять и которые
+/// «стоит брать»; вид корабля, «недавно выброшенные» и скорость не проверяются. Корабль — в космосе, крюк годен.
+pub(crate) fn add_near(v: &View, s: &Ship, list: &mut Vec<u32>) {
+    let (Some(st), Some(range)) = (v.w.stars.get(&s.star), v.hook_range(s)) else {
+        return;
+    };
+    let power = hook_power(v, s);
+    let free = free_space(s);
+    let mut taken = taken_weight(v, s, list);
+    let (spare_w, spare_c) = spare(s);
+    let spare_rate = spare_c / f64::from(spare_w.max(1));
+    for it in &st.ai.items {
+        if !list.contains(&it.id)
+            && takes(v.w, s, power, it)
+            && dist((s.x, s.y), (it.x, it.y)) <= f64::from(range)
+            && (worth(it, false, free, taken, spare_w, spare_rate) || worn_better(v, s, it, free))
+        {
+            list.push(it.id);
+            taken += it.size;
+        }
+    }
 }
 
 /// Вес занятого: суммарный вес предметов звезды (и летящих), которые сейчас в списке подбора.
@@ -273,36 +311,29 @@ fn same_point(a: Pt, b: Pt) -> bool {
     a.0 as f32 == b.0 as f32 && a.1 as f32 == b.1 as f32
 }
 
-/// Предмет в радиусе крюка корабля `o` по его положению на начало суток и поднимается его крюком: такие предметы
-/// корабль заносит в свой список подбора в своём ходу.
-fn in_own_hook(v: &View, o: &Ship, it: &AiItem) -> bool {
-    v.in_space(o) && may_list(v, o, it)
+/// У уже ходивших кораблей, в том числе станций, слой хранит фактический список подбора.
+fn neighbours<'a>(v: &'a View, s: &'a Ship) -> impl Iterator<Item = &'a Ship> {
+    v.ships_in(s.star)
+        .iter()
+        .filter(|&&id| id != s.id)
+        .filter_map(|id| v.ship(*id))
 }
 
 /// Правило «нацелено» для обычного предмета звезды: если предмет лежит в списках подбора
 /// двух и больше других кораблей звезды, он допускается, только если корабль дойдёт до него раньше всех. Список
-/// корабля, ещё не ходившего в этот день (номер в списке звезды меньше), — как в сейве; у уже сходившего — новый список из слоя [`View`], пополненный предметами в радиусе его крюка (так и у кораблей, которые ИИ
-/// движка не решает, например станций). «Раньше всех» нарушает любой другой корабль в космосе
+/// корабля, ещё не ходившего в этот день (номер в списке звезды меньше), — как в сейве; у уже сходившего — новый список из слоя [`View`]. «Раньше всех» нарушает любой другой корабль в космосе
 /// звезды со скоростью не меньше 1, чья «точка приказа» (у сходивших — новая) — его собственная точка подбора этого
 /// предмета и кто дойдёт до предмета быстрее: `расстояние / скорость` меньше нашего. Вид приказа не
 /// проверяется: снятие и «следовать» точку не стирают ([`Order::keeping_point`]).
 fn contested_ok(v: &View, s: &Ship, it: &AiItem, d: f64, speed: f64) -> bool {
-    let ids = v.ships_in(s.star);
-    let me = ids.iter().position(|&id| id == s.id);
-    let others = || {
-        ids.iter()
-            .enumerate()
-            .filter(|&(_, &id)| id != s.id)
-            .filter_map(|(k, &id)| v.ship(id).map(|o| (me.is_some_and(|m| k > m), o)))
-    };
-    let targeted = others()
-        .filter(|&(moved, o)| o.ai.pickups.contains(&it.id) || (moved && in_own_hook(v, o, it)))
+    let targeted = neighbours(v, s)
+        .filter(|o| o.ai.pickups.contains(&it.id))
         .count();
     if targeted < v.w.rules.balance.collect.others {
         return true;
     }
     let mine = d / speed;
-    !others().any(|(_, o)| {
+    !neighbours(v, s).any(|o| {
         let os = speed_now(v, o);
         v.in_space(o)
             && os >= 1.0
@@ -327,9 +358,9 @@ pub fn collect(v: &View, s: &Ship, tree: &mut Tree, limit: i64, who: Collector) 
     collect_into(v, s, tree, limit, who, &mut list)
 }
 
-/// Вызов сбора со списком подбора `list` на входе; предметы в радиусе крюка, прошедшие проверки, заносятся в него.
-/// Есть ли в звезде «подбираемый предмет» для рейнджера: крюк
-/// годен и может его поднять, предмет «стоит брать», никто другой на него не нацелен, расстояние допустимо. Тяг нет.
+/// Есть ли в звезде «подбираемый предмет» для рейнджера: лежащий, не летящий; крюк годен и может его взять, предмет «стоит брать», его нет в
+/// списке подбора ни у одного другого корабля звезды, расстояние допустимо.
+/// «Недавно выброшенные» и радиус крюка не проверяются. Тяг нет.
 pub fn has_pickable(v: &View, s: &Ship) -> bool {
     if v.hook_range(s).is_none() {
         return false;
@@ -345,17 +376,25 @@ pub fn has_pickable(v: &View, s: &Ship) -> bool {
     let taken = taken_weight(v, s, list);
     let (spare_w, spare_c) = spare(s);
     let spare_rate = spare_c / f64::from(spare_w.max(1));
-    candidates(v, s).any(|(it, flying)| {
+    let power = hook_power(v, s);
+    let lying = v.w.stars.get(&s.star).map_or(&[][..], |st| &st.ai.items);
+    lying.iter().any(|it| {
         let in_list = list.contains(&it.id);
-        if !(worth(it, in_list, free, taken, spare_w, spare_rate) || worn_better(v, s, it, free)) {
-            return false;
-        }
-        let d = dist(me, (it.x, it.y));
-        (flying || contested_ok(v, s, it, d, speed))
-            && accepts(v, Collector::Ranger, speed, wealth, it, d)
+        takes(v.w, s, power, it)
+            && (worth(it, in_list, free, taken, spare_w, spare_rate) || worn_better(v, s, it, free))
+            && accepts(
+                v,
+                Collector::Ranger,
+                speed,
+                wealth,
+                it,
+                dist(me, (it.x, it.y)),
+            )
+            && !neighbours(v, s).any(|o| o.ai.pickups.contains(&it.id))
     })
 }
 
+/// Вызов сбора со списком подбора `list` на входе; предметы в радиусе крюка, прошедшие проверки, заносятся в него.
 pub fn collect_into(
     v: &View,
     s: &Ship,

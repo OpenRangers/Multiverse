@@ -50,7 +50,7 @@ impl World {
             per * g.inflation.1,
         )));
         let percent = self.pirate_discount(self.ships.get(&sid)?);
-        let cut = i64::from(rd(full as f64 / 100.0 * percent as f64));
+        let cut = Self::pirate_cut(full, percent);
         Some(NodesOffer {
             batch,
             full,
@@ -164,7 +164,7 @@ impl World {
                 let mut answers = Vec::new();
                 if money >= o.price {
                     let ok = self.lines(&format!("{pre}PlayerOk"));
-                    answers.push(self.section_line(0, &ok, Some(Sec::NodBuy)));
+                    answers.push(self.section_line(0, &ok, Some(Sec::NodAt(o.batch, o.price))));
                 }
                 let no = self.lines(&format!("{pre}PlayerNo"));
                 answers.push(self.section_line(answers.len() as u32, &no, Some(Sec::NodNo)));
@@ -182,14 +182,19 @@ impl World {
                 }
                 (t, menu(self))
             }
-            (Sec::NodBuy, Some(o)) if i64::from(self.ships.get(&sid)?.ai.money) >= o.price => {
+            (Sec::NodAt(batch, price), Some(o))
+                if (*batch, *price) == (o.batch, o.price)
+                    && i64::from(self.ships.get(&sid)?.ai.money) >= o.price =>
+            {
                 self.buy_base_nodes(sid, st, o);
                 // Купленная протоплазма показателей не пересчитывает.
                 self.keep_measures = true;
                 self.station_sound(sid, "Sound.Sell");
                 (self.lines(&format!("{pre}PBSell")), menu(self))
             }
-            (Sec::NodBuy, _) => return None,
+            (Sec::NodBuy | Sec::NodAt(..), _) => {
+                return Some(self.section_taken(sid, st, Sec::Nod));
+            }
             (Sec::NodNo, _) => (self.lines(&format!("{pre}PBAfterNo")), menu(self)),
             _ => return None,
         };

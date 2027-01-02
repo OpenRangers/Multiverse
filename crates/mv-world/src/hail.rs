@@ -59,6 +59,17 @@ pub struct HailAnswer {
     pub yes: bool,
 }
 
+impl HailAnswer {
+    /// Первый ответ «нет денег/товара» отличен от согласия даже при одинаковом тексте мода.
+    pub fn id(&self, kind: HailKind, index: usize) -> u8 {
+        if matches!(kind, HailKind::Money | HailKind::Goods) && index == 0 && !self.yes {
+            2
+        } else {
+            index as u8
+        }
+    }
+}
+
 /// Окно оклика для клиента окликнутого.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HailView {
@@ -150,7 +161,6 @@ impl World {
         truce: Option<ShipId>,
     ) {
         crate::ai::apply_extortion_now(self, x, truce);
-        self.land_flying(x.star, |id| x.items.iter().any(|i| i.id == id));
     }
 
     /// Ответ за пирата: при ручном ответе ждём команду, автопилот продолжает до отказа или исчерпания денег.
@@ -164,7 +174,9 @@ impl World {
             if h.target != 0 {
                 self.ransom_bubble(h.from, h.target, h.money, yes, true);
             }
-            self.resolve_truce(&h, yes);
+            if self.resolve_truce(&h, yes) {
+                self.hail_told(&h);
+            }
             if !yes
                 || h.target == 0
                 || h.money == 0
@@ -231,22 +243,6 @@ impl World {
                 self.demand_reaction(h);
             }
             self.ai.hails.push(h.clone());
-            // Оклик напарника после показа окна — событие 32: игрок в той же звезде, в обычном
-            // космосе, не на автоуправлении.
-            if h.kind == HailKind::Partner {
-                let near = self
-                    .ships
-                    .get(&h.to)
-                    .zip(self.ships.get(&h.from))
-                    .is_some_and(|(me, k)| {
-                        me.star == k.star
-                            && !me.hyper
-                            && !self.players.values().any(|p| p.ship == h.to && p.auto)
-                    });
-                if near {
-                    self.talked_to_player(h.to, h.from);
-                }
-            }
         }
     }
 
@@ -280,12 +276,24 @@ impl World {
         self.bump_relation(t, a, -self.rules.balance.assistance.offense);
     }
 
-    /// Событие 32 `OnShipTalkedWithPlayer` игроку `to`: объект 1 — окликнувший корабль `from`.
-    fn talked_to_player(&mut self, to: ShipId, from: ShipId) {
+    /// Событие 32 `OnShipTalkedWithPlayer` окликнутому игроку: объект 1 — окликнувший корабль. Уход напарника — когда окно закрыто, при любом ответе, игрок в той же звезде в обычном
+    /// космосе; просьба, требование и выкуп — после исполнения «да», не
+    /// исполнено (отдал деньги раньше, цель ушла) — события нет. На автопилоте — тоже. `GetTalkType` в событии — вид
+    /// этого оклика, хотя после него игрок мог ответить на другой.
+    pub(crate) fn hail_told(&mut self, h: &Hail) {
         use crate::scripts::{REF_SHIP, events::ON_SHIP_TALKED_WITH_PLAYER};
+        let (Some(me), Some(k)) = (self.ships.get(&h.to), self.ships.get(&h.from)) else {
+            return;
+        };
+        let near = me.star == k.star && crate::targets::in_space(me);
+        if self.on_autopilot(h.to) || (h.kind == HailKind::Partner && !near) {
+            return;
+        }
         let none = mv_script::Value::Dword(0);
-        let o1 = mv_script::Value::Dword(REF_SHIP | from);
-        self.ship_note(to, ON_SHIP_TALKED_WITH_PLAYER, o1, none, 0);
+        let o1 = mv_script::Value::Dword(REF_SHIP | h.from);
+        let last = std::mem::replace(&mut self.ai.last_talk_type, h.talk_type());
+        self.ship_note(h.to, ON_SHIP_TALKED_WITH_PLAYER, o1, none, 0);
+        self.ai.last_talk_type = last;
     }
 
     /// Конец суток галактики: счётчик дней +1, «оклик за сутки» снимается.
@@ -336,8 +344,8 @@ impl World {
                 .into_iter()
                 .enumerate()
                 .map(|(n, a)| ShipLine {
+                    act: ShipAct::Hail(a.id(v.kind, n)),
                     text: a.text,
-                    act: ShipAct::Hail(n as u8),
                 })
                 .collect(),
             ..ShipTalk::default()
@@ -453,8 +461,9 @@ impl World {
         r
     }
 
-    /// Окно-разговор оклика корабля `k` закрыто без ответа оклика — `Esc`.
-    pub(crate) fn hail_esc(&mut self, me: ShipId, k: ShipId) {
+    /// Окно-разговор оклика корабля `k` закрыто без ответа оклика — `Esc`. Возвращает оклик напарника: о нём
+    /// событие 32 — после закрытия окна.
+    pub(crate) fn hail_esc(&mut self, me: ShipId, k: ShipId) -> Option<Hail> {
         let script = crate::scripts::script_player(self) == Some(me);
         if let Some(h) = self
             .ai
@@ -464,10 +473,13 @@ impl World {
             .filter(|h| h.from == k)
         {
             h.answer = Some(false);
+            let left = (h.kind == HailKind::Partner).then(|| h.clone());
             if script {
                 self.ai.last_talk_type = h.talk_type();
             }
+            return left;
         }
+        None
     }
 
     /// Ждёт ли игрок ответа на оклик (не готов к расчёту дня). Оклик, которому нечего показать (корабля уже нет — старые
@@ -515,11 +527,19 @@ impl World {
         let view = self
             .hail_view(&self.ai.hails[i])
             .ok_or(crate::Reject::NoTalk)?;
-        let a = view
-            .answers
-            .get(usize::from(answer))
-            .ok_or(crate::Reject::NoAnswer)?;
-        self.ai.hails[i].answer = Some(a.yes);
+        // Отказ остаётся отказом и после пополнения общей казны или трюма.
+        let yes = if answer == 2 && matches!(view.kind, HailKind::Money | HailKind::Goods) {
+            false
+        } else {
+            view.answers
+                .iter()
+                .enumerate()
+                .find(|(n, a)| a.id(view.kind, *n) == answer)
+                .ok_or(crate::Reject::NoAnswer)?
+                .1
+                .yes
+        };
+        self.ai.hails[i].answer = Some(yes);
         if crate::scripts::script_player(self) == Some(ship) {
             self.ai.last_talk_type = self.ai.hails[i].talk_type();
         }
@@ -535,20 +555,20 @@ impl World {
             self.intercom_spend(ship, h.from);
         }
         self.hail_form_close(ship, h.from);
-        // Игрок согласился на просьбу или требование — событие 32. Решение движка: сразу после
-        // ответа, а не после исполнения в расчёте суток.
-        if a.yes && h.kind != HailKind::Partner {
-            self.talked_to_player(ship, h.from);
+        // Уход напарника исполнен до окна — событие 32 сразу за закрытием; у согласия — после исполнения.
+        if h.kind == HailKind::Partner {
+            self.hail_told(&h);
         }
-        // Согласие (вымогательство деньгами или грузом, перемирие, совместная атака) прерывает многодневный перелёт: ответ приходит посреди расчёта суток — эти сутки идут сами, без нажатия, после них игра ждёт игрока (сейв следующих суток подготовлен,
-        // `s28b`) — как конец хода без продолжения; дальше следование за целью — по нажатию.
-        if a.yes && h.kind != HailKind::Partner {
+        // Согласие (вымогательство деньгами или грузом, перемирие, совместная атака) прерывает продолженный перелёт: ответ приходит посреди расчёта суток — эти сутки идут сами, без нажатия, после них игра ждёт игрока (сейв следующих суток подготовлен,
+        // `s28b`) — как конец хода без продолжения; дальше следование за целью — по нажатию. Если игра и так ждала игрока,
+        // «да» перелёта не прерывает: после конца хода погоня за целью идёт сама.
+        if yes && h.kind != HailKind::Partner {
             let flying = self.players.get(&player).is_some_and(|p| p.auto);
-            self.flight_stop(player);
-            if let Some(p) = self.players.get_mut(&player) {
+            if flying && let Some(p) = self.players.get_mut(&player) {
+                p.auto = false;
                 p.one_day = true;
                 p.one_day_ready = false;
-                p.ready |= flying;
+                p.ready = true;
             }
         }
         if h.kind == HailKind::Truce
@@ -682,7 +702,7 @@ impl World {
         let hails = std::mem::take(&mut self.ai.hails);
         for h in hails {
             let yes = h.answer.unwrap_or(false);
-            match h.kind {
+            let done = match h.kind {
                 HailKind::Help => self.resolve_help(&h, yes),
                 HailKind::Goods | HailKind::Money => self.resolve_extortion(&h, yes),
                 HailKind::Truce => {
@@ -691,7 +711,11 @@ impl World {
                     }
                     self.resolve_truce(&h, yes)
                 }
-                HailKind::Partner => {}
+                // Окно не закрыто до суток — `Esc`.
+                HailKind::Partner => h.answer.is_none(),
+            };
+            if done {
+                self.hail_told(&h);
             }
         }
         // Ответы — в начале суток, до решений: сутки следовавших и так впереди, повтора нет.
@@ -699,14 +723,15 @@ impl World {
     }
 
     /// Просьба о помощи: «да» — совместная атака обеим сторонам; «нет» — тяга `U` просившего.
-    fn resolve_help(&mut self, h: &Hail, yes: bool) {
+    /// Возвращает, исполнено ли согласие.
+    fn resolve_help(&mut self, h: &Hail, yes: bool) -> bool {
         if !yes {
             if let Some(a) = self.ships.get_mut(&h.from) {
                 let mut r = ShipRng(a.ai.rng);
                 r.unit();
                 a.ai.rng = r.0;
             }
-            return;
+            return false;
         }
         let ok = |w: &World, id: ShipId| {
             w.ships
@@ -721,21 +746,22 @@ impl World {
         if !(ok(self, h.from) && ok(self, h.target) && same) {
             self.script_log
                 .push(format!("оклик {}: цель помощи {} ушла", h.from, h.target));
-            return;
+            return false;
         }
         // Совместная атака обеим сторонам.
         self.joint_attack(h.from, h.to, h.target);
+        true
     }
 
     /// Вымогательство: «да» — игрок выбрасывает груз или платит, вымогатель заключает с ним перемирие, а за груз
     /// ещё летит к игроку «абсолютно»; любое «нет» — ещё одна тяга `U` вымогателя, он и
-    /// так следует за игроком.
-    fn resolve_extortion(&mut self, h: &Hail, yes: bool) {
+    /// так следует за игроком. Возвращает, отдал ли игрок требуемое.
+    fn resolve_extortion(&mut self, h: &Hail, yes: bool) -> bool {
         let (Some(a), Some(t)) = (
             self.ships.get(&h.from).cloned(),
             self.ships.get(&h.to).cloned(),
         ) else {
-            return;
+            return false;
         };
         let x = {
             let v = View::new(self);
@@ -743,13 +769,13 @@ impl World {
         };
         self.apply_extortion_outside_day(&x, None);
         let Some(s) = self.ships.get_mut(&h.from) else {
-            return;
+            return false;
         };
         if !x.paid {
             let mut r = ShipRng(s.ai.rng);
             r.unit();
             s.ai.rng = r.0;
-            return;
+            return false;
         }
         s.ai.money = s.ai.money.saturating_add(x.money);
         self.make_truce(h.from, h.to);
@@ -760,20 +786,21 @@ impl World {
             s.ai.absolute = true;
             self.give_order(h.from, crate::ai::queue::Goal::Fly(x.pos).order());
         }
+        true
     }
 }
 
 impl World {
     /// Выкуп за мир: «да» — предлагающий платит игроку сумму (сколько есть), событие
     /// `PlayerAcceptsMoneyForTruce` (сумма, вид, звезда, id, владелец; имя и особый ключ вида), перемирие игрока с
-    /// предлагающим, враг игрока снимается; «нет» — ничего. С пиратской лицензией — 90 % на руки, 10 % в счёт лицензии; игроку-пирату — пиратские очки.
-    fn resolve_truce(&mut self, h: &Hail, yes: bool) {
+    /// предлагающим, враг игрока снимается; «нет» — ничего. С пиратской лицензией — 90 % на руки, 10 % в счёт лицензии; игроку-пирату — пиратские очки. Возвращает, исполнено ли согласие.
+    fn resolve_truce(&mut self, h: &Hail, yes: bool) -> bool {
         if !yes {
-            return;
+            return false;
         }
         let day = self.day as i32;
         let Some(r) = self.ships.get_mut(&h.from) else {
-            return;
+            return false;
         };
         let paid = h.money.min(r.ai.money);
         let event = crate::aidata::GalaxyEvent {
@@ -819,6 +846,7 @@ impl World {
             // У напарника остаются враг и погоня.
             self.truce_pair(h.to, h.from);
         }
+        true
     }
 
     /// Выкуп за мир врагу-NPC: пузырь «оклик — ответ» игрокам, кто видит;

@@ -26,9 +26,16 @@ pub(crate) struct ScriptFlow {
     /// Идёт третий блок: строки `InjectAnswer`, поставленные сразу.
     #[serde(skip)]
     pub third_now: Option<Vec<Inject>>,
+    /// Правила `AddDialogBlock` к строкам идущего ответа уже применены: их собрал третий блок или реплика скрипта, либо окно прежнее
+    /// ([`World::section_ruled`]).
+    #[serde(skip)]
+    pub ruled: bool,
     /// Последний разговор — с планетой (`Dialog(n, планета)`): `TalkByAI()` = 1 до следующего разговора.
     #[serde(skip)]
     pub planet_talk: bool,
+    /// Виды товаров, для которых скрипт уводил запас рынка ниже нуля.
+    #[serde(skip)]
+    pub oversold: u8,
     /// Разговор гостя: из скриптов — только моды ([`World::as_speaker`]).
     #[serde(skip)]
     pub mods_only: bool,

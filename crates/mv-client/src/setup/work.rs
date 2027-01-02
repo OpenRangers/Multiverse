@@ -12,6 +12,9 @@ const MATRIX: [&str; 3] = [
     "FightsLab\\maps\\manifest.txt",
 ];
 
+/// Последняя из текстур подготовки: нет её — подготовку оборвали, хотя карты могли положить руками.
+const MATRIX_ART: &str = "Matrix\\IFace\\flautopan.png";
+
 /// Что поставить.
 pub struct Set {
     pub kit: PathBuf,
@@ -50,8 +53,31 @@ pub fn kit_problem(kit: &Path) -> Option<String> {
     None
 }
 
+/// Game пересоздаётся при установке с модами. Нельзя чистить её, если в неё попадает исходная игра,
+/// и нельзя ставить ссылки на папку, внутри которой расположен сам комплект.
+fn separate_game(kit: &Path, game: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("не удалось проверить папки игры и комплекта: {e}");
+    let source = game.canonicalize().map_err(err)?;
+    let target = kit.join("Game");
+    let destination = if target.try_exists().map_err(err)? {
+        target.canonicalize().map_err(err)?
+    } else {
+        kit.canonicalize().map_err(err)?.join("Game")
+    };
+    if source.starts_with(&destination) || destination.starts_with(&source) {
+        return Err(
+            "Папка игры пересекается с папкой Game комплекта. Выберите исходную установку игры."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Установка. Ошибка — текст: без игры дальше нельзя; моды комплекта, бои и ярлык установку не прерывают.
 pub fn install(set: &Set, say: &dyn Fn(&str)) -> Result<(), String> {
+    if set.kit.join("Mods/ModCFG.txt").is_file() {
+        separate_game(&set.kit, &set.game)?;
+    }
     if let Some(e) = kit_problem(&set.kit) {
         return Err(e);
     }
@@ -129,6 +155,89 @@ fn link(at: &Path, _: &Path) -> Result<(), String> {
     Err(format!("нет ссылки {}", at.display()))
 }
 
+/// Опись файлов, которые установщик скопировал в папку `Game` комплекта с модами.
+const OURS: &str = "MultiverseSetup.files";
+
+/// Без описи признаём старую копию только по полному совпадению содержимого.
+fn identical(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    if !a.is_file() || !b.is_file() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = ([0; 8192], [0; 8192]);
+    loop {
+        let n = a.read(&mut left)?;
+        if n == 0 {
+            return Ok(b.read(&mut right)? == 0);
+        }
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Всё содержимое папки `dir` прошлой установки — если оно наше: ссылки, файлы описи [`OURS`] и копии файлов корня игры
+/// `game` (папки до описи). Есть чужое — отказ с его именем.
+fn ours(dir: &Path, game: &Path) -> Result<Vec<PathBuf>, String> {
+    let err = |e: std::io::Error| e.to_string();
+    let link = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_symlink());
+    if link(dir).map_err(err)? || !dir.is_dir() {
+        return Err(format!("{} — не папка комплекта", dir.display()));
+    }
+    let list = match std::fs::read_to_string(dir.join(OURS)) {
+        Ok(files) => Some(files),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(e)),
+    };
+    let mut all = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(err)? {
+        let e = e.map_err(err)?;
+        let (p, name) = (e.path(), e.file_name());
+        if !link(&p).map_err(err)? {
+            let known = match &list {
+                Some(files) => name == OURS || files.lines().any(|l| name == l),
+                None => identical(&p, &game.join(&name)).map_err(err)?,
+            };
+            if p.is_dir() {
+                return Err(format!("в {} не ссылка: {}", dir.display(), p.display()));
+            }
+            if !known {
+                return Err(format!("в {} чужой файл: {}", dir.display(), p.display()));
+            }
+        }
+        all.push(p);
+    }
+    // При отказе на занятом файле повтору нужна прежняя опись, особенно при смене игры.
+    all.sort_by_key(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(OURS)));
+    Ok(all)
+}
+
+/// Незаконченная опись остаётся за пределами Game и не мешает повторной установке.
+fn write_inventory(kit: &Path, dir: &Path, names: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = kit.join(format!(
+        ".{OURS}.{}-{}.tmp",
+        std::process::id(),
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut f = std::fs::File::create_new(&tmp)?;
+    let write = f.write_all(names.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let result = write.and_then(|()| std::fs::rename(&tmp, dir.join(OURS)));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
 /// Комплект с модами внутри: папка `Game` — ссылки на папки игры, копии файлов её корня и моды
 /// комплекта. Итог — папка и сколько модов; модов в комплекте нет — `None`.
 fn kit_mods(kit: &Path, game: &Path) -> Result<Option<(PathBuf, usize)>, String> {
@@ -136,6 +245,7 @@ fn kit_mods(kit: &Path, game: &Path) -> Result<Option<(PathBuf, usize)>, String>
     let Ok(cfg) = std::fs::read(mods.join("ModCFG.txt")) else {
         return Ok(None);
     };
+    separate_game(kit, game)?;
     let text = mv_data::modinfo::read_text(&cfg);
     let n = text.split_once("CurrentMod=").map_or(0, |(_, l)| {
         l.lines()
@@ -147,14 +257,10 @@ fn kit_mods(kit: &Path, game: &Path) -> Result<Option<(PathBuf, usize)>, String>
     });
     let dir = kit.join("Game");
     let err = |e: std::io::Error| e.to_string();
-    if dir.is_dir() {
-        // Повтор: ссылки снимаются, цель не трогается; настоящая папка здесь — не наша, её не стирать.
-        for e in std::fs::read_dir(&dir).map_err(err)? {
-            let p = e.map_err(err)?.path();
-            let md = std::fs::symlink_metadata(&p).map_err(err)?;
-            if md.is_dir() {
-                return Err(format!("в {} не ссылка: {}", dir.display(), p.display()));
-            }
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        // Повтор: ссылки снимаются, цель не трогается. Сперва осмотр всей папки: пока в ней есть хоть что-то чужое, не
+        // убирается ничего.
+        for p in ours(&dir, game)? {
             if p.is_dir() {
                 std::fs::remove_dir(&p).map_err(err)?;
             } else {
@@ -164,17 +270,27 @@ fn kit_mods(kit: &Path, game: &Path) -> Result<Option<(PathBuf, usize)>, String>
     } else {
         std::fs::create_dir(&dir).map_err(err)?;
     }
+    let (mut dirs, mut files) = (Vec::new(), Vec::new());
     for e in std::fs::read_dir(game).map_err(err)? {
         let e = e.map_err(err)?;
-        let (from, name) = (e.path(), e.file_name());
-        if name.eq_ignore_ascii_case("Mods") {
+        if e.file_name().eq_ignore_ascii_case("Mods") {
             continue;
         }
-        if from.is_dir() {
-            link(&dir.join(name), &from)?;
+        let list = if e.path().is_dir() {
+            &mut dirs
         } else {
-            std::fs::copy(&from, dir.join(name)).map_err(err)?;
-        }
+            &mut files
+        };
+        list.push((e.path(), e.file_name()));
+    }
+    // Опись — до копий: оборвётся установка — повтор узнает свои файлы.
+    let names: Vec<_> = files.iter().map(|(_, n)| n.to_string_lossy()).collect();
+    write_inventory(kit, &dir, &names.join("\n")).map_err(err)?;
+    for (from, name) in dirs {
+        link(&dir.join(name), &from)?;
+    }
+    for (from, name) in files {
+        std::fs::copy(&from, dir.join(name)).map_err(err)?;
     }
     link(&dir.join("Mods"), &mods)?;
     Ok(Some((dir, n)))
@@ -208,6 +324,36 @@ fn copy_saves(from: &Path, to: &Path) -> std::io::Result<usize> {
     Ok(n)
 }
 
+/// Сколько ждать первого запуска MatrixNet.
+const MATRIX_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Проверяем и запуск, и код выхода: помощник может остановиться после замены одной лишь ссылки DATA.
+fn finishes(c: &mut std::process::Command, limit: std::time::Duration) -> Result<(), String> {
+    let null = std::process::Stdio::null;
+    let mut p = c
+        .stdin(null())
+        .stdout(null())
+        .stderr(null())
+        .spawn()
+        .map_err(|e| format!("не удалось запустить MatrixNet: {e}"))?;
+    let end = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = p.try_wait().map_err(|e| e.to_string())? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("MatrixNet завершился с ошибкой ({status})"))
+            };
+        }
+        if std::time::Instant::now() >= end {
+            let _ = p.kill();
+            let _ = p.wait();
+            return Err("MatrixNet не закончил за десять минут".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Планетарные бои: первый запуск MatrixNet без окна — `DATA` ссылкой на игру, `CFG` копией, карты и цвета сторон из
 /// данных игрока.
 fn matrix_net(kit: &Path, game: &Path, say: &dyn Fn(&str)) {
@@ -216,23 +362,64 @@ fn matrix_net(kit: &Path, game: &Path, say: &dyn Fn(&str)) {
     if !exe.is_file() {
         return;
     }
-    let lacks = || MATRIX.iter().find(|f| !dir.join(f).exists());
-    if lacks().is_some() {
-        say("Планетарные бои: готовлю MatrixNet — до минуты…");
-        let _ = command(&exe)
-            .arg("-install")
-            .arg(game)
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    prepare_matrix(&dir, game, say, || {
+        let mut c = command(&exe);
+        c.arg("-install").arg(game).current_dir(&dir);
+        finishes(&mut c, MATRIX_LIMIT)
+    });
+}
+
+fn matrix_ready(dir: &Path, game: &Path) -> Result<(), String> {
+    if let Some(f) = MATRIX.iter().find(|f| !dir.join(f).is_file()) {
+        return Err(format!("нет {f}"));
     }
-    match lacks() {
-        None => say("Планетарные бои: MatrixNet готов."),
-        Some(f) => say(&format!(
-            "Планетарные бои: подготовить MatrixNet не вышло (нет {f}). Запустите один раз MatrixNet\\MatrixNet.exe — он \
-             найдёт игру и всё сделает."
+    // Комплект подключает DATA ссылкой, остальные данные и список карт готовит из той же игры.
+    let source = game
+        .join("DATA")
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let linked = dir.join("DATA").canonicalize().map_err(|e| e.to_string())?;
+    if linked != source {
+        return Err("DATA ссылается на другую установку игры".into());
+    }
+    Ok(())
+}
+
+/// При прерывании после смены DATA в CFG и списке карт ещё могут лежать данные прежней игры.
+const MATRIX_PENDING: &str = "MultiverseSetup.pending";
+
+fn prepare_matrix(
+    dir: &Path,
+    game: &Path,
+    say: &dyn Fn(&str),
+    prepare: impl FnOnce() -> Result<(), String>,
+) {
+    let run = || -> Result<(), String> {
+        let pending = dir.join(MATRIX_PENDING);
+        let err = |e: std::io::Error| format!("{MATRIX_PENDING}: {e}");
+        match std::fs::symlink_metadata(&pending) {
+            Ok(m) if m.is_file() && m.len() == 0 => {}
+            Ok(_) => return Err(format!("занято имя {MATRIX_PENDING}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if matrix_ready(dir, game).is_ok() && dir.join(MATRIX_ART).is_file() {
+                    return Ok(());
+                }
+                std::fs::File::create_new(&pending)
+                    .and_then(|f| f.sync_all())
+                    .map_err(err)?;
+            }
+            Err(e) => return Err(err(e)),
+        }
+        say("Планетарные бои: готовлю MatrixNet — до минуты…");
+        prepare()?;
+        matrix_ready(dir, game)?;
+        std::fs::remove_file(pending).map_err(err)
+    };
+    match run() {
+        Ok(()) => say("Планетарные бои: MatrixNet готов."),
+        Err(e) => say(&format!(
+            "Планетарные бои: подготовить MatrixNet не вышло ({e}). Multiverse попробует ещё раз сам, когда вы его \
+             запустите."
         )),
     }
 }

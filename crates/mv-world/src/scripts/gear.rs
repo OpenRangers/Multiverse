@@ -48,13 +48,15 @@ impl Host<'_> {
             }
             "GetItemFromShip" => self.get_item_from_ship(a),
             "FreeItem" => {
-                if let Some(id) = a.first().and_then(|v| Self::obj(v, REF_ITEM)) {
-                    // Предмет уничтожен — событие 40.
-                    if let Some((kind, name)) = self.w.item_meta(id) {
-                        self.w.destroyed_event(kind, &name, id);
-                    }
+                if let Some(id) = self.item_ref(a.first()) {
+                    // Привязка снята до события 40: её код предмета уже не видит.
+                    let meta = self.w.item_meta(id);
+                    let link = self.w.link_code_now(id);
                     self.unlink_any(id);
-                    self.w.drone_records.remove(&id);
+                    if let Some((kind, name)) = meta {
+                        self.w.freed_event((kind, &name, id), link);
+                    }
+                    self.w.drone_lost(id);
                     self.w.ai.script_items.remove(&id);
                     for s in self.w.ships.values_mut() {
                         s.gear.equipment.retain(|i| i.id != id);
@@ -137,10 +139,12 @@ impl Host<'_> {
                 s.graph.clone_from(g);
                 s.look.script_chameleon = true;
                 s.look.chameleon = false;
+                s.look.drawn_mask = None;
                 self.w.refresh_without_slots(id);
             }
             _ => {
                 s.look.script_chameleon = false;
+                s.look.drawn_mask = None;
                 if let Some(graph) = s.ai.before_script_graph.take() {
                     s.graph = graph;
                 }
@@ -150,8 +154,8 @@ impl Host<'_> {
         }
     }
 
-    /// Предмет по id, где бы он ни лежал: вне корабля (`script_items`), на складе игрока, в списке и артефактах любого
-    /// корабля, в магазинах, находкой планеты, в космосе.
+    /// Предмет по id, где бы он ни лежал: вне корабля (`script_items`), на складе игрока, в списке, артефактах и «выпадет
+    /// при гибели наверняка» любого корабля, в магазинах, находкой планеты, в космосе.
     pub(super) fn item_mut(&mut self, id: u32) -> Option<&mut GearItem> {
         if self.w.ai.script_items.contains_key(&id) {
             return self.w.ai.script_items.get_mut(&id);
@@ -199,7 +203,10 @@ impl Host<'_> {
                     .filter(|b| b.mode > 0)
                     .map(|b| &mut b.station),
             )
-            .flat_map(|s| s.gear.items_mut().chain(s.shop.iter_mut()))
+            .flat_map(|s| {
+                let own = s.gear.items_mut().chain(s.ai.sure_drop.iter_mut());
+                own.chain(s.shop.iter_mut())
+            })
             .chain(self.w.planets.values_mut().flat_map(|p| {
                 p.shop
                     .iter_mut()
@@ -474,10 +481,8 @@ impl Host<'_> {
                 .and_then(|i| order.get(i).copied())
         });
         let gear = &mut *s.gear;
-        let Some(it) = id.and_then(|id| {
-            let all = gear.equipment.iter_mut().chain(&mut gear.artifacts);
-            all.into_iter().find(|i| i.id == id)
-        }) else {
+        // Только снаряжение и трюм: артефакт вынимает `GetArtFromShip`.
+        let Some(it) = id.and_then(|id| gear.equipment.iter_mut().find(|i| i.id == id)) else {
             return Value::Dword(0);
         };
         let was_on = std::mem::replace(&mut it.installed, false);
@@ -531,7 +536,7 @@ impl Host<'_> {
                 s.ai.money
                     .max(m.as_i64().clamp(0, i64::from(u32::MAX)) as u32);
         }
-        let before = self.w.wear_codes().then(|| s.clone());
+        let before = self.w.act_ready().then(|| s.clone());
         let mut log = crate::ai::buy::WearLog::new();
         let location = (s.star, s.planet, s.docked);
         if (record.is_some() || s.star == 0)
@@ -595,6 +600,11 @@ impl Host<'_> {
             return;
         };
         let n = a.get(1).map_or(1, Value::as_i64).max(0);
+        // Полный проход с пересчётом корабля дороже команды интерпретатора.
+        if !mv_script::run::charge_native_steps((n as u64).saturating_mul(20_000)) {
+            self.log("ошибка ShipImproveItems: превышен лимит работы скрипта".into());
+            return;
+        }
         let Some(mut s) = self.w.ships.get(&sid).cloned() else {
             return;
         };

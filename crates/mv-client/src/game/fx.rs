@@ -72,15 +72,6 @@ pub(super) fn has_projectile(look: ShotEffect) -> bool {
 }
 
 impl Shot {
-    /// У оружия 63 вид попадания NoGraph, но первое попадание со звуком. Остальные NoGraph в плёнке идут без этого признака.
-    pub(super) fn sound_look(&self) -> ShotEffect {
-        if self.sound && self.look == ShotEffect::NoGraph && self.to_kind == TO_SHIP {
-            ShotEffect::Block(13)
-        } else {
-            self.look
-        }
-    }
-
     /// Только число урона у корабля `ship`: удар астероида, жар звезды.
     fn number(start: u32, ship: u32, damage: i32, heat: bool, seed: u32) -> Self {
         Self {
@@ -889,6 +880,10 @@ impl Fx {
                     lead: Lead::default(),
                 };
                 fx.fight = true;
+                // Предмет сгорел у звезды — с этого кадра его нет.
+                if killed && to_kind == mv_film::TO_ITEM && from == 0 {
+                    fx.taken.push((to, ev.frame));
+                }
                 // Взрыв — когда кончился снаряд; у `NoGraph` — на 50-м тике эффекта, это и есть его длина.
                 if killed && to_kind == TO_SHIP && !fx.booms.iter().any(|b| b.ship == to) {
                     fx.booms.push(Boom {
@@ -1065,7 +1060,8 @@ impl Fx {
                 if !matches!(method, 1..=3 | 6 | 7) {
                     self.taken.push((item, ev.frame));
                 }
-                let start = t + source.map_or(0, duration);
+                // «Снять на 10-м тике» — от начала самого выстрела, прихода снаряда не ждёт.
+                let start = t + source.filter(|_| method != 6).map_or(0, duration);
                 self.item_effect(
                     Some(item),
                     at,
@@ -1290,11 +1286,19 @@ impl Fx {
         Some((p.x, p.y))
     }
 
-    /// Где выпавший предмет в кадре `frame`: `None` — предмет не из выпавших за день; `Some(None)` — ещё не выпал.
+    /// Где выпавший предмет в кадре `frame`: `None` — предмет не из выпавших за день; `Some(None)` — ещё не выпал. С
+    /// первого втягивания крюком — по его дорожке: отпущенный летит дальше к своей точке.
     pub fn drop_at(&self, item: u32, frame: u16) -> Option<Option<(f32, f32)>> {
         let d = self.drops.iter().find(|d| d.item == item)?;
         if frame < d.frame {
             return Some(None);
+        }
+        let pulled = self.pulls.iter().find(|t| t.id == item);
+        if let Some(p) = pulled
+            .filter(|t| t.keys.first().is_some_and(|k| k.frame <= frame))
+            .and_then(|t| t.at(frame))
+        {
+            return Some(Some((p.x, p.y)));
         }
         let span = f32::from((FRAMES - 1).saturating_sub(d.frame).max(1));
         let k = (f32::from(frame - d.frame) / span).min(1.0);

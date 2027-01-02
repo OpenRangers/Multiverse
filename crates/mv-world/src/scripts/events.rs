@@ -333,6 +333,13 @@ pub struct ActFrame {
     pub info: u32,
 }
 
+/// Код привязки предмета: скрипт, текст, чьи переменные ([`World::link_code_now`]).
+pub(crate) struct LinkCode {
+    script: usize,
+    text: String,
+    key: usize,
+}
+
 /// Откуда код цепочки.
 enum Src {
     /// Код состояния или привязки скрипта номер `script`; `key` — чьи переменные.
@@ -497,6 +504,34 @@ impl World {
                     .map(|l| (k, l.action_text.clone()))
             })
             .filter(|(_, t)| !t.trim().is_empty())
+    }
+
+    /// Код привязки предмета `item` как есть сейчас — исполнить его после того, как привязка снята
+    /// ([`World::freed_event`]).
+    pub(crate) fn link_code_now(&self, item: u32) -> Option<LinkCode> {
+        if !self.act_ready() {
+            return None;
+        }
+        let (script, text) = self.link_act_code(item)?;
+        let key = self.link_vars_key(script, item, &text);
+        Some(LinkCode { script, text, key })
+    }
+
+    /// Событие 40 предмета, который уничтожил `FreeItem`: привязка `link` уже снята. Код данных
+    /// предмет видит, в коде привязки `CurItem()` — 0.
+    pub(crate) fn freed_event(
+        &mut self,
+        (kind, name, id): (u8, &str, u32),
+        link: Option<LinkCode>,
+    ) {
+        self.destroyed_event(kind, name, id);
+        // Готовность кодов смотрели до снятия привязки: эта могла быть последней.
+        if let Some(LinkCode { script, text, key }) = link
+            && self.any_player()
+        {
+            let f = Fire::bare(ON_ITEM_DESTROY, 0);
+            self.act_one(0, f, 0, 0, Src::Script { script, text, key });
+        }
     }
 
     /// Чьи переменные у кода состояния корабля `ship` в скрипте `script` — состояния.

@@ -67,7 +67,7 @@ pub struct Kit {
     pub maps: Vec<MapInfo>,
 }
 
-fn exe_of(root: &Path) -> PathBuf {
+pub fn exe_of(root: &Path) -> PathBuf {
     if let Some(p) = std::env::var_os("MV_MATRIX_EXE")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
@@ -125,36 +125,47 @@ impl Kit {
 pub const KEEP_GEN_MAPS: usize = 20;
 
 pub fn prune_gen_maps(root: &Path, dirs: &[(PathBuf, bool)]) -> usize {
-    let Ok(rd) = std::fs::read_dir(root.join("Matrix").join("Map")) else {
-        return 0;
-    };
+    match try_prune(root, dirs) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("MatrixNet: очистка карт отложена, не удалось проверить повторы: {e}");
+            0
+        }
+    }
+}
+
+fn try_prune(root: &Path, dirs: &[(PathBuf, bool)]) -> std::io::Result<usize> {
     let got = received_maps(root);
-    let mut gens: Vec<(PathBuf, String, std::time::SystemTime)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            let m = e.metadata().ok()?;
-            let ours = mapfile::gen_map_name(&name) || got.contains(&name.to_lowercase());
-            (ours && m.is_file()).then_some((e.path(), name, m.modified().ok()?))
-        })
-        .collect();
+    let mut gens = Vec::new();
+    for e in std::fs::read_dir(root.join("Matrix").join("Map"))? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if (mapfile::gen_map_name(&name) || got.contains(&name.to_lowercase()))
+            && e.file_type()?.is_file()
+        {
+            gens.push((e.path(), name, e.metadata()?.modified()?));
+        }
+    }
     if gens.len() <= KEEP_GEN_MAPS {
-        return 0;
+        return Ok(0);
     }
     let mut named = std::collections::BTreeSet::new();
     for (dir, only_mp) in dirs {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for e in entries {
+            let e = e?;
             let low = e.file_name().to_string_lossy().to_lowercase();
             if !low.ends_with(".txt") || (*only_mp && !low.starts_with("mp_")) {
                 continue;
             }
-            let Ok(f) = std::fs::File::open(e.path()) else {
-                continue;
-            };
+            let f = std::fs::File::open(e.path())?;
             let mut first = String::new();
-            if std::io::BufRead::read_line(&mut std::io::BufReader::new(f), &mut first).is_err()
-                || !first.starts_with("# matrixnet replay")
-            {
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(f), &mut first)?;
+            if !first.starts_with("# matrixnet replay") {
                 continue;
             }
             if let Some(m) = super::replays::read_header(first.trim_end()).get("map") {
@@ -168,12 +179,13 @@ pub fn prune_gen_maps(root: &Path, dirs: &[(PathBuf, bool)]) -> usize {
         }
     }
     gens.sort_by_key(|g| std::cmp::Reverse(g.2));
-    gens.iter()
+    Ok(gens
+        .iter()
         .skip(KEEP_GEN_MAPS)
         .filter(|(p, name, _)| {
             !named.contains(&name.to_lowercase()) && std::fs::remove_file(p).is_ok()
         })
-        .count()
+        .count())
 }
 
 /// Полученные чужие свои карты (`ReceivedCustomMaps`): имена (строчными), чья последняя запись в `cm_maps.txt` — `got`;
@@ -356,29 +368,44 @@ pub fn ready(root: &Path) -> Result<PathBuf, String> {
     if !exe.is_file() {
         return Err(format!(
             "В папке {} нет движка боя FightsLab\\build\\MatrixGame\\MatrixGame.exe.\n\nНужен распакованный комплект \
-             MatrixNet v1.1.4 (папка с MatrixNet.exe).",
+             MatrixNet v1.1.4 (папка с MatrixNet.exe). Если движок там был, его мог убрать антивирус.",
             root.display()
         ));
     }
-    let first_run = [
-        "CFG\\robots.dat",
-        "DATA\\robots.pkg",
-        "FightsLab\\maps\\manifest.txt",
-    ]
-    .iter()
-    .find(|f| !root.join(f).is_file());
-    if let Some(f) = first_run {
+    if let Some(f) = lacks(root) {
         return Err(format!(
-            "Комплект MatrixNet ещё не готов: в папке {} нет {f}.\n\nЗапустите один раз MatrixNet.exe из этой папки — \
-             первый запуск подключает данные игры и собирает список карт. Потом вернитесь сюда.",
+            "Комплект MatrixNet ещё не готов: в папке {} нет {f}.\n\nОткройте в главном меню «Планетарные бои» и нажмите \
+             «Мультиплеер»: Multiverse подготовит его сам.",
             root.display()
         ));
     }
     Ok(exe)
 }
 
+/// Чего не хватает из файлов первого запуска ([`super::prepare`]).
+pub fn lacks(root: &Path) -> Option<&'static str> {
+    let first_run = [
+        "CFG\\robots.dat",
+        "DATA\\robots.pkg",
+        "FightsLab\\maps\\manifest.txt",
+    ];
+    first_run.into_iter().find(|f| !root.join(f).is_file())
+}
+
+/// Текстуры первого запуска дописаны: этот файл — последний из них (`dist/SetupArt.cs` MatrixNet). Бой идёт и без них,
+/// но цвета сторон неполные.
+pub fn painted(root: &Path) -> bool {
+    root.join("Matrix\\IFace\\flautopan.png").is_file()
+}
+
 /// Папка комплекта MatrixNet в архиве Multiverse — рядом с программой.
 pub const BUNDLED: &str = "MatrixNet";
+
+/// Комплект рядом с программой, если он там есть.
+pub fn bundled() -> Option<PathBuf> {
+    let root = std::env::current_exe().ok()?.parent()?.join(BUNDLED);
+    looks_like_kit(&root).then_some(root)
+}
 
 /// Где искать комплект, по порядку (без повторов): `MV_MATRIXNET_DIR`, папка вокруг
 /// `MV_MATRIX_EXE`, комплект из архива Multiverse ([`BUNDLED`] рядом с программой — раньше соседей игры: у всех
@@ -463,6 +490,45 @@ pub struct Settings {
     pub nologs: bool,
     /// Случайный id игрока для журналов боёв (16 hex, делается при первом бое, `playerid`).
     pub playerid: String,
+    /// Не сохранять пустые настройки поверх файла, который не удалось прочитать.
+    pub read_error: Option<String>,
+}
+
+fn read_optional(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+/// Временный файл рядом с назначением. При любой ошибке прежняя версия остаётся на месте.
+pub(super) fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "part.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = write(&mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub(super) fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    replace_with(path, |f| f.write_all(data))
 }
 
 impl Settings {
@@ -520,22 +586,33 @@ impl Settings {
         if cfg!(test) {
             return Self::default();
         }
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| Self::parse(&t))
-            .unwrap_or_default()
+        Self::path().map_or_else(Self::default, |p| Self::read_path(&p))
     }
 
-    pub fn save(&self) {
+    fn read_path(path: &Path) -> Self {
+        match read_optional(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) => Self {
+                read_error: Some(format!("Не удалось прочитать настройки MatrixNet: {e}")),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn save_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(error) = &self.read_error {
+            return Err(error.clone());
+        }
+        replace(path, self.text().as_bytes())
+            .map_err(|e| format!("Настройки MatrixNet не сохранены: {e}"))
+    }
+
+    pub fn save(&self) -> Result<(), String> {
         if cfg!(test) {
-            return;
+            return Ok(());
         }
-        if let Some(p) = Self::path() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(p, self.text());
-        }
+        let path = Self::path().ok_or("Не найдена папка настроек MatrixNet")?;
+        self.save_path(&path)
     }
 }
 
@@ -601,18 +678,18 @@ fn seats_path() -> Option<PathBuf> {
 }
 
 /// Запомнить жетон места в папке пользователя (тесты профиль не трогают).
-pub fn keep_seat(server: &str, room: i32, name: &str, token: &str) {
+pub fn keep_seat(server: &str, room: i32, name: &str, token: &str) -> Result<(), String> {
     if cfg!(test) || !seat_token_ok(token) {
-        return;
+        return Ok(());
     }
-    let Some(p) = seats_path() else {
-        return;
-    };
-    let old = std::fs::read_to_string(&p).unwrap_or_default();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(&p, seats_with(&old, &seat_key(server, room, name), token));
+    let path = seats_path().ok_or("Не найдена папка настроек MatrixNet")?;
+    update_seats(&path, &seat_key(server, room, name), token)
+        .map_err(|e| format!("Место для возврата в бой не сохранено: {e}"))
+}
+
+fn update_seats(path: &Path, key: &str, token: &str) -> std::io::Result<()> {
+    let old = read_optional(path)?;
+    replace(path, seats_with(&old, key, token).as_bytes())
 }
 
 /// Жетон места, запомненный для комнаты сервера; нет — пусто.

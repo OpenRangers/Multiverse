@@ -371,6 +371,37 @@ fn loot_pool(cfg: &CfgTree, pool: u8) -> Vec<LootKind<'_>> {
     kinds
 }
 
+fn loot_choice<T>(pool: &[T], z: u32) -> Option<&T> {
+    pool.get((z as usize).checked_rem(pool.len())?)
+}
+
+/// Пул кладов для генератора галактики. Из всех свойств выбранного
+/// предмета на тяги влияет только создание дрона транклюкатора.
+#[derive(Clone, Debug)]
+pub struct TreasurePool(Vec<bool>);
+
+impl TreasurePool {
+    pub fn from_cfg(cfg: &CfgTree) -> Self {
+        Self(
+            loot_pool(cfg, POOL_TREASURE)
+                .into_iter()
+                .map(|k| matches!(k, LootKind::Artifact(TRANCLUCATOR)))
+                .collect(),
+        )
+    }
+
+    /// None — нет ни одного предмета, тяг укладки тоже нет.
+    pub fn drone(&self, z: u32) -> Option<bool> {
+        loot_choice(&self.0, z).copied()
+    }
+}
+
+impl Default for TreasurePool {
+    fn default() -> Self {
+        Self::from_cfg(&CfgTree::default())
+    }
+}
+
 /// Цены предметов дрона, кроме корпуса (первого в списке), и артефактов, надетых и нет.
 fn drone_worth(drone: &Ship) -> i64 {
     let hull = usize::from(crate::drone::has_hull(drone));
@@ -412,10 +443,8 @@ impl World {
         let cfg = Arc::clone(&self.cfg_lang);
         let id = self.ai.next_item_id;
         let kinds = loot_pool(&cfg, pool);
-        if kinds.is_empty() {
-            return None;
-        }
-        Some(match kinds[z as usize % kinds.len()] {
+        // У пустого списка нет выбранного элемента.
+        Some(match *loot_choice(&kinds, z)? {
             LootKind::Artifact(kind) => self.artifact_look(kind, owner, receiver),
             LootKind::Custom(block) => self.custom_art_look(block, owner, receiver),
             LootKind::Useless(block) => GearItem {

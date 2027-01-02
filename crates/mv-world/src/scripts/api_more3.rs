@@ -294,8 +294,10 @@ impl Host<'_> {
                         return Err(format!("ShipOrder: нет поля {axis}"));
                     };
                     let old = *f;
-                    if let Some(v) = a.get(2) {
-                        *f = v.as_f64();
+                    if let Some(v) = a.get(2)
+                        && let Some(n) = super::finite_number(v)
+                    {
+                        *f = n;
                     }
                     return Ok(Value::Float(old));
                 }
@@ -400,6 +402,15 @@ impl Host<'_> {
                 let old = s.ai.home;
                 if let Some(v) = new {
                     s.ai.home = Self::obj(v, REF_PLANET).unwrap_or(0);
+                    if s.look.label == crate::ai::view::LABEL_MILITARY {
+                        let home = s.ai.home;
+                        for list in self.w.military_order.values_mut() {
+                            list.retain(|&id| id != sid);
+                        }
+                        if home != 0 {
+                            self.w.military_order.entry(home).or_default().push(sid);
+                        }
+                    }
                 }
                 Value::Dword(if old == 0 { 0 } else { REF_PLANET | old })
             }
@@ -528,7 +539,11 @@ impl Host<'_> {
         let n = a[2].as_i64();
         if let Some(p) = Self::obj(&a[0], REF_PLANET).and_then(|p| self.w.planets.get_mut(&p)) {
             let c = &mut p.econ.market[k].count;
-            *c = (i64::from(*c) + n).clamp(0, i64::from(i32::MAX)) as i32;
+            let delta = n as i32;
+            *c = c.wrapping_add(delta);
+            if delta < 0 && *c < 0 {
+                self.w.script_flow.oversold |= 1 << k;
+            }
             return Ok(Value::Int(*c));
         }
         let Some(s) = Self::obj(&a[0], REF_SHIP).and_then(|id| self.w.ships.get_mut(&id)) else {
@@ -536,14 +551,18 @@ impl Host<'_> {
         };
         if let Some(m) = s.market.as_mut() {
             let c = &mut m[k].count;
-            *c = (i64::from(*c) + n).clamp(0, i64::from(i32::MAX)) as i32;
+            let delta = n as i32;
+            *c = c.wrapping_add(delta);
+            if delta < 0 && *c < 0 {
+                self.w.script_flow.oversold |= 1 << k;
+            }
             return Ok(Value::Int(*c));
         }
-        let old = i64::from(s.ai.cargo[k].count);
-        let new = (old + n).clamp(0, i64::from(u32::MAX));
-        s.ai.cargo[k].count = new as u32;
-        s.gear.cargo = (i64::from(s.gear.cargo) + new - old).max(0) as u32;
-        Ok(Value::Int(new as i32))
+        let delta = super::cargo_delta(s, k, n);
+        let c = &mut s.ai.cargo[k].count;
+        *c = (i64::from(*c) + delta) as u32;
+        s.gear.cargo = (i64::from(s.gear.cargo) + delta).max(0) as u32;
+        Ok(Value::Int(i32::try_from(*c).unwrap_or(i32::MAX)))
     }
 
     /// `StateIs(к, имя1[, имя2…])`: 1, если состояние привязки корабля — одно из имён. Привязка — [`Host::binding`]:

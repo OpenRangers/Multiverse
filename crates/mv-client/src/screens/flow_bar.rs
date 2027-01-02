@@ -247,6 +247,14 @@ impl FlowBar {
         true
     }
 
+    /// Панель скрылась или окно потеряло фокус. Отпускания в этом окне может не быть.
+    pub fn cancel(&mut self) {
+        self.hover = None;
+        self.press = None;
+        self.down = false;
+        self.drag = None;
+    }
+
     /// Отпускание: съедено ли и что сделать.
     pub fn mouse_up(&mut self, x: i32, y: i32) -> (bool, Option<Act>) {
         let press = self.press.take();

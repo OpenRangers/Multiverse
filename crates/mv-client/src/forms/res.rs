@@ -521,7 +521,7 @@ impl Res {
 
     /// Картинка с листом кадров по ключу — сразу, мимо фонового загрузчика (системный курсор, `cursor.rs`).
     pub fn load_now(&self, key: &str) -> Option<(mv_media::Rgba, Option<crate::assets::Sheet>)> {
-        crate::assets::load_any(&self.vfs, &[self.path(key)?])
+        crate::assets::load_any(&self.vfs, &self.load_paths(key)?)
     }
 
     /// Картинку или лист кадров `key` — сразу, мимо очереди фонового загрузчика. Уже есть — ничего.
@@ -549,8 +549,12 @@ impl Res {
         })
     }
 
-    /// Что читать загрузчику по ключу: `cover:<W>x<H>:<ключ>` — фон под экран ([`super::draw::cover_key`]), иначе — файл.
+    /// Что читать загрузчику по ключу: `cover:<W>x<H>:<ключ>` — фон под экран ([`super::draw::cover_key`]),
+    /// `pack:<W>x<H>:<ключ>` — перестроенная рамка ([`super::draw::pack_key`]), иначе — файл.
     fn load_paths(&self, key: &str) -> Option<Vec<String>> {
+        if let Some((size, file)) = key.strip_prefix("pack:").and_then(|r| r.split_once(':')) {
+            return (self.path(file)).map(|p| vec!["pack".into(), size.into(), p]);
+        }
         match key.strip_prefix("cover:").and_then(|r| r.split_once(':')) {
             Some((size, file)) => self
                 .path(file)
@@ -601,13 +605,14 @@ impl Res {
 
     /// Кэш надписей дорос до [`TEXT_KEEP`] — освободить все его текстуры: надписи с меняющимися числами (деньги,
     /// день, расстояния) копили текстуры весь запуск. Нужные надписи растрируются заново.
-    pub fn trim_text(&mut self, gfx: &mut Gfx) {
+    /// Освобождаются они после показа: часть уже стоит в этом кадре.
+    pub fn trim_text(&mut self) {
         if self.text.len() < TEXT_KEEP {
             return;
         }
         self.generation = next_generation();
         for (t, _) in self.text.drain().filter_map(|(_, v)| v) {
-            gfx.free(t);
+            crate::gfx::free_later(t);
         }
     }
 
@@ -673,8 +678,7 @@ impl Res {
     /// Заказать картинку `key` заранее; большой фон — сразу под экран `size`.
     pub fn preload_key(&mut self, size: (i32, i32), key: &str) {
         if self.path(key).is_some() {
-            let k = super::draw::cover_key(size, key);
-            let _ = self.pic(k.as_deref().unwrap_or(key));
+            let _ = self.pic(&super::draw::screen_key(size, key));
         }
     }
 

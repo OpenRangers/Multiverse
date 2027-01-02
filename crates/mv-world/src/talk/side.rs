@@ -60,7 +60,7 @@ impl World {
         let has = self
             .ships
             .get(&sid)
-            .is_none_or(|s| s.ai.programs[PROG_SABCRACK] != 0);
+            .is_none_or(|s| s.ai.programs[PROG_SABCRACK] > 0);
         !terron_beaten
             && !has
             && n > self.rules.balance.station_service.begins
@@ -114,7 +114,10 @@ impl World {
                     price
                 };
                 let s = self.ships.get_mut(&sid)?;
-                s.ai.money = (i64::from(s.ai.money) - paid).max(0) as u32;
+                if i64::from(s.ai.money) < paid {
+                    return None;
+                }
+                s.ai.money -= paid as u32;
                 s.ai.programs[PROG_SABCRACK] = 1;
                 let key = if *half { "PBAfterOkHalf" } else { "PBAfterOk" };
                 (
@@ -206,8 +209,22 @@ impl World {
     /// планета и корабли клана — не ниже 45, планеты и корабли коалиции — не выше 20; обратно — владелец := раса,
     /// коалиция — не ниже 45, главная пиратская и клан — не выше 20. Корабли — рейнджеры, пираты, транспорты, лайнеры и
     /// дипломаты не под скриптом (воины не трогаются). События: массовое изменение планет `[0, 20, 31]` в пираты или
-    /// `[1, 45, 31]` обратно с проверкой «ненавистник», затем `PlayerChangesSide`.
+    /// `[1, 45, 31]` обратно с проверкой «ненавистник», затем `PlayerChangesSide`. За игроком идёт вся партия
+    /// ([`World::party_changes_side`]), событие одно.
     pub(crate) fn player_change_side(&mut self, sid: ShipId, to_pirate: bool, price: i64) {
+        self.take_side(sid, to_pirate, price);
+        self.party_changes_side(sid, to_pirate);
+        self.station_sound(sid, "Sound.Sell");
+        self.ai.events.push(crate::aidata::GalaxyEvent {
+            kind: "PlayerChangesSide".into(),
+            day: self.day as i32,
+            data: vec![i32::from(to_pirate)],
+            texts: Vec::new(),
+        });
+    }
+
+    /// Сторона, плата и отношения одного игрока `sid`.
+    pub(crate) fn take_side(&mut self, sid: ShipId, to_pirate: bool, price: i64) {
         let day = self.day;
         if let Some(s) = self.ships.get_mut(&sid) {
             s.ai.money = (i64::from(s.ai.money) - price).max(0) as u32;
@@ -219,13 +236,6 @@ impl World {
             self.ach_max(sid, "SIDECHANGER", n);
         }
         self.side_relations(sid, to_pirate);
-        self.station_sound(sid, "Sound.Sell");
-        self.ai.events.push(crate::aidata::GalaxyEvent {
-            kind: "PlayerChangesSide".into(),
-            day: day as i32,
-            data: vec![i32::from(to_pirate)],
-            texts: Vec::new(),
-        });
     }
 
     /// Отношения к игроку `sid` после смены стороны — режимы «не выше» и «не ниже», без обаяния.

@@ -12,9 +12,7 @@ pub struct OwnNews {
 }
 
 const OWN_NEWS_MAX: usize = 100;
-/// Наибольшая длина записи журнала — поле ввода.
-const RECORD_MAX: usize = 500;
-const SCRIPT_RECORD_MAX: usize = 4000;
+pub const RECORD_MAX: usize = 4000;
 /// Записей в журнале, не больше: при открытии он уходит игроку целиком.
 const RECORDS: usize = 2000;
 
@@ -34,7 +32,7 @@ pub(crate) fn trim_records(journal: &mut Vec<(i32, String)>) {
         journal.drain(..journal.len() - RECORDS);
     }
     for (_, text) in journal {
-        if let Some((end, _)) = text.char_indices().nth(SCRIPT_RECORD_MAX) {
+        if let Some((end, _)) = text.char_indices().nth(RECORD_MAX) {
             text.truncate(end);
         }
     }

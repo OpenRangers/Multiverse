@@ -28,10 +28,10 @@ async fn write_commands(
     mut wr: impl tokio::io::AsyncWrite + Unpin,
     mut commands: tmpsc::UnboundedReceiver<ClientMsg>,
     after: std::time::Duration,
-) {
+) -> Result<(), mv_proto::NetError> {
     loop {
         let msg = match tokio::time::timeout(after, commands.recv()).await {
-            Ok(None) => break,
+            Ok(None) => return Ok(()),
             Ok(Some(msg)) => msg,
             Err(_) => ClientMsg::Ping {
                 idle: None,
@@ -39,9 +39,7 @@ async fn write_commands(
                 rtt: None,
             },
         };
-        if write_msg(&mut wr, &msg).await.is_err() {
-            break;
-        }
+        write_msg(&mut wr, &msg).await?;
     }
 }
 
@@ -65,6 +63,8 @@ pub struct FileOnWay {
     at: AtomicU32,
     len: AtomicU32,
     up_at: AtomicU32,
+    /// Отмена, пока ещё устанавливается связь. Штатный выход передаёт Net в leaving целиком.
+    cancel: tokio::sync::Notify,
     up_len: AtomicU32,
 }
 
@@ -135,6 +135,12 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<'_, W> 
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut *self.wr).poll_shutdown(cx)
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.file.cancel.notify_one();
     }
 }
 
@@ -558,9 +564,14 @@ fn start_reader(addr: String, first: Vec<ClientMsg>) -> Net {
                 let _ = ev_tx.send(NetEvent::Lost("связь с хостом потеряна".into()));
             };
             // Экран закрыт (`Net` выброшен) — очередь команд закрыта: связь рвётся.
+            // Не ушла запись — связи нет, и об этом надо сказать: чат лобби иначе молчал бы до закрытия экрана.
             tokio::select! {
                 _ = read => {}
-                _ = write_commands(wr,cmd_rx,ping) => {}
+                result = write_commands(wr,cmd_rx,ping) => {
+                    if let Err(e) = result {
+                        let _ = ev_tx.send(NetEvent::Lost(format!("связь с хостом потеряна: {e}")));
+                    }
+                }
             }
         });
     });
@@ -624,120 +635,168 @@ pub fn start_route(addr: String, route: Route, hello: Hello) -> Net {
             }
         };
         rt.block_on(async move {
-            // Сначала проверяем версию, в том числе до передачи файла партии.
-            if matches!(route, Route::Create { .. })
-                && let Err(e) = fetch_hub_list(&addr).await
-            {
-                let _ = ev_tx.send(NetEvent::Lost(e));
-                return;
-            }
-            let sock = match connect(&addr).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = ev_tx.send(NetEvent::Lost(match e.kind() {
-                        std::io::ErrorKind::TimedOut => format!("{addr} не отвечает"),
-                        _ => format!("нет связи с {addr}: {e}"),
-                    }));
-                    return;
-                }
-            };
-            let _ = sock.set_nodelay(true);
-            let (mut rd, mut wr) = sock.into_split();
-            let made = match &route {
-                Route::Create { password, .. } => Some(password.clone()),
-                _ => None,
-            };
-            let (room, key) = match hub_enter(&mut rd, &mut wr, route, &ev_tx, &on_way).await {
-                Ok(k) => k,
-                Err(e) => {
+            let enter = async {
+                // Сначала проверяем версию, в том числе до передачи файла партии.
+                if matches!(route, Route::Create { .. })
+                    && let Err(e) = fetch_hub_list(&addr).await
+                {
                     let _ = ev_tx.send(NetEvent::Lost(e));
-                    return;
+                    return None;
                 }
-            };
-            let hello = hello(key);
-            let ping = ping_after(&hello);
-            // Пароль партии — до входа; свою новую комнату помним с её паролем.
-            let place = room.map_or_else(|| addr.clone(), |n| format!("{addr}#{n}"));
-            if let Some(p) = made {
-                remember_password(&place, &p);
-            }
-            if matches!(hello, ClientMsg::Hello { .. } | ClientMsg::Join { .. })
-                && let Some(p) = password_for(&place)
-                && let Err(e) = write_msg(&mut wr, &ClientMsg::PartyPassword(p)).await
-            {
-                let _ = ev_tx.send(NetEvent::Lost(e.to_string()));
-                return;
-            }
-            if let Err(e) = write_msg(&mut wr, &hello).await {
-                let _ = ev_tx.send(NetEvent::Lost(e.to_string()));
-                return;
-            }
-            let writer = tokio::spawn(write_commands(wr, cmd_rx, ping));
-            let mut welcomed = false;
-            let mut refusal = None;
-            let mut save = mv_proto::SaveParts::default();
-            let mut texts = mv_proto::MessageTexts::default();
-            let notes = crate::screens::announce::Link::new();
-            loop {
-                match mv_proto::read_game(&mut rd).await {
-                    Ok((m, timing, n, r, d)) => {
-                        on_way.heard(&m);
-                        // Сохранение партии хаба идёт кусками: окну — целым, серверу — ответ на каждый кусок.
-                        let (m, reply) = save.feed(m);
-                        if reply && let Some(tx) = replies.upgrade() {
-                            let _ = tx.send(ClientMsg::SaveGot);
-                        }
-                        let mut m = match m {
-                            None | Some(ServerMsg::Pong { t: IDLE_PING, .. }) => continue,
-                            Some(m) if notes.heard(&m) => continue,
-                            Some(ServerMsg::SaveFile { name, gz }) if name == mv_proto::HISTORY_FILE => {
-                                match films(&gz) {
-                                    Some(m) => m,
-                                    None => continue,
-                                }
-                            }
-                            Some(m) => m,
-                        };
-                        texts.fill(&mut m);
-                        if crate::turn_bench::active() {
-                            match &m {
-                                ServerMsg::DayResult{day,..} => eprintln!("turn_receive day={day} us={} bytes={n} read_us={} decode_us={} timing={timing:?}",crate::turn_bench::us(),r.as_micros(),d.as_micros()),
-                                ServerMsg::SaveFile{..} => eprintln!("save_receive us={} bytes={n} read_us={} decode_us={}",crate::turn_bench::us(),r.as_micros(),d.as_micros()),
-                                _ => {}
-                            }
-                        }
-                        match &m {
-                            ServerMsg::Error(reason) if !welcomed => {
-                                crate::selfupdate::refused(reason);
-                                refusal = Some(reason.clone())
-                            }
-                            ServerMsg::PasswordNeeded { wrong } => {
-                                refusal = Some(password_text(*wrong))
-                            }
-                            ServerMsg::Welcome { .. } => {
-                                welcomed = true;
-                                refusal = None;
-                            }
-                            _ => {}
-                        }
-                        if ev_tx.send(NetEvent::Msg(Box::new(m), timing)).is_err() {
-                            break;
-                        }
-                    }
+                let sock = match connect(&addr).await {
+                    Ok(s) => s,
                     Err(e) => {
-                        // При отказе до входа EOF лишь завершает обмен. В центре окна нужна причина от хоста.
-                        let reason = refusal.unwrap_or_else(|| format!("связь потеряна: {e}"));
-                        let _ = ev_tx.send(NetEvent::Lost(reason));
-                        break;
+                        let _ = ev_tx.send(NetEvent::Lost(match e.kind() {
+                            std::io::ErrorKind::TimedOut => format!("{addr} не отвечает"),
+                            _ => format!("нет связи с {addr}: {e}"),
+                        }));
+                        return None;
                     }
+                };
+                let _ = sock.set_nodelay(true);
+                let (mut rd, mut wr) = sock.into_split();
+                let made = match &route {
+                    Route::Create { password, .. } => Some(password.clone()),
+                    _ => None,
+                };
+                let (room, key) = match hub_enter(&mut rd, &mut wr, route, &ev_tx, &on_way).await {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = ev_tx.send(NetEvent::Lost(e));
+                        return None;
+                    }
+                };
+                let hello = hello(key);
+                let ping = ping_after(&hello);
+                // Пароль партии — до входа; свою новую комнату помним с её паролем.
+                let place = room.map_or_else(|| addr.clone(), |n| format!("{addr}#{n}"));
+                if let Some(p) = made {
+                    remember_password(&place, &p);
                 }
-            }
-            writer.abort();
+                if matches!(hello, ClientMsg::Hello { .. } | ClientMsg::Join { .. })
+                    && let Some(p) = password_for(&place)
+                    && let Err(e) = write_msg(&mut wr, &ClientMsg::PartyPassword(p)).await
+                {
+                    let _ = ev_tx.send(NetEvent::Lost(e.to_string()));
+                    return None;
+                }
+                if let Err(e) = write_msg(&mut wr, &hello).await {
+                    let _ = ev_tx.send(NetEvent::Lost(e.to_string()));
+                    return None;
+                }
+                Some((rd, wr, ping))
+            };
+            // Отмена покрывает и запрос версии, и передачу файла. При одновременном
+            // ответе хаба и закрытии экрана не посылаем HubCreate.
+            let (rd, wr, ping) = tokio::select! {
+                biased;
+                _ = on_way.cancel.notified() => return,
+                result = enter => match result {
+                    Some(link) => link,
+                    None => return,
+                },
+            };
+            exchange(rd, wr, cmd_rx, ping, &ev_tx, replies, &on_way).await;
         });
     });
     Net {
         tx: cmd_tx,
         rx: ev_rx,
         file,
+    }
+}
+
+/// Читать сообщения, пока идёт и запись. Закрытая окном очередь — штатный конец,
+/// ошибка записи — обрыв, даже если сервер оставил чтение открытым.
+async fn exchange(
+    mut rd: impl tokio::io::AsyncRead + Unpin,
+    wr: impl tokio::io::AsyncWrite + Unpin,
+    cmd_rx: tmpsc::UnboundedReceiver<ClientMsg>,
+    ping: std::time::Duration,
+    ev_tx: &mpsc::Sender<NetEvent>,
+    replies: tmpsc::WeakUnboundedSender<ClientMsg>,
+    on_way: &FileOnWay,
+) {
+    let mut refusal = None;
+    let read = async {
+        let mut welcomed = false;
+        let mut save = mv_proto::SaveParts::default();
+        let mut journal = mv_proto::JournalParts::default();
+        let mut texts = mv_proto::MessageTexts::default();
+        let notes = crate::screens::announce::Link::new();
+        loop {
+            match mv_proto::read_game(&mut rd).await {
+                Ok((m, timing, n, r, d)) => {
+                    on_way.heard(&m);
+                    // Сохранение партии хаба идёт кусками: окну — целым, серверу — ответ на каждый кусок.
+                    let Some(m) = journal.feed(m) else {
+                        continue;
+                    };
+                    let (m, reply) = save.feed(m);
+                    if reply && let Some(tx) = replies.upgrade() {
+                        let _ = tx.send(ClientMsg::SaveGot);
+                    }
+                    let mut m = match m {
+                        None | Some(ServerMsg::Pong { t: IDLE_PING, .. }) => continue,
+                        Some(m) if notes.heard(&m) => continue,
+                        Some(ServerMsg::SaveFile { name, gz })
+                            if name == mv_proto::HISTORY_FILE =>
+                        {
+                            match films(&gz) {
+                                Some(m) => m,
+                                None => continue,
+                            }
+                        }
+                        Some(m) => m,
+                    };
+                    texts.fill(&mut m);
+                    if crate::turn_bench::active() {
+                        match &m {
+                            ServerMsg::DayResult { day, .. } => eprintln!(
+                                "turn_receive day={day} us={} bytes={n} read_us={} decode_us={} timing={timing:?}",
+                                crate::turn_bench::us(),
+                                r.as_micros(),
+                                d.as_micros()
+                            ),
+                            ServerMsg::SaveFile { .. } => eprintln!(
+                                "save_receive us={} bytes={n} read_us={} decode_us={}",
+                                crate::turn_bench::us(),
+                                r.as_micros(),
+                                d.as_micros()
+                            ),
+                            _ => {}
+                        }
+                    }
+                    match &m {
+                        ServerMsg::Error(reason) if !welcomed => {
+                            crate::selfupdate::refused(reason);
+                            refusal = Some(reason.clone())
+                        }
+                        ServerMsg::PasswordNeeded { wrong } => {
+                            refusal = Some(password_text(*wrong))
+                        }
+                        ServerMsg::Welcome { .. } => {
+                            welcomed = true;
+                            refusal = None;
+                        }
+                        _ => {}
+                    }
+                    if ev_tx.send(NetEvent::Msg(Box::new(m), timing)).is_err() {
+                        break Ok(());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    };
+    let result = tokio::select! {
+        // Если хост уже прислал отказ, прочитать его раньше ошибки записи.
+        biased;
+        result = read => result,
+        result = write_commands(wr, cmd_rx, ping) => result,
+    };
+    if let Err(e) = result {
+        let reason = refusal.unwrap_or_else(|| format!("связь потеряна: {e}"));
+        let _ = ev_tx.send(NetEvent::Lost(reason));
     }
 }

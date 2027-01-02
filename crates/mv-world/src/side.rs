@@ -188,7 +188,7 @@ impl World {
     /// Скриптовый пересчёт стороны: `StarCustomFaction(звезда, "")`. Счёт по
     /// положениям кораблей «кто считается» без поправок; обнуление счётчиков побед в системе у рейнджеров, транспортов,
     /// пиратов и военных звезды; решение — первая подошедшая ветка; сторона и прежняя — одна; планеты и бой. Без
-    /// новостей, итогов войны и наград. Без игрока — ничего. Ожидающая церемония и вклад снимаются вместе со счётчиками.
+    /// новостей, итогов войны, наград и достижений стороны. Без игрока — ничего. Ожидающая церемония и вклад снимаются вместе со счётчиками.
     pub(crate) fn script_side(&mut self, star: StarId) {
         if !self.ships.values().any(|s| self.is_player_ship(s)) {
             return;
@@ -272,7 +272,6 @@ impl World {
                 };
             }
         }
-        let was = self.stars.get(&star).map(|s| s.ai.control[0]);
         if let Some(st) = self.stars.get_mut(&star) {
             st.ai.control[0] = side;
             st.ai.control[1] = side;
@@ -280,9 +279,6 @@ impl World {
             if side == SIDE_DOMINATORS {
                 st.ai.control[2] = series;
             }
-        }
-        if was != Some(side) {
-            self.side_achievements(star, side);
         }
         let free: Vec<ShipId> = self
             .ships
@@ -303,7 +299,7 @@ impl World {
         }
     }
 
-    /// Достижения мира при переходе звезды `star` к стороне `to`: звезда Террона при создании
+    /// Достижения мира при захвате звезды `star` стороной `to` обычной проверкой стороны: звезда Террона при создании
     /// галактики ([`crate::aidata::AiWorld::piece_star`]) — к пиратам или коалиции: `PIECECREATOR`; все звёзды под
     /// пиратами — `PIRATESYSTEMS`.
     fn side_achievements(&mut self, star: StarId, to: u8) {

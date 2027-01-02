@@ -179,7 +179,7 @@ fn append_map_files(list: &mut Vec<Entry>, paths: impl Iterator<Item = std::path
 }
 
 /// Номер карты — цифры имени блока.
-fn number(id: &str) -> Option<usize> {
+pub(super) fn number(id: &str) -> Option<usize> {
     let d: String = id.chars().filter(char::is_ascii_digit).collect();
     d.parse().ok()
 }
@@ -233,7 +233,7 @@ pub struct LoadBattle {
     tex: Option<TexId>,
     last_click: Option<(usize, std::time::Instant)>,
     /// Второе нажатие по той же строке — «Старт» на отпускании.
-    start_req: bool,
+    start_req: Option<usize>,
     caps: BTreeMap<String, (i32, i32, u32, u32)>,
     /// Нажатые части полос списка и описания.
     sb: Sb,
@@ -282,7 +282,7 @@ impl LoadBattle {
             pic_dirty: false,
             tex: None,
             last_click: None,
-            start_req: false,
+            start_req: None,
             sb: Sb::default(),
             msg_sb: Sb::default(),
             font: super::textscroll::font_key(form, &super::textscroll::MESSAGE)
@@ -329,6 +329,8 @@ impl LoadBattle {
 
     /// Вкладка: список с начала, выбрана первая запись.
     pub fn set_tab(&mut self, form: &mut Form, res: &Res, k: i32) {
+        self.last_click = None;
+        self.start_req = None;
         self.tab = k;
         let mut rows: Vec<usize> = (0..self.list.len())
             .filter(|&i| self.list[i].group == k)
@@ -732,10 +734,12 @@ impl LoadBattle {
             return;
         };
         let now = std::time::Instant::now();
+        let entry = self.rows[n];
         self.start_req = self
             .last_click
-            .is_some_and(|(r, t)| r == n && now.duration_since(t).as_millis() < 500);
-        self.last_click = Some((n, now));
+            .is_some_and(|(r, t)| r == entry && now.duration_since(t).as_millis() < 500)
+            .then_some(entry);
+        self.last_click = Some((entry, now));
         self.select(form, res, Some(n));
     }
 
@@ -786,7 +790,12 @@ impl LoadBattle {
                 _ => {}
             }
         }
-        if std::mem::take(&mut self.start_req) && clicks.is_empty() {
+        if self
+            .start_req
+            .take()
+            .is_some_and(|i| self.sel.is_some_and(|n| self.rows[n] == i))
+            && clicks.is_empty()
+        {
             return self.start();
         }
         None

@@ -26,6 +26,8 @@ pub struct GameCursor {
     /// Системный курсор спрятан (рисуется в кадре или курсора нет).
     hidden: bool,
     blank: Option<CustomCursor>,
+    /// Во сколько раз растянут кадр ([`Gfx::stretch_scale`]): картинки сделаны под него.
+    scale: f32,
     started: Instant,
 }
 
@@ -37,6 +39,7 @@ impl GameCursor {
             shown: None,
             hidden: false,
             blank: None,
+            scale: 1.,
             started: Instant::now(),
         }
     }
@@ -73,9 +76,16 @@ impl GameCursor {
             self.set_hidden(el, gfx, true);
             return;
         }
+        // Кадр растянут на экран — курсор растёт вместе с ним, как при смене режима монитора.
+        let scale = gfx.stretch_scale();
+        if scale != self.scale {
+            self.scale = scale;
+            self.anims.clear();
+            self.shown = None;
+        }
         let (key, sme) = forms::draw::cursor_key(res, name);
         if !self.anims.contains_key(&key) {
-            let a = load(el, res, &key, sme);
+            let a = load(el, res, &key, sme, scale);
             self.anims.insert(key.clone(), a);
         }
         let Some(Some(a)) = self.anims.get(&key) else {
@@ -124,8 +134,58 @@ impl GameCursor {
     }
 }
 
+/// Картинка курсора в `scale` раз больше: плавно, с учётом прозрачности.
+fn scaled(px: Vec<u8>, (w, h): (u32, u32), scale: f32) -> (Vec<u8>, u32, u32) {
+    let side = |v: u32| ((v as f32 * scale).round() as u32).clamp(1, 2048);
+    let to = (side(w), side(h));
+    if to == (w, h) {
+        return (px, w, h);
+    }
+    let axis = |i: u32, from: u32, to: u32| {
+        let at = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0., from as f32 - 1.);
+        let a = at as u32;
+        (a, (a + 1).min(from - 1), at - a as f32)
+    };
+    let mut out = Vec::with_capacity((to.0 * to.1 * 4) as usize);
+    for y in 0..to.1 {
+        let (y0, y1, fy) = axis(y, h, to.1);
+        for x in 0..to.0 {
+            let (x0, x1, fx) = axis(x, w, to.0);
+            let mut sum = [0f32; 4];
+            for (cx, cy, k) in [
+                (x0, y0, (1. - fx) * (1. - fy)),
+                (x1, y0, fx * (1. - fy)),
+                (x0, y1, (1. - fx) * fy),
+                (x1, y1, fx * fy),
+            ] {
+                let p = &px[((cy * w + cx) * 4) as usize..][..4];
+                let a = f32::from(p[3]) * k;
+                for c in 0..3 {
+                    sum[c] += f32::from(p[c]) * a;
+                }
+                sum[3] += a;
+            }
+            let a = sum[3];
+            let colour = |v: f32| if a > 0. { (v / a).round() as u8 } else { 0 };
+            out.extend([
+                colour(sum[0]),
+                colour(sum[1]),
+                colour(sum[2]),
+                a.round() as u8,
+            ]);
+        }
+    }
+    (out, to.0, to.1)
+}
+
 /// Кадры картинки `key` системными курсорами; точка курсора — `sme` (сдвиг картинки от точки мыши).
-fn load(el: &ActiveEventLoop, res: &forms::res::Res, key: &str, sme: (i32, i32)) -> Option<Anim> {
+fn load(
+    el: &ActiveEventLoop,
+    res: &forms::res::Res,
+    key: &str,
+    sme: (i32, i32),
+    scale: f32,
+) -> Option<Anim> {
     let (im, sheet) = res.load_now(key)?;
     let (cols, rows, n) = sheet
         .as_ref()
@@ -148,7 +208,12 @@ fn load(el: &ActiveEventLoop, res: &forms::res::Res, key: &str, sme: (i32, i32))
             let s = (((oy + y) * im.w + ox) * 4) as usize;
             px.extend_from_slice(&im.px[s..s + (fw * 4) as usize]);
         }
-        let src = CustomCursor::from_rgba(px, fw as u16, fh as u16, hx as u16, hy as u16).ok()?;
+        let (px, w, h) = scaled(px, (fw, fh), scale);
+        let spot = |v: i64, from: u32, to: u32| {
+            (v * i64::from(to) / i64::from(from)).clamp(0, i64::from(to) - 1) as u16
+        };
+        let (hx, hy) = (spot(hx, fw, w), spot(hy, fh, h));
+        let src = CustomCursor::from_rgba(px, w as u16, h as u16, hx, hy).ok()?;
         frames.push(el.create_custom_cursor(src));
     }
     Some(Anim { frames, sheet })

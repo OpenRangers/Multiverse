@@ -21,8 +21,7 @@ impl World {
     fn program_price(&self, s: &Ship, k: usize) -> i64 {
         let base = self.rules.balance.services.program_cost[k];
         let pct = self.pirate_discount(s);
-        (base - (base as f64 / 100.0 * pct as f64).round_ties_even() as i64)
-            .max(self.rules.balance.services.program_floor)
+        (base - Self::pirate_cut(base, pct)).max(self.rules.balance.services.program_floor)
     }
 
     /// Шаги раздела `Program`.

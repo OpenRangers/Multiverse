@@ -45,9 +45,12 @@ pub(super) fn known(name: &str) -> bool {
 // не переполнил произведение и не привёл к неограниченному выделению памяти.
 const LIMIT: usize = 100_000;
 
-fn new_array(dims: &[Value]) -> Value {
-    let empty = || Value::array(Vec::new());
-    if dims.is_empty() || dims.len() > DEPTH_LIMIT as usize {
+fn new_array(dims: &[Value]) -> Result<Value> {
+    if dims.len() > Array::MAX_LEVELS {
+        return Err(ScriptError::Run("слишком глубоко вложенный массив".into()));
+    }
+    let empty = || Ok(Value::array(Vec::new()));
+    if dims.is_empty() {
         return empty();
     }
     let mut nodes = 0usize;
@@ -62,7 +65,7 @@ fn new_array(dims: &[Value]) -> Value {
             return empty();
         }
     }
-    dims.iter().rev().fold(Value::Empty, |value, n| {
+    Ok(dims.iter().rev().fold(Value::Empty, |value, n| {
         Value::array(vec![
             Var {
                 name: String::new(),
@@ -70,7 +73,7 @@ fn new_array(dims: &[Value]) -> Value {
             };
             n.as_i64() as usize
         ])
-    })
+    }))
 }
 
 /// Пустая ячейка той же формы, что `v`: у массива — массив того же размера по первым элементам, и число ячеек в ней.
@@ -223,19 +226,8 @@ impl Ctx<'_> {
             let key = match arg {
                 Expr::Name(n) if self.var_mut(n).is_some() => n.clone(),
                 Expr::Index(parent, i) => {
-                    let i = to_int(&self.eval(i)?);
-                    let Value::Array(arr) = self.eval(parent)? else {
-                        let name = match parent.as_ref() {
-                            Expr::Name(n) => n.as_str(),
-                            _ => "<выражение>",
-                        };
-                        return Err(ScriptError::Run(format!("индекс не у массива {name}")));
-                    };
-                    arr.items()
-                        .get(i as usize)
-                        .ok_or_else(|| ScriptError::Run(format!("индекс {i} вне массива")))?
-                        .name
-                        .clone()
+                    let (arr, i) = self.cell(parent, i)?;
+                    arr.items()[i].name.clone()
                 }
                 _ => {
                     self.eval(arg)?;
@@ -249,10 +241,7 @@ impl Ctx<'_> {
             let Some((dst, rest)) = args.split_first() else {
                 return Ok(Empty);
             };
-            let values = rest
-                .iter()
-                .map(|a| self.eval(a))
-                .collect::<Result<Vec<_>>>()?;
+            let (values, _) = self.args(rest)?;
             if name != "delete" && values.is_empty() {
                 return Ok(Empty);
             }
@@ -313,14 +302,11 @@ impl Ctx<'_> {
             }
             return Ok(first);
         }
-        let values = args
-            .iter()
-            .map(|a| self.eval(a))
-            .collect::<Result<Vec<_>>>()?;
+        let (values, _) = self.args(args)?;
         let a = values.as_slice();
         Ok(match (name, a) {
             ("min" | "max", [first, rest @ ..]) => extreme(first, rest, name == "min")?,
-            ("newarray", _) => new_array(a),
+            ("newarray", _) => new_array(a)?,
             ("count", [Value::Array(v), ..]) => Int(v.len() as i32),
             ("count", [Value::Str(s), ..]) => Int(ansi::words(s).count() as i32),
             ("abs", [Int(n), ..]) => Int(n.wrapping_abs()),

@@ -143,7 +143,8 @@ impl Host<'_> {
                     return Some(Ok(Value::Int(0)));
                 };
                 let had = s.ai.programs[k] > 0;
-                s.ai.programs[k] = a[1].as_i64().clamp(0, i64::from(i32::MAX)) as i32;
+                // Число — как есть, и отрицательное.
+                s.ai.programs[k] = a[1].as_i64() as i32;
                 Ok(Value::Int(i32::from(had)))
             }
             "GAllCntRun" => {

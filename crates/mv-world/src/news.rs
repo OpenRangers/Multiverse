@@ -284,7 +284,7 @@ impl World {
                 else {
                     continue;
                 };
-                if probe(0, bulletin.best, salt) < 100 {
+                if probe(0, 100, salt) < bulletin.best {
                     pick = Some((23, key, vec![("Name", b.name.clone())], false));
                     break;
                 }

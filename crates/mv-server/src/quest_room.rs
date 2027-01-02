@@ -187,7 +187,12 @@ impl Room {
         same.map(|m| m.id)
     }
 
-    fn back(&mut self, id: PlayerId) {
+    pub(super) fn back(&mut self, id: PlayerId) {
+        // На новом подключении нет прежней страницы лобби зрителя.
+        // Раз выдаём экран, он должен принимать ответы и следующие страницы.
+        if let Some(m) = self.members.iter_mut().find(|m| m.id == id) {
+            m.watching = false;
+        }
         info!("квест: игрок {id} вернулся, прежнее подключение молчало");
         self.room();
         if let Some(s) = self.screen() {
@@ -201,6 +206,9 @@ impl Room {
             return;
         };
         m.still = still;
+        if !self.running() {
+            self.room();
+        }
         if still {
             info!("квест: игрок {id} молчит — голосование его не ждёт");
             self.resolve();
@@ -373,6 +381,10 @@ impl Room {
         }
     }
 
+    fn all_ready(&self) -> bool {
+        self.members.iter().all(|m| m.host || m.ready || m.still)
+    }
+
     pub fn go(&mut self, id: PlayerId) {
         if !self.is_host(id) {
             return;
@@ -387,7 +399,7 @@ impl Room {
                 .push((id, ServerMsg::Error("квест не выбран".into())));
             return;
         };
-        if !self.running() && self.members.iter().any(|m| !m.host && !m.ready && !m.still) {
+        if !self.running() && !self.all_ready() {
             self.outbox.push((
                 id,
                 ServerMsg::Error("Ждём готовности всех участников.".into()),
@@ -583,6 +595,7 @@ impl Room {
                     players: players.clone(),
                     quest: self.quest.clone(),
                     run,
+                    all_ready: self.all_ready(),
                 })),
             ));
         }

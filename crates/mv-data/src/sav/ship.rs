@@ -172,10 +172,12 @@ impl Walker<'_> {
         s.rewards_visible = self.r.i32()?;
         // флаги: без дропа, ограничение цели, без разговора, без скана, хамелеон скрипта, договор о дани
         let flags = self.r.take(6)?;
+        s.no_drop = flags[0] != 0;
         s.target_limit = flags[1];
         s.no_talk = flags[2] != 0;
         s.no_scan = flags[3] != 0;
         s.script_chameleon = flags[4] != 0;
+        s.cargo_pact = flags[5] != 0;
         s.scratches = self.r.u16()?; // попаданий «царапиной»
         // перехватчики: заходов осталось, id источника; при заходах > 0 — графика
         s.swarm = (self.r.i32()?, self.r.u32()?);
@@ -350,7 +352,7 @@ impl Walker<'_> {
         for k in 0..8 {
             p.dom_wins[k] = self.r.i32()?; // победы над доминаторами по видам
         }
-        self.r.skip(3)?; // логика хамелеона
+        p.chameleon_logic = [self.r.u8()?, self.r.u8()?, self.r.u8()?];
         let n = self.r.n32()?; // склад
         for _ in 0..n {
             let place_kind = self.r.u8()?;

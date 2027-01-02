@@ -74,7 +74,9 @@ impl World {
             .ai
             .events
             .iter()
-            .filter(|e| e.kind == "PlayerDebtNullified" && n - i64::from(e.day) < cfg.null_days)
+            .rev()
+            .take_while(|e| i64::from(e.day) + cfg.null_days >= n)
+            .filter(|e| e.kind == "PlayerDebtNullified")
             .filter(|e| match e.data[..] {
                 [_, owner, ..] => owner as ShipId == sid,
                 [x] => x as ShipId == sid || !self.ships.get(&(x as ShipId)).is_some_and(human),
@@ -114,17 +116,12 @@ impl World {
         ]
     }
 
-    /// Ставка вклада, % годовых: от 7 % при доле звёзд доминаторов ≤ 5 % до 1 % при ≥ 95 %, до десятых.
+    /// Ставка вклада, % годовых: от 7 % при доле звёзд доминаторов ≤ 5 % до 1 % при ≥ 95 %, до десятых. Доля — целые
+    /// проценты; звёзды своей фракции — только в знаменателе.
     pub fn deposit_rate(&self) -> f32 {
         let cfg = &self.rules.balance.banking;
-        let (all, dom) = self
-            .stars
-            .values()
-            .filter(|s| !s.ai.faction)
-            .fold((0usize, 0usize), |(a, d), s| {
-                (a + 1, d + usize::from(s.ai.control[0] == 1))
-            });
-        let share = dom as f64 * 100.0 / all.max(1) as f64;
+        let (all, _, dom) = self.star_sides();
+        let share = (dom as f64 * 100.0 / all.max(1) as f64).round_ties_even();
         let r = cfg.rate - cfg.reduction * ((share - cfg.from) / cfg.scale).clamp(0.0, 1.0);
         ((r * 10.0).round_ties_even() / 10.0) as f32
     }
@@ -325,24 +322,21 @@ impl World {
         (text, answers)
     }
 
-    /// Сутки медполиса игроков: счётчик −1, на нуле — пузырь вида 0
-    /// `GalaxyNews.MedPolicy.End` (вариант по `N div 10`, `<Player>` — имя игрока).
-    pub(crate) fn policy_day(&mut self) {
-        let ids: Vec<ShipId> = self.players.values().map(|p| p.ship).collect();
-        for sid in ids {
-            let Some(s) = self.ships.get_mut(&sid) else {
-                continue;
-            };
-            let p = &mut s.ai.policies[POLICY_MED];
-            if *p <= 0 {
-                continue;
-            }
-            *p -= 1;
-            if *p == 0 {
-                let name = s.name.clone();
-                let text = self.news_text("GalaxyNews.MedPolicy.End", 0, &[("Player", name)]);
-                self.upsert_message(sid, "", 0, self.day as i32, text);
-            }
+    /// Сутки медполиса игрока `sid` в его сутках: счётчик −1,
+    /// на нуле — пузырь вида 0 `GalaxyNews.MedPolicy.End` (вариант по `N div 10`, `<Player>` — имя игрока).
+    pub(crate) fn policy_day(&mut self, sid: ShipId) {
+        let Some(s) = self.ships.get_mut(&sid) else {
+            return;
+        };
+        let p = &mut s.ai.policies[POLICY_MED];
+        if *p <= 0 {
+            return;
+        }
+        *p -= 1;
+        if *p == 0 {
+            let name = s.name.clone();
+            let text = self.news_text("GalaxyNews.MedPolicy.End", 0, &[("Player", name)]);
+            self.upsert_message(sid, "", 0, self.day as i32, text);
         }
     }
 
@@ -418,17 +412,14 @@ impl World {
         (fill(self.lines(&format!("{pre}BK")), false), answers)
     }
 
-    /// Сутки банка игроков, конец суток галактики: нет ни одного бизнес-центра — долг списан, вклад пропал;
+    /// Сутки банка игроков — Б2, конец суток звёзд игроков: нет ни одного бизнес-центра — долг списан, вклад пропал;
     /// иначе вклад без долга — дней вклада +1; просрочка — просрочек +1, пеня `Десятки(min(долг · 0,5 · просрочки,
     /// богатство div 8))` (долг ≤ 100 000 000), новый срок `N + Round(remap(Su(N div 80); 0 → 0,7, 1 → 1,5) · 300)`;
     /// с 3-й просрочки — массовое «−50» к игроку ([`World::pirates_hate`]).
     pub(crate) fn bank_day(&mut self) {
         let cfg = self.rules.balance.banking.clone();
         let n = i64::from(self.day);
-        let has_bk = self
-            .ships
-            .keys()
-            .any(|id| self.ships[id].is_station() && self.station_kind(*id) == "BK");
+        let has_bk = self.ship_total(10) > 0;
         let owners: Vec<ShipId> = self
             .ships
             .values()
@@ -447,7 +438,8 @@ impl World {
             let b = &mut s.ai.bank;
             if !has_bk {
                 if b.debt > 0 || b.deposit > 0 {
-                    let (debt, deposit) = (b.debt, deposit_accrued(b));
+                    // В новости — положенная сумма, без процентов.
+                    let (debt, deposit) = (b.debt, i64::from(b.deposit));
                     if debt > 0 {
                         let data = vec![debt, sid as i32];
                         self.galaxy_event("PlayerDebtNullified", data, Vec::new());

@@ -121,6 +121,26 @@ fn window_fill(r: Rect, side: (i32, i32, i32, i32), room: (i32, i32)) -> Option<
     (f.w > 0 && f.h > 0).then_some(f)
 }
 
+/// Цвет подписи кнопки по её состоянию.
+pub(super) fn caption_color(n: &Node) -> Option<&str> {
+    // Картинка «недоступна» — у кнопок вида `Disable`/`FixDisable` и у тех, у кого она задана; у прочих
+    // недоступность снимает лишь отклик на мышь («Удалить» в «Рекордах» — без картинки `ImageDisable`).
+    let shows_off = n.param("ImageDisable").is_some()
+        || matches!(
+            n.param("Kind").map(str::trim),
+            Some("Disable" | "FixDisable")
+        );
+    let st = match (n.btn.disable && shows_off, n.btn.down, n.btn.hover) {
+        (true, _, _) => "Disable",
+        (_, true, true) => "DownA",
+        (_, true, _) => "Down",
+        (_, _, true) => "NormalA",
+        _ => "Normal",
+    };
+    n.param(&format!("CaptionColor{st}"))
+        .or(n.param("CaptionColor"))
+}
+
 /// Вид надписи по её параметрам: выравнивание, перенос, цвет текста, тень и обводка.
 pub fn label_look(n: &Node) -> Look {
     let num = |k: &str| n.param(k).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
@@ -206,12 +226,21 @@ fn anim_key(n: &Node, v: &str, res: &mut Res) -> String {
 }
 
 /// Своя последовательность `Frame` у `GAI` без накопления: кадры и паузы элемента, а не файла. Заголовок меню
-/// «Доминаторов» — `[1,0-0],[19999,0-0],[50,0-59],…`: 20 с покоя, затем блик.
-fn own_seq(n: &Node, s: Sheet) -> Sheet {
+/// «Доминаторов» — `[1,0-0],[19999,0-0],[50,0-59],…`: 20 с покоя, затем блик. Путь поставил
+/// скрипт (`MvSeqOf`, [`super::redone`]) — без своей `Frame` остаются номера и паузы прежнего файла.
+fn own_seq(n: &Node, s: Sheet, res: &mut Res) -> Sheet {
     let seq = matches!(n.kind, Kind::Gai)
         .then(|| n.param("Frame"))
         .flatten()
-        .and_then(super::res::frame_seq);
+        .and_then(super::res::frame_seq)
+        .or_else(|| {
+            let old = res.pic(n.param("MvSeqOf")?)?.sheet.clone()?;
+            Some(if old.seq.is_empty() {
+                (0..old.n).map(|k| (k, 50)).collect()
+            } else {
+                old.seq.to_vec()
+            })
+        });
     match seq {
         Some(seq) => Sheet {
             seq: seq.into(),
@@ -221,12 +250,21 @@ fn own_seq(n: &Node, s: Sheet) -> Sheet {
     }
 }
 
+/// Чьи часы у анимации элемента ([`super::res::Anims`]): скрипт сменил картинку показанному — часы новые (`MvTake`).
+fn clock_owner(screen: &str, n: &Node) -> String {
+    match n.param("MvTake") {
+        Some(t) => format!("{screen}|{}|{t}", n.name),
+        None => format!("{screen}|{}", n.name),
+    }
+}
+
 /// Ход анимации элемента: позиция начала, сколько мс от неё прошло и нужен ли вместо этого ход часов элемента
 /// ([`super::res::Anims`]).
 fn clock_of(n: &Node, now: u64) -> (u32, u64, bool) {
-    // Свой отсчёт анимации: анимация идёт с первого кадра от этого момента.
+    // Свой отсчёт анимации: анимация идёт с первого кадра от этого момента. Картинку с тех пор сменил скрипт — отсчёт отменён, пока экран не начнёт новый.
     let started = n
         .param("MvStart")
+        .filter(|s| n.param("MvStartOff") != Some(*s))
         .and_then(|s| s.trim().parse::<u64>().ok());
     match (cur_frame(n), started) {
         // Поставленная `CurFrame` идёт дальше от мига записи, пока экран не начал анимацию заново.
@@ -238,32 +276,150 @@ fn clock_of(n: &Node, now: u64) -> (u32, u64, bool) {
     }
 }
 
+/// Позиция в последовательности и срок следующего тика. При записи CurFrame
+/// сохраняется остаток предыдущего кадра (включая длинную паузу).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaiStep {
+    pos: i64,
+    due: u64,
+}
+
+impl GaiStep {
+    fn stopped(pos: i64) -> Self {
+        Self { pos, due: u64::MAX }
+    }
+
+    fn at(s: &Sheet, start: u32, elapsed: u64, now: u64) -> Self {
+        let pos = s.pos_at(start, elapsed, 50);
+        let offset = if s.seq.is_empty() {
+            0
+        } else {
+            s.seq[..(start % s.positions()) as usize]
+                .iter()
+                .map(|f| u64::from(f.1.max(1)))
+                .sum()
+        };
+        let t = elapsed.saturating_add(offset);
+        let delay = s
+            .seq
+            .get(pos as usize)
+            .map_or(50, |f| u64::from(f.1.max(1)));
+        let left = delay.saturating_sub(t - s.step_start(t, 50));
+        Self {
+            pos: i64::from(pos),
+            due: now.saturating_add(left),
+        }
+    }
+
+    fn write(self, n: &mut Node, pos: i32, now: u64) {
+        let fixed = n.param("MvFrame").unwrap_or("");
+        let mark = format!("{pos},{now},{},{fixed}", self.due);
+        n.p.insert("MvCurFrame".into(), mark);
+    }
+
+    /// Метка из двух чисел — прежний запуск анимации экраном, его ведёт clock_of.
+    fn written(n: &Node, sheet: Option<&Sheet>, now: u64) -> Option<Self> {
+        let mut fields = n.param("MvCurFrame")?.split(',');
+        let pos = fields.next()?.parse::<i32>().ok()?;
+        let at = fields.next()?.parse::<u64>().ok()?;
+        let due = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != n.param("MvFrame").unwrap_or("")
+            || n.param("MvStart")
+                .filter(|x| n.param("MvStartOff") != Some(*x))
+                .and_then(|x| x.trim().parse::<u64>().ok())
+                .is_some_and(|start| start > at)
+        {
+            return None;
+        }
+        let pos = i64::from(pos);
+        let Some(s) = sheet else {
+            return Some(Self::stopped(pos));
+        };
+        if due == u64::MAX || super::build::yes(n.param("Stop")) {
+            return Some(Self::stopped(pos));
+        }
+        if now < due {
+            return Some(Self { pos, due });
+        }
+        let mut elapsed = now - due;
+        let mut next = pos + 1;
+        if next < 0 {
+            // У отрицательной позиции нет своей длительности. Показываем позицию 0 и считаем по её сроку.
+            let delay = s.seq.first().map_or(50, |f| u64::from(f.1.max(1)));
+            let wait = next.unsigned_abs().saturating_mul(delay);
+            if elapsed < wait {
+                return Some(Self {
+                    pos: next + (elapsed / delay) as i64,
+                    due: now.saturating_add(delay - elapsed % delay),
+                });
+            }
+            elapsed -= wait;
+            next = 0;
+        }
+        if next >= i64::from(s.positions()) {
+            next = 0;
+        }
+        Some(Self::at(s, next as u32, elapsed, now))
+    }
+
+    fn display(n: &Node, s: &Sheet, now: u64) -> Option<u32> {
+        let k = Self::written(n, Some(s), now)?.pos;
+        let valid = (0..i64::from(s.positions())).contains(&k);
+        Some(s.frame_at(if valid { k as u32 } else { 0 }, 0, 50))
+    }
+}
+
 /// Позиция анимации элемента `n` экрана `screen`, которая сейчас показана, и число позиций — `CurFrame`: те же ключ, ход и часы, что у рисования. Картинка ещё не пришла — позиция 0, числа нет.
 pub fn gai_pos(screen: &str, n: &Node, res: &mut Res, now: u64) -> (u32, Option<u32>) {
+    let (step, len) = gai_step(screen, n, res, now);
+    (u32::try_from(step.pos).unwrap_or_default(), len)
+}
+
+/// UICheckElement возвращает прежнюю позицию, в том числе отрицательную.
+pub fn gai_query(screen: &str, n: &mut Node, res: &mut Res, now: u64, write: Option<i32>) -> i64 {
+    let (step, _) = gai_step(screen, n, res, now);
+    if let Some(pos) = write {
+        step.write(n, pos, now);
+    }
+    step.pos
+}
+
+fn gai_step(screen: &str, n: &Node, res: &mut Res, now: u64) -> (GaiStep, Option<u32>) {
     let key = n.param("Image").map(str::to_string).unwrap_or_default();
     let key = anim_key(n, &key, res);
     let sheet = if key.starts_with("pbuf:") {
         res.pbuf_sheet(&key)
     } else {
-        let s = res.pic(&key).and_then(|p| p.sheet.clone());
-        s.map(|s| own_seq(n, s))
+        let s = res
+            .pic(&key)
+            .and_then(|p| p.sheet.clone())
+            .or_else(|| res.anim_sheet(&key));
+        s.map(|s| own_seq(n, s, res))
     };
+    if let Some(step) = GaiStep::written(n, sheet.as_ref(), now) {
+        return (step, sheet.as_ref().map(Sheet::positions));
+    }
     let (start, t, own_clock) = clock_of(n, now);
     let fixed = n.param("MvFrame").and_then(|k| k.trim().parse().ok());
     let pos = match (fixed, &sheet) {
-        (Some(k), _) => k,
-        (None, _) if super::build::yes(n.param("Stop")) => start,
+        (Some(k), _) => GaiStep::stopped(k),
+        (None, _) if super::build::yes(n.param("Stop")) => GaiStep::stopped(i64::from(start)),
+        (None, Some(s)) if s.positions() == 1 && n.param("Frame").is_none() => GaiStep::stopped(0),
         (None, Some(s)) => {
             let t = if own_clock {
-                let owner = format!("{screen}|{}", n.name);
+                let owner = clock_owner(screen, n);
                 let floor = |t| s.step_start(t, 50);
                 res.clocks.time(&owner, &key, now, true, floor)
             } else {
                 t
             };
-            s.pos_at(start, t, 50)
+            if super::build::yes(n.param("StopAfterOneCycle")) && t >= s.period(50) {
+                GaiStep::stopped(i64::from(s.positions() - 1))
+            } else {
+                GaiStep::at(s, start, t, now)
+            }
         }
-        (None, None) => 0,
+        (None, None) => GaiStep::stopped(i64::from(start)),
     };
     (pos, sheet.map(|s| s.positions()))
 }
@@ -331,8 +487,9 @@ pub fn big_background(key: &str, img: (i32, i32)) -> bool {
 }
 
 /// Ключ фона, уже перестроенного под экран `size`: `cover:<W>x<H>:<ключ>` — загрузчик
-/// вырезает, растягивает и сводит к 565 ([`mv_media::cover`]). `None` — ключ не из списка фонов или это шторка: они с
-/// прозрачностью. Фон, который загрузчик не перестраивает (с прозрачностью, малый `PlanetBG`), приходит своим размером.
+/// вырезает, растягивает и сводит к 565 ([`mv_media::cover`]). `None` — ключ не из списка фонов или это шторка: её
+/// растягивает видеокарта ([`pack_key`]). Фон, который загрузчик не перестраивает (малый `PlanetBG`), приходит своим
+/// размером.
 pub fn cover_key(size: (i32, i32), key: &str) -> Option<String> {
     let any = (i32::MAX, i32::MAX);
     (size.0 > 0
@@ -340,6 +497,38 @@ pub fn cover_key(size: (i32, i32), key: &str) -> Option<String> {
         && !key.starts_with("Bm.FormLoad2.Shutter")
         && big_background(key, any))
     .then(|| format!("cover:{}x{}:{key}", size.0, size.1))
+}
+
+/// Ключ рамки или подложки, перестроенной под экран `size`:
+/// `pack:<W>x<H>:<ключ>` — полупрозрачные точки загрузчик пакует заново ([`mv_media::gi::repack`]). `None` — при этом
+/// размере экрана картинка не перестраивается.
+pub fn pack_key(size: (i32, i32), key: &str) -> Option<String> {
+    let (wide, tall) = (size.0 > 1024, size.1 > 768);
+    let style = |k: &str| {
+        k.contains("rescale")
+            || k.strip_prefix("2S")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let on = match key {
+        "Bm.PanelMain2.2BG" | "Bm.FormGameSet2.2Footer" => wide,
+        "Bm.FormGov2.2TWin" | "Bm.FormGov2.2TWinB" | "Bm.FormInfo3.2BG" => tall,
+        "Bm.FormOptions2.2Left" | "Bm.FormOptions2.2Right" => tall,
+        "Bm.FormShop2.2bg" | "Bm.FormShop2.2Fei" | "Bm.FormShop2.2Gaal" => size.0 - 1024 >= 198,
+        "Bm.FormShop2.2Peleng" | "Bm.FormShop2.2People" => size.0 - 1024 >= 198,
+        "Bm.FormPQuest2.2Panel" => wide || tall,
+        // Шторки и части полосы мода пакуются до растяжки: их два десятка, и держать каждую размером с
+        // экран 4К дорого, а разница — шаг цвета на полупрозрачном крае.
+        _ if key.starts_with("Bm.FormLoad2.Shutter") => true,
+        _ => (wide || tall) && key.strip_prefix("Bm.FormPQuest2.").is_some_and(style),
+    };
+    on.then(|| format!("pack:{}x{}:{key}", size.0, size.1))
+}
+
+/// Ключ, под которым картинку `key` рисует экран `size`: фон ([`cover_key`]), перестроенная рамка ([`pack_key`]) или она сама.
+pub fn screen_key(size: (i32, i32), key: &str) -> String {
+    cover_key(size, key)
+        .or_else(|| pack_key(size, key))
+        .unwrap_or_else(|| key.to_string())
 }
 
 pub fn cover_uv(uv: [f32; 4], img: (i32, i32), to: (i32, i32)) -> [f32; 4] {
@@ -548,13 +737,21 @@ fn put_pic(out: &mut Vec<Draw>, p: &Pic, n: &Node, rect: Rect, uv: [f32; 4]) {
     }
 }
 
+/// Границы трёх участков общие для отрисовки и попадания мыши.
+/// Первые две — в исходнике, третья — начало правого участка от левого края элемента.
+pub(super) fn slice_columns(n: &Node, iw: i32) -> Option<(i32, i32, i32)> {
+    let cut = super::build::ints(n.param("Slice3")?);
+    let [l, r] = *cut.as_slice() else { return None };
+    (0 <= l && l < r && r <= iw).then(|| (l, r, n.rect.w - (iw - r)))
+}
+
 /// Картинка, растянутая по ширине элемента из трёх частей: `[0, l)` — у левого края, `[r, w)` — у правого, середина
 /// `[l, r)` повторяется между ними.
-fn slice3(out: &mut Vec<Draw>, p: &Pic, n: &Node, (l, r): (i32, i32)) {
+pub(super) fn slice3(out: &mut Vec<Draw>, p: &Pic, n: &Node, (l, r, right): (i32, i32, i32)) {
     let (iw, ih) = (p.size.0 as i32, p.size.1 as i32);
-    let (x0, y0, w) = (n.rect.x, n.rect.y, n.rect.w);
+    let (x0, y0) = (n.rect.x, n.rect.y);
     let u = |x: i32| x as f32 / iw.max(1) as f32;
-    let right_x = x0 + w - (iw - r);
+    let right_x = x0 + right;
     push_clipped(
         out,
         p.tex,
@@ -765,6 +962,7 @@ pub(super) struct NodeDraw {
 impl Form {
     /// Список рисования всего экрана: от корня, дети — от дальних к ближним; выключенные — нет.
     pub fn draw(&self, res: &mut Res, gfx: &mut Gfx, now_ms: u64) -> Vec<Draw> {
+        self.drawn.set(true);
         let mut out = Vec::new();
         if !self.nodes.is_empty() {
             self.draw_node(0, res, gfx, now_ms, &mut out);
@@ -775,6 +973,7 @@ impl Form {
     /// Список рисования одного поддерева — первого узла с именем `name` (места и обрезка — по раскладке); нет узла или
     /// он выключен — пусто.
     pub fn draw_named(&self, name: &str, res: &mut Res, gfx: &mut Gfx, now_ms: u64) -> Vec<Draw> {
+        self.drawn.set(true);
         let mut out = Vec::new();
         if let Some(id) = self.find(name) {
             self.draw_node(id, res, gfx, now_ms, &mut out);
@@ -808,7 +1007,7 @@ impl Form {
                 Kind::Label => !super::build::yes(n.param("MvEdit")),
                 Kind::Image => n.param("Image").is_none_or(|s| {
                     let key = key_of(s);
-                    res.still(key) || cover_key(self.size, key).is_some_and(|k| res.still(&k))
+                    res.still(key) || res.still(&screen_key(self.size, key))
                 }),
                 Kind::Button => button_image(n)
                     .is_none_or(|(_, v)| res.pic(key_of(v)).is_none_or(|p| p.sheet.is_none())),
@@ -938,7 +1137,7 @@ impl Form {
     /// `Image` и `GAI`: картинка или кадр анимации; `Stop` — первый кадр.
     fn draw_image(&self, n: &Node, res: &mut Res, gfx: &mut Gfx, now: u64, out: &mut Vec<Draw>) {
         let Some(v) = n.param("Image") else { return };
-        let owner = format!("{}|{}", self.screen, n.name);
+        let owner = clock_owner(&self.screen, n);
         let (start, t, own_clock) = clock_of(n, now);
         let key = anim_key(n, v, res);
         if key.starts_with("pbuf:") {
@@ -952,10 +1151,10 @@ impl Form {
             } else {
                 t
             };
-            let k = match n
-                .param("MvFrame")
-                .and_then(|v| v.trim().parse::<u32>().ok())
-            {
+            let k = match GaiStep::display(n, &s, now).or_else(|| {
+                n.param("MvFrame")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            }) {
                 Some(k) => k,
                 None if play => s.frame_at(start, t, 50),
                 None => start,
@@ -965,11 +1164,14 @@ impl Form {
             }
             return;
         }
-        // Большой фон — уже вырезанный и растянутый под экран; с прозрачностью — исходный, ниже.
-        let cover = (!super::build::yes(n.param("MvStretch")))
-            .then(|| cover_key(self.size, &key))
-            .flatten();
-        let Some(p) = res.pic(cover.as_deref().unwrap_or(&key)).cloned() else {
+        // Большой фон — уже вырезанный и растянутый под экран.
+        // Перестроенные рамки и подложки — с заново упакованной прозрачностью.
+        let shown = if super::build::yes(n.param("MvStretch")) {
+            key.clone()
+        } else {
+            screen_key(self.size, &key)
+        };
+        let Some(p) = res.pic(&shown).cloned() else {
             return;
         };
         // Большой фон без своей привязки (`Cover`, `MvStretch`): картинка размера экрана `W×H` после вырезки и растяжки
@@ -1073,12 +1275,8 @@ impl Form {
             put_spans(out, (p.tex, (1063., 768.)), (r.x, r.y), &n.clip, spans);
             return;
         }
-        if let Some(cut) = n
-            .param("Slice3")
-            .map(super::build::ints)
-            .filter(|v| v.len() == 2)
-        {
-            slice3(out, &p, n, (cut[0], cut[1]));
+        if let Some(cut) = slice_columns(n, p.size.0 as i32) {
+            slice3(out, &p, n, cut);
             return;
         }
         if let Some(cut) = n
@@ -1127,9 +1325,9 @@ impl Form {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .zip(p.sheet.as_ref());
         let uv = match (fixed, &p.sheet) {
-            (Some((k, s)), _) => s.uv(k),
+            (Some((k, s)), _) => s.uv(GaiStep::display(n, s, now).unwrap_or(k)),
             (None, Some(s)) => {
-                let s = own_seq(n, s.clone());
+                let s = own_seq(n, s.clone(), res);
                 let t = match (play, own_clock) {
                     (false, _) => 0,
                     (true, true) => {
@@ -1139,8 +1337,15 @@ impl Form {
                     (true, false) => t,
                 };
                 // Стоящая анимация без поставленной позиции — первый кадр файла или своей последовательности.
-                if !play && cur_frame(n).is_none() && n.param("Frame").is_none() {
+                if let Some(k) = GaiStep::display(n, &s, now) {
+                    s.uv(k)
+                } else if !play && cur_frame(n).is_none() && n.param("Frame").is_none() {
                     s.uv(0)
+                } else if n.param("MvSeqOf").is_some()
+                    && (s.seq.get(s.pos_at(start, t, 50) as usize)).is_some_and(|f| f.0 >= s.n)
+                {
+                    // Кадра с таким номером в новом файле нет.
+                    return;
                 } else {
                     s.uv(s.frame_at(start, t, 50))
                 }
@@ -1232,23 +1437,7 @@ impl Form {
         let Some(cap) = n.param("CaptionText").or(n.param("Caption")) else {
             return;
         };
-        // Картинка «недоступна» — у кнопок вида `Disable`/`FixDisable` и у тех, у кого она задана; у прочих
-        // недоступность снимает лишь отклик на мышь («Удалить» в «Рекордах» — без картинки `ImageDisable`).
-        let shows_off = n.param("ImageDisable").is_some()
-            || matches!(
-                n.param("Kind").map(str::trim),
-                Some("Disable" | "FixDisable")
-            );
-        let st = match (n.btn.disable && shows_off, n.btn.down, n.btn.hover) {
-            (true, _, _) => "Disable",
-            (_, true, true) => "DownA",
-            (_, true, _) => "Down",
-            (_, _, true) => "NormalA",
-            _ => "Normal",
-        };
-        let c = n
-            .param(&format!("CaptionColor{st}"))
-            .or(n.param("CaptionColor"));
+        let c = caption_color(n);
         let look = Look {
             align_x: n
                 .param("CaptionAlignX")
@@ -1273,10 +1462,15 @@ impl Form {
             .map(super::build::ints)
             .unwrap_or_default();
         let k = if n.btn.down { 2 } else { 0 };
-        let at = (
-            sme.get(k).copied().unwrap_or(0),
-            sme.get(k + 1).copied().unwrap_or(0),
-        );
+        // Скрипт сменил размер показанной кнопки: подпись — в её начале ([`super::redone`]).
+        let at = if n.param("MvCapZero").is_some() {
+            (0, 0)
+        } else {
+            (
+                sme.get(k).copied().unwrap_or(0),
+                sme.get(k + 1).copied().unwrap_or(0),
+            )
+        };
         let lines = vec![cap.to_string()];
         self.put_text_at(n, res, gfx, out, &lines, &look, at, self.button_clip(n));
     }
@@ -1395,34 +1589,38 @@ impl Form {
         };
         let fk = crate::screens::settings::smooth_font(fk, crate::screens::settings::font_smooth());
         let story = super::build::yes(n.param("MvStoryText"));
+        // Показанный текст остаётся свёрстанным под прежний размер ([`super::redone`]).
+        let (w, h) = n.laid_size();
         if text.iter().all(|t| t.is_empty()) || n.rect.empty() {
             return;
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (fk, text, look, n.rect.w, n.rect.h, story).hash(&mut h);
-        let key = h.finish();
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (fk, text, look, w, h, story).hash(&mut hash);
+        let key = hash.finish();
         if !res.text.contains_key(&key) {
-            res.trim_text(gfx);
+            res.trim_text();
             let t = res.font(fk).map(|f| {
                 let render = if story {
                     label::render_story
                 } else {
                     label::render
                 };
-                let im = render(&f, text, look, n.rect.w, n.rect.h);
+                let im = render(&f, text, look, w, h);
                 (gfx.upload(&im), (im.w, im.h))
             });
             res.text.insert(key, t);
         }
         if let Some(Some((t, _))) = res.text.get(&key) {
-            let r = Rect::new(n.rect.x + at.0, n.rect.y + at.1, n.rect.w, n.rect.h);
+            let r = Rect::new(n.rect.x + at.0, n.rect.y + at.1, w, h);
             push_clipped(out, *t, r, [0.0, 0.0, 1.0, 1.0], &clip, 1.0);
         }
     }
 
     /// Окно из девяти частей: углы своим размером, стороны — повтором между углами, середина — заливкой.
     fn draw_window(&self, n: &Node, res: &mut Res, out: &mut Vec<Draw>) {
-        let r = n.rect;
+        // Размер от скрипта частей окна не двигает ([`super::redone`]).
+        let (w, h) = n.laid_size();
+        let r = Rect::new(n.rect.x, n.rect.y, w, h);
         let mut get = |k: &str| n.param(k).and_then(|v| res.pic(key_of(v)).cloned());
         let (tl, tr, bl, br) = (
             get("ImageTopLeft"),

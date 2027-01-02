@@ -54,7 +54,7 @@ pub(crate) fn recolor(s: &str) -> String {
 /// Подбор размера окна под текст: ширина-кандидат растёт на 10, пока окно
 /// уже цели на 0,1, высота — пока шире; не больше 100 попыток. `lines(w)` — число строк текста при ширине `w`.
 /// Итог — окно `(ширина, высота)` и ширина текста.
-fn fit(lines: &dyn Fn(i32) -> i32, line_h: i32) -> ((i32, i32), i32) {
+fn fit(lines: &dyn Fn(i32) -> i32, line_h: i32, available: i32) -> ((i32, i32), i32) {
     let (mut cw, mut ch) = CORNERS;
     let mut out = (CORNERS, 0);
     for _ in 0..100 {
@@ -65,6 +65,9 @@ fn fit(lines: &dyn Fn(i32) -> i32, line_h: i32) -> ((i32, i32), i32) {
         out = ((w, h), tw);
         let r = f64::from(w) / f64::from(h);
         if r < RATIO - 0.1 {
+            if round_frame(cw + 10, CORNERS.0) > available {
+                break;
+            }
             cw += 10;
         } else if r > RATIO + 0.1 {
             ch += 10;
@@ -107,6 +110,8 @@ pub fn error_text(text: &str, hint: Option<&str>) -> String {
 /// Открытое окно-сообщение.
 pub struct MsgBox {
     pub(crate) prison_refusal: bool,
+    /// Шаг «продать всё» принадлежит только этому вопросу, даже если экран принудительно закроют.
+    pub(super) sell: Option<Box<super::planet_ui::SellRun>>,
     pub form: Form,
     /// Ссылки в тексте ([`MsgBox::links`]): строки надписи «с … до» и адрес; нажатая.
     links: Vec<(i32, i32, &'static str)>,
@@ -114,6 +119,8 @@ pub struct MsgBox {
     pressed: Option<&'static str>,
     /// Рамка и лампа — едут вместе.
     frame: [NodeId; 2],
+    /// Для повторного переноса и восстановления ссылок при сужении экрана.
+    source: (String, Icon, bool, bool),
 }
 
 /// Картинка-ребёнок по ключу CacheData.
@@ -174,7 +181,7 @@ impl MsgBox {
         let text = recolor(text);
         let lines = |tw: i32| -> i32 { crate::forms::label::rows(&font, &text, tw) };
         let lh = font.line_height();
-        let ((w, h), tw) = fit(&lines, lh);
+        let ((w, h), tw) = fit(&lines, lh, size.0);
         let th = text_h(lines(tw), lh);
         let mut f = Form::blank("MessageBox", size);
         let y = if h > size.1 { 0 } else { size.1 / 2 - h / 2 };
@@ -251,15 +258,36 @@ impl MsgBox {
         Some(Self {
             form: f,
             prison_refusal: false,
+            sell: None,
             links: vec![],
             line_h: lh,
             pressed: None,
             frame: [win, lamp_id],
+            source: (text, icon, two, ok),
         })
     }
 
     /// Экран стал другого размера: окно — снова по его центру, с той же поправкой, что при открытии.
-    pub fn fit_screen(&mut self, size: (i32, i32)) {
+    pub fn fit_screen(&mut self, res: &mut Res, size: (i32, i32)) {
+        if self.form.nodes[self.frame[0]].size.0 > size.0 {
+            let (text, icon, two, ok) = &self.source;
+            if let Some(mut resized) = Self::open_text(res, size, text, *icon, *two, *ok) {
+                let urls: Vec<_> = self.links.iter().map(|&(_, _, url)| url).collect();
+                if let Some(id) = self.form.find("Text")
+                    && let Some(align) = self.form.nodes[id].param("AlignX")
+                    && let Some(target) = resized.form.find("Text")
+                {
+                    resized.form.nodes[target]
+                        .p
+                        .insert("AlignX".into(), align.to_owned());
+                }
+                resized.links(res, &urls);
+                resized.sell = self.sell.take();
+                resized.prison_refusal = self.prison_refusal;
+                *self = resized;
+                return;
+            }
+        }
         let f = &mut self.form;
         let ((w, h), old) = (f.nodes[self.frame[0]].size, f.nodes[self.frame[0]].pos);
         let y = if h > size.1 { 0 } else { size.1 / 2 - h / 2 };

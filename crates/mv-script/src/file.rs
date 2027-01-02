@@ -492,6 +492,11 @@ fn body_objects(r: &mut R, f: &mut ScrFile) -> Result<()> {
         let g = group(r, f.version)?;
         f.groups.push(g);
     }
+    if !group_sizes_valid(&f.groups) {
+        return Err(ScriptError::File(
+            "неверное число кораблей в группах".into(),
+        ));
+    }
     f.relations = r.count()?;
     for _ in 0..f.relations {
         f.relation_defs.push(ScrRelation {
@@ -507,6 +512,21 @@ fn body_objects(r: &mut R, f: &mut ScrFile) -> Result<()> {
 }
 
 /// Группа кораблей.
+/// Предел для одного запуска, включая добор по балансу.
+pub const MAX_GROUP_SHIPS: usize = 1024;
+
+pub fn group_sizes_valid(groups: &[ScrGroup]) -> bool {
+    let mut left = MAX_GROUP_SHIPS;
+    groups.iter().all(|g| {
+        let (lo, hi) = g.count;
+        if lo < 0 || hi < lo || hi as usize > left {
+            return false;
+        }
+        left -= hi as usize;
+        true
+    })
+}
+
 fn group(r: &mut R, version: u32) -> Result<ScrGroup> {
     let name = r.wstr()?;
     let planet = r.wstr()?;

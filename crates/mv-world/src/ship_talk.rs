@@ -572,8 +572,10 @@ impl World {
             name: self.talk_name(k),
             captain: self.captain_key(k),
             kind_line: self.talk_kind(k),
-            text: t.text.clone(),
-            answers: t.answers.iter().map(|l| l.text.clone()).collect(),
+            text: self.script_links(&t.text),
+            answers: (t.answers.iter())
+                .map(|l| self.script_links(&l.text))
+                .collect(),
             close_disabled: !self.can_close(p.ship, t),
             blocked: t
                 .answers
@@ -606,8 +608,10 @@ impl World {
             name: say.replace("<Name>", &name),
             captain: self.planet_captain(p, me).unwrap_or_default(),
             kind_line: Some(line(&format!("Economy.Name.{}", p.econ.economy))),
-            text: t.text.clone(),
-            answers: t.answers.iter().map(|l| l.text.clone()).collect(),
+            text: self.script_links(&t.text),
+            answers: (t.answers.iter())
+                .map(|l| self.script_links(&l.text))
+                .collect(),
             close_disabled: !self.can_close(me, t),
             blocked: t
                 .answers
@@ -873,8 +877,11 @@ impl World {
         if self.hail_talk == Some(sid) {
             self.talk_partner = 0;
             self.hail_talk = None;
-            self.hail_esc(sid, t.ship);
+            let left = self.hail_esc(sid, t.ship);
             self.hail_form_close(sid, t.ship);
+            if let Some(h) = left {
+                self.hail_told(&h);
+            }
             return;
         }
         // Конец разговора по порядку: 31 — разговор начал игрок или
@@ -1135,9 +1142,11 @@ impl World {
         previous: Option<String>,
         mods_only: bool,
     ) -> ShipTalk {
+        // «Вход»: прежние правила `AddDialogBlock` сняты.
+        self.blocks_clear(me);
         if script_player(self) == Some(me)
             && let Some((i, state)) = self.script_of(k)
-            && (!mods_only || self.script_from_mod(i))
+            && self.script_heard(i, me, mods_only)
             && let Some(text) = self.state_text(i, state)
             && !text.trim().is_empty()
         {
@@ -1162,7 +1171,10 @@ impl World {
                 // Диалог состояния без реплики — приветствие (у оклика — текст оклика) и только встроенные ответы, без
                 // третьего блока.
                 let text = previous.unwrap_or_else(|| self.entry_text(me, k));
-                return self.base_menu(me, k, text);
+                let mut t = self.base_menu(me, k, text);
+                self.block_ship_lines(me, k, &mut t.answers);
+                self.script_flow.ruled = true;
+                return t;
             } else {
                 match mv_script::lang::compile(&text) {
                     Ok(c) => {
@@ -1341,7 +1353,7 @@ impl World {
             else {
                 continue;
             };
-            for &id in v.ships_in(star) {
+            for &id in v.ships_in(star).iter().rev() {
                 let Some(k) = v.ship(id) else { continue };
                 if !ordinary(k)
                     || k.ai.no_talk
@@ -2299,7 +2311,7 @@ impl World {
 
     // ---------------------------------------------------------------- ответы
 
-    fn ship_talk_answer(&mut self, player: PlayerId, me: ShipId, id: u8) -> Result<(), Reject> {
+    fn ship_talk_answer(&mut self, player: PlayerId, me: ShipId, id: u32) -> Result<(), Reject> {
         if let Some(p) = self.players.get_mut(&player) {
             p.talk_sound = None;
             p.talk_repair = None;
@@ -2311,7 +2323,7 @@ impl World {
             .ok_or(Reject::NoTalk)?;
         let line = talk
             .answers
-            .get(usize::from(id))
+            .get(id as usize)
             .cloned()
             .ok_or(Reject::NoAnswer)?;
         let k = talk.ship;
@@ -2331,8 +2343,10 @@ impl World {
         if script.is_some() {
             self.script_speaker = Some(me);
         }
-        // Меню после строки мода у гостя — снова только со строками модов ([`World::as_speaker`]).
-        self.script_flow.mods_only = script.is_some_and(|i| self.script_from_mod(i));
+        // Меню после строки мода или своего скрипта у гостя — снова только с такими строками ([`World::as_speaker`]).
+        self.script_flow.mods_only =
+            script.is_some_and(|i| self.script_from_mod(i) || self.script_owner(i) != 0);
+        self.script_flow.ruled = false;
         let next = match line.act {
             ShipAct::Blocked | ShipAct::BlockedExit => return Ok(()),
             act if talk.peer && !matches!(act, ShipAct::Exit | ShipAct::ExchangeNo) => {
@@ -2411,6 +2425,10 @@ impl World {
         self.script_speaker = speaker;
         match next {
             Some(mut t) => {
+                // Встроенное подменю — тоже под правилами `AddDialogBlock`.
+                if !self.script_flow.ruled && !talk.peer {
+                    self.block_ship_lines(me, k, &mut t.answers);
+                }
                 t.planet = talk.planet;
                 self.set_ship_talk(player, t);
             }
@@ -2624,7 +2642,7 @@ impl World {
                 }
                 // П. 4: и перехватчики друг на друга снимаются.
                 if s.ai.swarm.1 == b {
-                    s.ai.swarm = (0, 0);
+                    crate::flagship::set_swarm(s, 0, 0);
                 }
                 for it in &mut s.gear.equipment {
                     if it.target == (crate::targets::TARGET_SHIP, b) {
@@ -2780,8 +2798,7 @@ impl World {
         let i_usual = matches!(i.look.label, 1..=4 | 255) || this.is_player_ship(i);
         let bargain = &this.rules.balance.bargaining;
         let wealth = current_wealth(s);
-        let share =
-            |n: usize| crate::ai::extort::wealth_share(&this.rules.balance.factors, wealth, n);
+        let share = |n| this.talk_wealth_share(s, n);
         let ch = chance(v, s, i);
         let pct = chance_percent_with(&this.rules.balance.strength, ch);
         let hull = hull_percent(v, s);
@@ -2873,14 +2890,20 @@ impl World {
         }
     }
 
+    /// ДБ(k) в разговоре берётся из последнего пересчёта.
+    /// Прямые пороги клана и военных в `truce_answer` зависят от текущего богатства.
+    fn talk_wealth_share(&self, s: &Ship, k: usize) -> f64 {
+        crate::ai::extort::wealth_share(
+            &self.rules.balance.factors,
+            f64::from(self.ship_measures(s).wealth),
+            k,
+        )
+    }
+
     /// «Мир за деньги»: торг с суммой `min(деньги, ДБ(3) игрока)`.
     fn truce_open(&mut self, me: ShipId, k: ShipId) -> ShipTalk {
         let i = &self.ships[&me];
-        let start = f64::from(i.ai.money).min(crate::ai::extort::wealth_share(
-            &self.rules.balance.factors,
-            self.ship_wealth(i),
-            3,
-        ));
+        let start = f64::from(i.ai.money).min(self.talk_wealth_share(i, 3));
         self.truce_show(me, k, start as u32)
     }
 
@@ -3176,14 +3199,7 @@ impl World {
 
     /// `ДБ(3)` корабля + `ДБ(3)` игрока.
     fn pay_base(&self, me: ShipId, k: ShipId) -> f64 {
-        let share = |id: ShipId| {
-            crate::ai::extort::wealth_share(
-                &self.rules.balance.factors,
-                self.ship_wealth(&self.ships[&id]),
-                3,
-            )
-        };
-        share(k) + share(me)
+        self.talk_wealth_share(&self.ships[&k], 3) + self.talk_wealth_share(&self.ships[&me], 3)
     }
 
     fn pay_bargain(&self, me: ShipId, k: ShipId, sum: u32) -> ShipTalk {
@@ -3259,7 +3275,6 @@ impl World {
         };
         if why == "Ok" {
             crate::ai::apply_extortion_now(self, &x, None);
-            self.land_flying(x.star, |id| x.items.iter().any(|i| i.id == id));
             if let Some(n) = x.items.last() {
                 self.ai.next_item_id = self.ai.next_item_id.max(n.id.wrapping_add(1));
             }
@@ -3461,46 +3476,60 @@ impl World {
         let buf = self
             .with_talk_code(TalkCode::Space, |w| w.run_block(i, &code, k, Some(start)))
             .unwrap_or_default();
-        let (mains, shown): (Vec<_>, Vec<_>) = buf.answers.iter().partition(
-            |c| matches!(c, DialogChoice::Answer(_, t) if special_of(t, Window::Space).0 == Special::Main),
-        );
+        self.script_flow.ruled = true;
         let me_ship = &self.ships[&me];
         // У планеты ветки словаря нет — своя.
         let k_ship = self.ships.get(&k).unwrap_or(me_ship);
         let exit_text = format!("- {}", self.player_says(me_ship, k_ship, "Talk.Exit"));
-        let mut answers: Vec<ShipLine> = shown
-            .iter()
-            .map(|choice| {
-                let (a, text) = match choice {
-                    DialogChoice::Answer(a, text) => (a, text),
-                    DialogChoice::Inject(inj) => return inj.clone().ship_line(),
-                };
-                let (special, label) = special_of(text, Window::Space);
-                let text = match label {
-                    Some(l) => format!("- {}", prep_text(&l)),
-                    None if matches!(special, Special::Block | Special::Snap) => String::new(),
-                    None if matches!(
-                        special,
-                        Special::Exit | Special::TakeOff | Special::FastExit
-                    ) =>
-                    {
-                        exit_text.clone()
+        let mut main = false;
+        let mut answers: Vec<ShipLine> = Vec::new();
+        for (choice, rules) in buf.answers.into_iter().zip(buf.rules) {
+            let line = match choice {
+                DialogChoice::Inject(inj) => inj.ship_line(),
+                DialogChoice::Answer(a, text) => {
+                    let (special, label) = special_of(&text, Window::Space);
+                    if special == Special::Main {
+                        main = true;
+                        continue;
                     }
-                    None => "- ".to_string(),
-                };
-                ShipLine {
-                    text,
-                    act: ShipAct::Script {
-                        script: i,
-                        answer: *a,
-                        special,
-                    },
+                    let text = match label {
+                        Some(l) => format!("- {}", prep_text(&l)),
+                        None if matches!(special, Special::Block | Special::Snap) => String::new(),
+                        None if matches!(
+                            special,
+                            Special::Exit | Special::TakeOff | Special::FastExit
+                        ) =>
+                        {
+                            exit_text.clone()
+                        }
+                        None => "- ".to_string(),
+                    };
+                    ShipLine {
+                        text,
+                        act: ShipAct::Script {
+                            script: i,
+                            answer: a,
+                            special,
+                        },
+                    }
                 }
-            })
-            .collect();
-        // Встроенного меню у планеты нет.
-        if !mains.is_empty() && k != 0 {
-            answers.extend(self.talk_menu(me, k, String::new()).answers);
+            };
+            // Под правилами `AddDialogBlock`, которые стояли, когда код добавил строку.
+            let mut one = vec![line];
+            self.block_ship_lines_by(&rules, me, k, &mut one);
+            answers.append(&mut one);
+        }
+        // `main` — сразу «вход» заново под текстом реплики: признак «шла реплика скрипта» снят, пока её не даст новая. Встроенного меню у планеты нет.
+        if main && k != 0 {
+            self.talk_nest += 1;
+            let mut t = if self.talk_nest <= crate::talk::MENU_NEST {
+                self.with_talk_code(TalkCode::Space, |w| w.talk_start(me, k, Some(buf.text)))
+            } else {
+                self.talk_menu(me, k, buf.text)
+            };
+            self.talk_nest -= 1;
+            answers.append(&mut t.answers);
+            return ShipTalk { answers, ..t };
         }
         ShipTalk {
             ship: k,
@@ -3528,6 +3557,8 @@ impl World {
         talk: &ShipTalk,
     ) -> Option<ShipTalk> {
         if special == Special::Block {
+            // Прежнее окно: правила к его строкам применены, когда их добавляли.
+            self.script_flow.ruled = true;
             return self
                 .players
                 .values()
@@ -3543,11 +3574,11 @@ impl World {
             if planet {
                 return None;
             }
+            // «Вход» снимает признак «шла реплика скрипта»: ставит его только новая реплика.
             let previous = talk.text.clone();
-            let mut t =
-                self.with_talk_code(TalkCode::Space, |w| w.talk_start(me, k, Some(previous)));
-            t.scripted = true;
-            return Some(t);
+            return Some(
+                self.with_talk_code(TalkCode::Space, |w| w.talk_start(me, k, Some(previous))),
+            );
         }
         {
             let end = matches!(&special, Special::Screen(w) if w == "exit_end");

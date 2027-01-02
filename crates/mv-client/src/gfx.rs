@@ -17,6 +17,7 @@ mod adapter;
 mod atlas;
 mod cold;
 mod layer;
+mod stretch;
 pub(crate) use adapter::{DRIVER, Driver, prepare, searching};
 mod gamma;
 mod software;
@@ -249,6 +250,27 @@ pub struct Vert {
 
 pub type TexId = usize;
 
+thread_local! {
+    /// Текстуры, которые уже не нужны, но ещё могут стоять в собираемом кадре: их освобождает конец показа
+    /// ([`Gfx::render`]).
+    static GONE: std::cell::RefCell<Vec<TexId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Освободить текстуру после ближайшего показа.
+pub fn free_later(t: TexId) {
+    GONE.with_borrow_mut(|v| v.push(t));
+}
+
+/// Текстура, которая живёт вместе с хозяином: ролик закрыт — его кадр памяти не занимает.
+#[derive(Default)]
+pub struct OwnTex(pub Option<TexId>);
+
+impl Drop for OwnTex {
+    fn drop(&mut self) {
+        self.0.take().into_iter().for_each(free_later);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Draw {
     pub tex: TexId,
@@ -357,7 +379,13 @@ pub struct Gfx {
     surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Размер здесь — кадр игры; поверхность окна — [`Gfx::outer`].
     config: wgpu::SurfaceConfiguration,
+    /// Размер окна (поверхности).
+    outer: (u32, u32),
+    /// Выбранное разрешение, когда кадр растягивается на окно ([`stretch`]).
+    canvas: Option<(u32, u32)>,
+    stretch: Option<stretch::Stretch>,
     screen_buf: wgpu::Buffer,
     screen_bind: wgpu::BindGroup,
     gamma: Option<gamma::Gamma>,
@@ -367,6 +395,8 @@ pub struct Gfx {
     pub grabbed: Option<Rgba>,
     pub present_period: std::time::Duration,
     last_present: Option<std::time::Instant>,
+    /// Окно не дало кадра, строка в журнале уже есть.
+    refused: bool,
     presented: Vec<Draw>,
     invalid: bool,
     video_mode: ([i32; 2], bool),
@@ -437,6 +467,16 @@ impl GpuLimits {
     }
 }
 
+/// Видеокарта должна вместить и страницу атласа, и весь кадр окна или снимка.
+fn check_frame((w, h): (u32, u32), limit: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(limit >= 2048, "размер текстуры меньше 2048");
+    anyhow::ensure!(
+        w.max(h) <= limit,
+        "кадр {w}×{h} превышает предел текстуры {limit}"
+    );
+    Ok(())
+}
+
 fn open_device(
     adapter: &wgpu::Adapter,
     limits: GpuLimits,
@@ -486,7 +526,8 @@ impl Gfx {
     }
 
     fn offscreen(w: u32, h: u32, driver: Driver, limits: GpuLimits) -> anyhow::Result<Self> {
-        let adapter::Opened { device, queue, .. } = adapter::select(None, driver, limits, true)?;
+        let adapter::Opened { device, queue, .. } =
+            adapter::select(None, (w, h), driver, limits, true)?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -506,12 +547,13 @@ impl Gfx {
 
     /// `soft` — можно и без видеокарты, расчётом процессора.
     fn windowed(window: Arc<Window>, soft: bool) -> anyhow::Result<Self> {
+        let size = window.inner_size();
         let adapter::Opened {
             device,
             queue,
             adapter,
             surface,
-        } = adapter::open(Some(&window), soft)?;
+        } = adapter::open(Some(&window), (size.width, size.height), soft)?;
         let surface = surface.expect("передано окно");
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -526,7 +568,6 @@ impl Gfx {
             })
             .expect("формат проверен");
         crate::screens::settings::adapter_samples(&adapter, format);
-        let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -720,6 +761,9 @@ impl Gfx {
             surface,
             device,
             queue,
+            outer: (config.width, config.height),
+            canvas: None,
+            stretch: None,
             config,
             screen_buf,
             screen_bind,
@@ -729,6 +773,7 @@ impl Gfx {
             grabbed: None,
             present_period: std::time::Duration::ZERO,
             last_present: None,
+            refused: false,
             presented: Vec::new(),
             invalid: true,
             video_mode: ([50; 2], true),
@@ -793,6 +838,9 @@ impl Gfx {
             }
             Err(_) => return false,
         };
+        if g.minimized() && g.check_size(self.outer).is_err() {
+            return false;
+        }
         g.texes = std::mem::take(&mut self.texes);
         for t in g.texes.iter_mut().flatten() {
             (t.slot, t.patch, t.dirty) = (None, None, true);
@@ -808,10 +856,10 @@ impl Gfx {
         g.config.present_mode = self.config.present_mode;
         g.config.desired_maximum_frame_latency = self.config.desired_maximum_frame_latency;
         if g.minimized() {
-            (g.config.width, g.config.height) = (self.config.width, self.config.height);
-            Self::send_size(&g.queue, &g.screen_buf, &g.config);
+            g.outer = self.outer;
         }
-        g.configure();
+        g.canvas = self.canvas;
+        g.fit();
         g.set_mesh(&std::mem::take(&mut self.mesh_cpu));
         *self = g;
         eprintln!("видеокарта открыта заново, попытка {}", tries + 1);
@@ -833,7 +881,12 @@ impl Gfx {
     /// Поверхность окна — по нынешним настройкам.
     fn configure(&self) {
         if let Some(s) = &self.surface {
-            self.guarded(|| s.configure(&self.device, &self.config));
+            let config = wgpu::SurfaceConfiguration {
+                width: self.outer.0,
+                height: self.outer.1,
+                ..self.config.clone()
+            };
+            self.guarded(|| s.configure(&self.device, &config));
         }
     }
 
@@ -843,6 +896,7 @@ impl Gfx {
         });
     }
 
+    /// Кадр игры, в нём считают все экраны; окно может быть больше ([`Gfx::stretched`]).
     pub fn size(&self) -> (f32, f32) {
         (self.config.width as f32, self.config.height as f32)
     }
@@ -878,6 +932,10 @@ impl Gfx {
             .is_some_and(|w| w.is_minimized() == Some(true))
     }
 
+    pub(crate) fn check_size(&self, size: (u32, u32)) -> anyhow::Result<()> {
+        check_frame(size, self.device.limits().max_texture_dimension_2d)
+    }
+
     fn needs_resize(current: (u32, u32), size: (u32, u32), minimized: bool) -> bool {
         !minimized && size.0 != 0 && size.1 != 0 && size != current
     }
@@ -886,15 +944,19 @@ impl Gfx {
         // Windows сообщает ненулевой размер свёрнутого окна. Сохраняем размер
         // кадра и раскладку. При возврате в тот же размер нужен только новый кадр.
         self.expose();
-        let current = (self.config.width, self.config.height);
-        if !Self::needs_resize(current, (w, h), self.minimized()) {
+        if !Self::needs_resize(self.outer, (w, h), self.minimized()) {
             return;
         }
-        self.layer = Default::default();
-        self.config.width = w;
-        self.config.height = h;
-        Self::send_size(&self.queue, &self.screen_buf, &self.config);
-        self.configure();
+        if let Err(e) = self.check_size((w, h)) {
+            eprintln!("размер окна оставлен прежним: {e}");
+            if let Some(window) = &self.window {
+                let _ = window
+                    .request_inner_size(winit::dpi::PhysicalSize::new(self.outer.0, self.outer.1));
+            }
+            return;
+        }
+        self.outer = (w, h);
+        self.fit();
     }
 
     pub fn tex_size(&self, t: TexId) -> (f32, f32) {
@@ -1190,6 +1252,7 @@ impl Gfx {
         hardware: bool,
     ) -> anyhow::Result<Rgba> {
         let (w, h) = (self.config.width, self.config.height);
+        self.check_size((w, h))?;
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shot"),
             size: wgpu::Extent3d {
@@ -1454,6 +1517,18 @@ impl Gfx {
     /// Кадр на экран. Без окна кадр не рисуется, но очередь сбрасывается: иначе записи текстур (планеты обновляются
     /// часто) копятся до снимка и выгружаются разом.
     pub fn render(&mut self, draws: &[Draw]) {
+        self.show(draws);
+        self.free_gone();
+    }
+
+    /// Кадр с ними уже показан — освободить отложенные текстуры ([`free_later`]).
+    pub(crate) fn free_gone(&mut self) {
+        for t in GONE.take() {
+            self.free(t);
+        }
+    }
+
+    fn show(&mut self, draws: &[Draw]) {
         if self.lost.load(Ordering::Relaxed) && !self.revive() {
             return;
         }
@@ -1517,8 +1592,16 @@ impl Gfx {
                 self.configure();
                 return;
             }
-            _ => return,
+            Some(Err(e)) => {
+                // Кадра не дают: раньше экран молча застывал. Одна строка на беду.
+                if !std::mem::replace(&mut self.refused, true) {
+                    eprintln!("окно не даёт кадра: {e}");
+                }
+                return;
+            }
+            None => return,
         };
+        self.refused = false;
         let t1 = t0.map(|t| t.elapsed().as_micros());
         let view = frame
             .texture
@@ -1527,7 +1610,7 @@ impl Gfx {
         self.invalid = false;
         self.presented.clear();
         self.presented.extend_from_slice(draws);
-        self.draw_frame(&view, draws, gamma);
+        self.draw_screen(&view, draws, gamma);
         if let Some(w) = &self.window {
             w.pre_present_notify();
         }
@@ -1551,6 +1634,22 @@ impl Gfx {
                 t2.elapsed().as_micros()
             );
         }
+    }
+
+    /// Кадр игры — на поверхность окна: точка в точку или растянутым ([`stretch`]).
+    fn draw_screen(&mut self, to: &wgpu::TextureView, draws: &[Draw], gamma: [i32; 2]) {
+        let Some(place) = self.stretched() else {
+            self.draw_frame(to, draws, gamma);
+            return;
+        };
+        let s = self
+            .stretch
+            .take()
+            .filter(|s| s.place == place)
+            .unwrap_or_else(|| stretch::Stretch::new(self, place));
+        self.draw_frame(&s.view, draws, gamma);
+        s.show(self, to);
+        self.stretch = Some(s);
     }
 
     /// До полностью непрозрачной подложки на весь экран не нужны

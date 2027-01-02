@@ -88,10 +88,74 @@ const COLOR: &str = "192,112,112";
 const GREY: &str = "112,112,112";
 const BLUE: &str = "0,71,234";
 
+/// Сервер принимает настройки целиком. Следующее действие применяем к ответу на предыдущее.
+enum Edit {
+    Map(String),
+    Mode,
+    Foes,
+}
+
+impl Edit {
+    fn apply(&self, s: &mut ArenaSettings) {
+        match self {
+            Self::Map(m) => s.map.clone_from(m),
+            Self::Mode => {
+                s.mode = match s.mode {
+                    ArenaMode::Coop => ArenaMode::Versus,
+                    ArenaMode::Versus => ArenaMode::Coop,
+                }
+            }
+            Self::Foes => {
+                s.foes = match s.foes {
+                    None => Some(1),
+                    Some(n) if n >= mv_server::arena::MAX_FOES => None,
+                    Some(n) => Some(n + 1),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Edits {
+    sent: Option<ArenaSettings>,
+    queued: std::collections::VecDeque<Edit>,
+}
+
+impl Edits {
+    fn preview(&self, current: &ArenaSettings) -> ArenaSettings {
+        let mut settings = self.sent.as_ref().unwrap_or(current).clone();
+        for edit in &self.queued {
+            edit.apply(&mut settings);
+        }
+        settings
+    }
+
+    fn advance(&mut self, link: &ArenaLink, refused: bool) {
+        let Some(l) = link.lobby.as_ref() else {
+            return;
+        };
+        if !refused && self.sent.as_ref().is_some_and(|s| *s != l.settings) {
+            return;
+        }
+        self.sent = None;
+        while let Some(edit) = self.queued.pop_front() {
+            let mut next = l.settings.clone();
+            edit.apply(&mut next);
+            if next != l.settings {
+                link.send(ClientMsg::ArenaSet(next.clone()));
+                self.sent = Some(next);
+                break;
+            }
+        }
+    }
+}
+
 pub struct ArenaScreen {
     password: String,
     /// Пароль, набранный до «СОЗДАТЬ»: уходит серверу, как только лобби создано.
     new_password: String,
+    edits: Edits,
     confirm_kick: Option<mv_proto::PlayerId>,
     page: usize,
     lb: LoadBattle,
@@ -106,6 +170,7 @@ pub struct ArenaScreen {
     nodes: Vec<(NodeId, Vec<NodeId>)>,
     hover: Option<usize>,
     fight: Option<Box<ArenaStart>>,
+    starting: bool,
     notice: Option<String>,
     game: Option<(PathBuf, String)>,
     /// Бои хаба: сервер из настроек — вместо адреса строка «Бой» по списку комнат.
@@ -216,6 +281,7 @@ impl ArenaScreen {
             cells: Vec::new(),
             password: String::new(),
             new_password: String::new(),
+            edits: Edits::default(),
             confirm_kick: None,
             page: 0,
             lb,
@@ -230,6 +296,7 @@ impl ArenaScreen {
             nodes: Vec::new(),
             hover: None,
             fight: None,
+            starting: false,
             notice: None,
             game,
             hub: crate::screens::settings::server()
@@ -285,7 +352,19 @@ impl ArenaScreen {
 
     /// Строки, кнопки, вкладки и текст справа — по состоянию.
     fn refresh(&mut self, form: &mut Form, res: &Res) {
-        let lobby = self.link.as_ref().and_then(|l| l.lobby.clone());
+        let mut lobby = self.link.as_ref().and_then(|l| l.lobby.clone());
+        if let Some(l) = lobby.as_mut() {
+            if self.tab == Tab::Arenas || l.battle.is_some() {
+                self.focus = None;
+            }
+            if self.edits.sent.is_some() {
+                l.settings = self.edits.preview(&l.settings);
+                l.foes = l
+                    .settings
+                    .foes
+                    .unwrap_or_else(|| mv_server::arena::default_foes(l.players.len()));
+            }
+        }
         // Набранное в лобби без Enter не ушло: звёздочки вместо «задан» обманывали бы создателя.
         if lobby.is_some() && self.focus != Some(Row::Password) {
             self.password.clear();
@@ -364,7 +443,10 @@ impl ArenaScreen {
         caption(form, "ButCancel", cancel);
         form.set_disabled(
             "ButStart",
-            connecting || lobby.as_ref().is_some_and(|l| l.battle.is_some()),
+            self.starting
+                || connecting
+                || (!arenas && self.edits.sent.is_some())
+                || lobby.as_ref().is_some_and(|l| l.battle.is_some()),
         );
         form.set_disabled(
             "ButCancel",
@@ -431,6 +513,9 @@ impl ArenaScreen {
                     "\nСтрелки - полёт, {} - огонь. Esc - в комнату.",
                     crate::arcade_view::fire_hint()
                 );
+                if host && l.battle.is_some() {
+                    t += "\nЛимит и пароль доступны после боя.";
+                }
                 if host && (l.battle.is_none() || l.result) {
                     t += "\nДва щелчка по игроку - исключить.";
                 }
@@ -656,10 +741,12 @@ impl ArenaScreen {
                         .is_some_and(|p| !p.host && (l.battle.is_none() || l.result && p.fighting))
                 })
             }
-            Row::Limit => host,
+            Row::Limit => host && lobby.is_some_and(|l| l.battle.is_none()),
             Row::More => true,
             Row::Refresh => self.link.is_none(),
-            Row::Password => host || self.link.is_none(),
+            Row::Password => {
+                self.link.is_none() || (host && lobby.is_some_and(|l| l.battle.is_none()))
+            }
             Row::Mode | Row::Foes => host,
             Row::Arena => true,
         }
@@ -669,7 +756,9 @@ impl ArenaScreen {
         for (n, (_, bgs)) in self.nodes.iter().enumerate() {
             let row = self.rows[n];
             let empty = matches!(row, Row::Player(k) if lobby.is_none_or(|l| k >= l.players.len()));
-            let state = if empty {
+            let state = if empty
+                || (matches!(row, Row::Limit | Row::Password) && !self.clickable(row, lobby))
+            {
                 "Disabled"
             } else if self.focus == Some(row) {
                 "Active"
@@ -719,12 +808,19 @@ impl ArenaScreen {
         };
         let mut dirty = false;
         let mut drop_link = false;
+        let mut refused = false;
         let entering = link.lobby.is_none();
         for ev in link.poll() {
             match ev {
                 LinkEv::Lobby => dirty = true,
-                LinkEv::Start(s) => self.fight = Some(s),
+                LinkEv::Start(s) => {
+                    self.starting = false;
+                    self.fight = Some(s);
+                }
                 LinkEv::Error(e) => {
+                    refused = true;
+                    self.starting = false;
+                    dirty = true;
                     // До лобби — отказ во входе; «Создатель боя вышел» — конец лобби.
                     if link.lobby.is_none() || crate::arena_link::room_closed(&e) {
                         drop_link = true;
@@ -744,6 +840,9 @@ impl ArenaScreen {
                 }
                 LinkEv::Tick { .. } | LinkEv::End(_) => {}
             }
+        }
+        if dirty && !drop_link {
+            self.edits.advance(link, refused);
         }
         // Пароль, набранный до «СОЗДАТЬ», — первым же лобби создателя.
         if !self.new_password.is_empty() && link.is_host() {
@@ -879,36 +978,18 @@ impl ArenaScreen {
                 self.refresh(form, res);
             }
             (Row::Addr, _) => self.focus = Some(row),
-            (Row::Mode, Some(l)) => {
-                let mode = match l.settings.mode {
-                    ArenaMode::Coop => ArenaMode::Versus,
-                    ArenaMode::Versus => ArenaMode::Coop,
-                };
-                self.send_set(ArenaSettings {
-                    mode,
-                    ..l.settings.clone()
-                });
-            }
-            (Row::Foes, Some(l)) => {
-                let foes = match l.settings.foes {
-                    None => Some(1),
-                    Some(n) if n >= mv_server::arena::MAX_FOES => None,
-                    Some(n) => Some(n + 1),
-                };
-                self.send_set(ArenaSettings {
-                    foes,
-                    ..l.settings.clone()
-                });
-            }
+            (Row::Mode, Some(_)) => self.edit(Edit::Mode),
+            (Row::Foes, Some(_)) => self.edit(Edit::Foes),
             (Row::Arena, Some(_)) => self.tab = Tab::Arenas,
             _ => {}
         }
         self.refresh(form, res);
     }
 
-    fn send_set(&self, s: ArenaSettings) {
-        if let Some(l) = &self.link {
-            l.send(ClientMsg::ArenaSet(s));
+    fn edit(&mut self, edit: Edit) {
+        if let Some(link) = &self.link {
+            self.edits.queued.push_back(edit);
+            self.edits.advance(link, false);
         }
     }
 
@@ -919,11 +1000,8 @@ impl ArenaScreen {
         };
         let chosen = self.lb.selected_map().map(str::to_string);
         if self.host() {
-            if let Some(map) = chosen.filter(|m| *m != l.settings.map) {
-                self.send_set(ArenaSettings {
-                    map,
-                    ..l.settings.clone()
-                });
+            if let Some(map) = chosen.filter(|m| *m != self.edits.preview(&l.settings).map) {
+                self.edit(Edit::Map(map));
             }
         } else {
             self.lb.select_map(form, res, &l.settings.map);
@@ -957,7 +1035,11 @@ impl ArenaScreen {
             "ButStart" => match self.link.as_ref().and_then(|l| l.lobby.clone()) {
                 None if self.link.is_none() => return self.create(form, res),
                 Some(_) if self.host() => {
-                    if let Some(x) = &self.link {
+                    if !self.starting
+                        && self.edits.sent.is_none()
+                        && let Some(x) = &self.link
+                    {
+                        self.starting = true;
                         x.send(ClientMsg::ArenaGo);
                     }
                 }
@@ -1039,6 +1121,8 @@ impl ArenaScreen {
     }
 
     fn drop_link(&mut self) {
+        self.edits = Edits::default();
+        self.starting = false;
         self.confirm_kick = None;
         self.focus = None;
         self.page = 0;

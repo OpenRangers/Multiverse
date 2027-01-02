@@ -167,22 +167,11 @@ impl Scale {
     }
 }
 
-/// Звезда под точкой поля: ближайшая в пределах 0,1 размера галактики; иначе — своя (сброс выбора).
-pub fn pick(
-    stars: &[StarInfo],
-    sc: &Scale,
-    px: i32,
-    py: i32,
-    me: Option<StarId>,
-) -> Option<StarId> {
-    hit(stars, sc, px, py).or(me)
-}
-
 /// Звезда под точкой поля: ближайшая из звёзд видимых созвездий, если квадрат расстояния в единицах галактики
 /// меньше `(0,1 · размер галактики по y)²`.
-pub fn hit(stars: &[StarInfo], sc: &Scale, px: i32, py: i32) -> Option<StarId> {
+pub fn hit(stars: &[StarInfo], sc: &Scale, px: i32, py: i32, size_y: f32) -> Option<StarId> {
     let (x, y) = sc.back(px, py);
-    let r = 0.1 * sc.sy;
+    let r = 0.1 * size_y;
     stars
         .iter()
         .filter(|s| s.visible)
@@ -952,7 +941,7 @@ impl JumpSign {
 }
 
 /// Кадр табло «Прыжок в…». `can` — прыжок возможен ([`can_jump`]: режим 2, цель выбрана и не своя, в дальности;
-/// скорость — в дальности сервера): по нему огоньки; `sign` — отвечает ли табло на вход мыши на `ButJump` (в режимах 0
+/// скорость положительна): по нему огоньки; `sign` — отвечает ли табло на вход мыши на `ButJump` (в режимах 0
 /// и 1 наведения нет, в режиме 3 — без проверок); `text` — подпись, ставится при входе. Без наведения двери закрыты; навёл — открываются один раз и стоят, подпись с первого
 /// тика; увёл — закрываются обратным ходом, подпись до полного закрытия; вернул посреди закрытия — снова открываются.
 pub fn jump_sign(
@@ -963,7 +952,10 @@ pub fn jump_sign(
     sign: bool,
     text: impl FnOnce() -> String,
 ) {
-    let hover = f.find("ButJump").is_some_and(|b| f.hover == Some(b));
+    let hover = f.find("ButJump").is_some_and(|b| {
+        f.hover == Some(b)
+            || (f.nodes[b].btn.disable && f.shown(b) && f.nodes[b].clip.has(f.mouse.0, f.mouse.1))
+    });
     if hover && !s.hover && sign {
         f.set_text("LabelJumpTo", &text());
         f.set_text_color("LabelJumpTo", [55, 230, 255]);

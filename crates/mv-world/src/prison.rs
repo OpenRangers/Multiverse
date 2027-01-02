@@ -332,22 +332,39 @@ impl World {
             return Err(Reject::NoTalk);
         }
         self.autosave_before(player, false);
+        // Отношения после ареста снимают замок «войны». При отсутствии квеста победы не теряются.
+        let wins = self.ships[&sid].ai.system_wins;
         self.prison_arrest(sid, planet);
-        self.prison_quest(player, sid, planet);
-        Ok(GovTalk {
+        let talk = self.prison_quest(player, sid, planet);
+        if !self.in_prison_quest(player)
+            && let Some(s) = self.ships.get_mut(&sid)
+        {
+            s.ai.system_wins = wins;
+        }
+        Ok(talk)
+    }
+
+    /// Тюремный квест по владельцу планеты. Если запуск невозможен, игрок видит экран освобождения.
+    pub(crate) fn prison_quest(
+        &mut self,
+        player: PlayerId,
+        sid: ShipId,
+        planet: PlanetId,
+    ) -> GovTalk {
+        self.prison_quest_forced(player, sid, planet, None);
+        if !self.in_prison_quest(player)
+            && let Some(talk) = self.players.get(&player).and_then(|p| p.talk.clone())
+        {
+            return talk;
+        }
+        GovTalk {
             planet,
             handed: None,
             greeting: None,
             ceremony: None,
             talk: None,
             prison: None,
-        })
-    }
-
-    /// Тюремный квест по владельцу планеты — у севшего свой; квеста нет в
-    /// установке — строка журнала.
-    pub(crate) fn prison_quest(&mut self, player: PlayerId, sid: ShipId, planet: PlanetId) {
-        self.prison_quest_forced(player, sid, planet, None);
+        }
     }
 
     /// [`World::prison_quest`] с оставшимся сроком `days`.
@@ -373,8 +390,9 @@ impl World {
             self.park_prison_run();
         } else {
             self.script_log.push(format!(
-                "тюрьма: квеста «{name}» нет в PlanetQuest.PlanetQuest"
+                "тюрьма: квест «{name}» отсутствует или не запускается, игрок {player} освобождён без зачёта"
             ));
+            self.prison_release(player, sid, planet, false);
         }
         self.tq_run = general;
     }

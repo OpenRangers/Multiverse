@@ -31,6 +31,10 @@ pub struct ShipMeasures {
     /// вызов `ShipRefit` — вес предложений. В старых сохранениях есть только у игрока.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free: Option<i32>,
+    /// Коэффициент защиты: по нему выбирают цель перехватчики. В
+    /// старых сохранениях его нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense: Option<f32>,
 }
 
 /// Корабль: состояние генератора, связи, трюм, карьера.
@@ -165,10 +169,10 @@ pub struct AiShip {
     /// Альфа и шаг за кадр, только для показа.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_visibility: Option<(f32, f32)>,
-    /// Действия «надеть» и «снять» раскладок рабочей копии корабля — номер предмета, надет ли;
+    /// Действия «надеть» и «снять» раскладок рабочей копии корабля и её продажи;
     /// забирает тот, кто заносит копию в мир ([`crate::World::wear_replay`]). Пусто, если таких кодов в мире нет.
     #[serde(skip)]
-    pub(crate) wear_log: Vec<(u32, bool)>,
+    pub(crate) wear_log: crate::act_places::WearLog,
     pub career: [u8; 3],
     pub advance: [u8; 3],
     /// Ожидающая активность карьер 0…100: торговец, пират, воин.
@@ -228,6 +232,10 @@ pub struct AiShip {
     /// Перехватчики на этом корабле: заходов осталось и источник.
     #[serde(default)]
     pub swarm: (i32, crate::model::ShipId),
+    /// Хозяин этих перехватчиков — погибший игрок партии: источника нет, оставшиеся заходы оплачены при
+    /// выпуске и кончаются по одному в сутки. Бывает только при заходах > 0 и пустом источнике.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub swarm_paid: bool,
     /// Запреты скрипта: сброс груза и скан.
     #[serde(default)]
     pub no_drop: bool,
@@ -648,6 +656,10 @@ pub struct AiWorld {
     /// Товары складов, которые скрипт смотрит как предметы: копии записей [`crate::model::StoredGoods`] с их номером.
     #[serde(skip)]
     pub stored_goods_items: std::collections::BTreeMap<u32, crate::model::GearItem>,
+    /// Ссылки FindItemInStorage на подарки с чужого личного склада. Тройка — скрипт, хозяин и предмет.
+    /// Номера выдаём от i32::MAX вниз, отдельно от индексов видимого списка. При сортировке номер остаётся у вещи.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_gifts: Vec<(usize, u32, u32)>,
     /// Кто сдал задания последних суток.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quests_done: Vec<QuestDone>,
@@ -662,8 +674,9 @@ pub struct AiWorld {
     /// Оклики ИИ, ждущие ответа игроков.
     #[serde(default)]
     pub hails: Vec<crate::hail::Hail>,
-    /// Предметы, выброшенные скриптом с целью: летят (в «летящих» звезды) и
-    /// ложатся в звезду в точке цели в конце её суток, как выброшенный груз.
+    /// Предметы, выброшенные до шагов суток звезды или вне их: кораблями, в разговоре,
+    /// скриптом с целью. Здесь — вид с точкой выброса, точка назначения — в
+    /// «летящих» звезды; шаги её суток ставят предмет в звезду и ведут до цели.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub script_landing: std::collections::BTreeMap<u32, Vec<crate::look::SpaceItem>>,
     /// Последний номер суток, с которым прошли сутки здоровья корабля игрока: один
@@ -685,6 +698,10 @@ pub struct AiWorld {
     pub outstanding: [u32; 3],
     pub seed: i32,
     pub rng: u32,
+    /// Состояние генератора для файла записи, которая сама создала станции-двойники игроков
+    /// ([`World::prepare_bridges`](crate::World::prepare_bridges)); в прочих записях нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_rng: Option<u32>,
     /// Блазер, Келлер, Террон.
     pub bosses: [u32; 3],
     pub keller_star: u32,
@@ -706,6 +723,9 @@ pub struct AiWorld {
     /// состояние. Один на партию; клиенты накладывают его на свои экраны (протокол 137, `mv_proto::UiOverrides`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interface_state: Vec<(String, String, i32)>,
+    /// Исходные значения в записях импортированного .sav до применения скриптов.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_ui: Option<crate::uiform::OriginalUi>,
     /// Личные изменения поверх общих списков.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub player_ui: std::collections::BTreeMap<crate::PlayerId, crate::uiform::PlayerUi>,
@@ -851,6 +871,9 @@ pub struct AiWorld {
     /// бог, сверхсканер, стазис. Включаются только чит-кодами; «особого режима игры» в сейве нет — всегда выключен.
     #[serde(default)]
     pub cheat_modes: [u8; 6],
+    /// Кто остановил время. В старых сохранениях источник неизвестен.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by_autobot: Option<bool>,
     /// «Железная воля» партии.
     #[serde(default)]
     pub iron_will: bool,

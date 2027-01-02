@@ -927,12 +927,6 @@ struct StarDay {
     in_space: [i32; 2],
 }
 
-/// Ресурсы игрока на планете и доминаторы, стоящие на ней.
-struct PlanetCtx<'a> {
-    held: &'a [i32; GOODS],
-    dominators_landed: usize,
-}
-
 /// Корабль-пират клана в обычном пространстве: вид пирата 0 или 1…3; игрок-пират идёт как вид 0. `None` —
 /// не пират клана.
 fn clan_kind(s: &Ship) -> Option<u8> {
@@ -1207,7 +1201,18 @@ impl World {
             clan_trader: !forbidden
                 && clan13 > 0
                 && traders < population.local_trader
-                && trade_room,
+                && if self.coalition_beaten() {
+                    let quota = if population.pirate_trade
+                        == crate::balance::Population::default().pirate_trade
+                    {
+                        5.0
+                    } else {
+                        population.pirate_trade
+                    };
+                    quota * pir_f > transports
+                } else {
+                    trade_room
+                },
             keller,
             keller_away: target.is_some() && !keller,
             clan_chance,
@@ -1242,23 +1247,20 @@ impl World {
             .iter()
             .find(|c| c.id == constellation)
             .is_some_and(|c| c.visible);
-        // Один проход по кораблям: есть ли игрок, игроки и доминаторы на планетах звезды (станции — в
+        // Один проход по кораблям: есть ли игрок, игроки на планетах звезды (станции — в
         // [`World::station_turns`]).
         let has_player = self.ships.values().any(|s| s.human || s.player.is_some());
         let mut landed: Vec<(PlanetId, [i32; GOODS])> = Vec::new();
-        let mut dom_landed: Vec<PlanetId> = Vec::new();
         for s in self.ships.in_star(sid) {
             let player = s.human || s.player.is_some();
             if s.hyper {
                 continue;
             }
-            if let Some(pid) = s.planet {
-                if player && s.ai.days_docked > 1 {
-                    landed.push((pid, s.ai.cargo.map(|c| c.count as i32)));
-                }
-                if s.owner == OWNER_DOMINATORS {
-                    dom_landed.push(pid);
-                }
+            if let Some(pid) = s.planet
+                && player
+                && s.ai.days_docked > 1
+            {
+                landed.push((pid, s.ai.cargo.map(|c| c.count as i32)));
             }
         }
         let in_space = self.traders_and_pirates(sid);
@@ -1281,27 +1283,22 @@ impl World {
             in_space,
         };
         let planets = star.planets.clone();
-        self.planets_day(&planets, &sd, &landed, &dom_landed, log);
+        self.planets_day(&planets, &sd, &landed, log);
     }
 }
 
 impl World {
-    /// Сутки планет звезды по порядку списка: `landed` — трюмы игроков на планетах, `dom_landed` — планеты стоящих
-    /// доминаторов. Сутки планеты идут на копии: порождение кораблей меняет мир.
+    /// Сутки планет звезды по порядку списка: `landed` — трюмы игроков на планетах.
+    /// Сутки планеты идут на копии: порождение кораблей меняет мир.
     fn planets_day(
         &mut self,
         planets: &[PlanetId],
         sd: &StarDay,
         landed: &[(PlanetId, [i32; GOODS])],
-        dom_landed: &[PlanetId],
         mut log: Option<&mut crate::ai::galaxy::GalaxyLog>,
     ) {
         for &pid in planets {
             let held = self.held_on(pid, landed);
-            let ctx = PlanetCtx {
-                held: &held,
-                dominators_landed: dom_landed.iter().filter(|&&p| p == pid).count(),
-            };
             let Some(mut p) = self.planets.get(&pid).cloned() else {
                 continue;
             };
@@ -1315,8 +1312,12 @@ impl World {
                 p.econ.government = 0;
                 p.econ.economy = 2;
             }
-            planet_day(&mut p, sd, &ctx, self);
+            let gone = planet_day(&mut p, sd, &held, self);
             self.planets.insert(pid, p);
+            // Убранное недельным обновлением магазина уничтожено: код предмета видит уже новый магазин.
+            for it in &gone {
+                self.destroyed_gear(it);
+            }
         }
     }
 }
@@ -1390,6 +1391,7 @@ pub(crate) fn station_fire_roll(s: &Ship) -> f64 {
 fn station_draws(
     v: &crate::ai::view::View,
     s: &Ship,
+    before: &StationBefore,
     player_star: bool,
     rng: &mut ShipRng,
 ) -> (
@@ -1400,9 +1402,18 @@ fn station_draws(
 ) {
     let w = v.w;
     station_service_due(&w.rules.balance.economy.market, rng);
-    let aims = w.station_aims(v, s, player_star, rng);
+    let aims = w.station_aims(
+        v,
+        before
+            .modules
+            .as_deref()
+            .or(before.sale.as_deref())
+            .unwrap_or(s),
+        player_star,
+        rng,
+    );
     let nodes = pirate_nodes_cap(w, s).map_or(0, |cap| rng.int(0, cap));
-    let home = w.cb_home_draws(s, rng);
+    let home = w.cb_home_draws(before.sale.as_deref().unwrap_or(s), rng);
     (
         (rng.int(1, w.rules.balance.economy.market.probe_cycle) == 1)
             .then(|| (w.probe_type(rng), rng.0)),
@@ -1511,8 +1522,10 @@ fn revolution_relations(w: &World, relations: &mut [u8], government: u8) {
     }
 }
 
-fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
+fn planet_day(p: &mut Planet, sd: &StarDay, held: &[i32; GOODS], w: &mut World) -> Vec<GearItem> {
     let mut rng = ShipRng(p.ai.rng);
+    // Что ушло из магазина при недельном обновлении.
+    let mut gone = Vec::new();
     let size = f64::from(p.size);
     let race = p.race.clamp(0, 4) as usize;
     let econ = &mut p.econ;
@@ -1529,7 +1542,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
             tech_day_with(&w.rules.balance.economy, econ, r, &mut rng);
         }
         p.ai.rng = rng.0;
-        return;
+        return gone;
     } else if p.owner == OWNER_DOMINATORS {
         // Доминаторская: товар и деньги обнуляются, цены стоят; технология с
         // вероятностью 70 %; `U < 0,2` — недельное обновление магазина той же процедурой, что у жилой; проверка порождения доминатора; взлёт при враждебных.
@@ -1542,7 +1555,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
             tech_day_with(&w.rules.balance.economy, econ, r, &mut rng);
         }
         if rng.unit() < w.rules.balance.economy.market.dom_shop {
-            crate::ai::shop_week::weekly_shop(w, p, sd.day, &mut rng);
+            gone = crate::ai::shop_week::weekly_shop(w, p, sd.day, &mut rng);
         }
         if !no_spawn {
             w.dominator_birth(p, &mut rng);
@@ -1640,7 +1653,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
                 &mut econ.market,
                 &mp,
                 &sd.bounds,
-                ctx.held,
+                held,
                 &mut rng,
             );
         }
@@ -1656,7 +1669,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
             let r = tech_of(w, econ);
             tech_day_with(&w.rules.balance.economy, econ, r, &mut rng);
             // Недельное обновление магазина и гарнизон.
-            crate::ai::shop_week::weekly_shop(w, p, sd.day, &mut rng);
+            gone = crate::ai::shop_week::weekly_shop(w, p, sd.day, &mut rng);
             crate::ai::shop_week::garrison_day(w, p, sd.day, &mut rng);
         } else {
             let main = p.ai.main_pirate;
@@ -1667,7 +1680,11 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
                 let econ = &mut p.econ;
                 let r = tech_of(w, econ);
                 tech_day_with(&w.rules.balance.economy, econ, r, &mut rng);
-                for _ in 0..ctx.dominators_landed {
+                for _ in w
+                    .ships
+                    .in_star(p.star)
+                    .filter(|s| s.owner == OWNER_DOMINATORS && !s.hyper && s.planet == Some(p.id))
+                {
                     if rng.unit() < w.rules.balance.economy.market.pirate_change {
                         econ.government = rng.int(0, 4) as u8;
                     }
@@ -1683,7 +1700,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
                 tech_day_with(&w.rules.balance.economy, econ, r, &mut rng);
             }
             if rng.unit() < w.rules.balance.economy.market.pirate_shop || main {
-                crate::ai::shop_week::weekly_shop(w, p, sd.day, &mut rng);
+                gone = crate::ai::shop_week::weekly_shop(w, p, sd.day, &mut rng);
             }
         }
     }
@@ -1692,6 +1709,7 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
         p.seed = rng.0 as i32;
     }
     p.ai.rng = rng.0;
+    gone
 }
 
 /// Расчёт станции между двумя группами покупателей в обратном списке звезды.
@@ -1699,6 +1717,10 @@ fn planet_day(p: &mut Planet, sd: &StarDay, ctx: &PlanetCtx, w: &mut World) {
 pub(crate) struct StationTurn {
     /// Генератор станции после общей части суток.
     pub(crate) after_common: u32,
+    hull_hp: Option<i32>,
+    market_before: Option<[MarketSlot; GOODS]>,
+    /// Входы такта магазина, который может отменить код ремонта.
+    shop_before: Option<(u32, u32, Vec<GearItem>)>,
     pub(crate) rng: u32,
     market: Option<[MarketSlot; GOODS]>,
     tact: Option<crate::station_tact::Tact>,
@@ -1708,9 +1730,18 @@ pub(crate) struct StationTurn {
     aims: crate::targets::Aims,
 }
 
+/// Состояние для ранних решений станции, если позже сменилось снаряжение.
+#[derive(Default)]
+struct StationBefore {
+    modules: Option<Box<Ship>>,
+    sale: Option<Box<Ship>>,
+    deals: Vec<crate::ai::trade::GoodsDeal>,
+}
+
 /// Станция после ремонта, покупки и модулей ([`World::station_prepared`]).
 struct Prepared {
     ship: Ship,
+    before: StationBefore,
     /// Уничтоженное: снятое при покупке и истраченные модули.
     gone: Vec<GearItem>,
     /// Снаряжение сменилось — показатели пересчитать.
@@ -1724,7 +1755,7 @@ impl World {
     }
 
     /// Генератор станции после общей части её суток ([`World::station_common_day`]).
-    fn station_after_common(&self, s: &Ship) -> u32 {
+    fn station_after_common(&self, s: &mut Ship) -> u32 {
         let mut rng = ShipRng(self.station_after_repair(s));
         if self.tank_leaks(s) {
             rng.unit();
@@ -1740,6 +1771,11 @@ impl World {
     fn station_common_day(&mut self, id: ShipId) {
         // Раскладка: надето то же, но события «снял» и «надел» идут.
         self.rewear_events(id);
+        // Раскладка кончается полным пересчётом; скорость дня уже посчитана.
+        if let Some(s) = self.ships.get(&id) {
+            let measures = self.measure_ship(s);
+            self.ships.get_mut(&id).expect("станция есть").ai.measures = Some(measures);
+        }
         self.common_ship_day(id);
     }
 
@@ -1796,7 +1832,12 @@ impl World {
     /// `RuinsUseShop` (байт 33) и не у «спонсора модернизации» — покупка из своего магазина и ещё раз ремонт; затем у
     /// базы клана — микромодули трюма, уже и на купленное. Недельный такт видит магазин после этого. Ничего не
     /// меняется — `None`.
-    fn station_prepared(&self, s: &Ship, after_common: u32) -> Option<Prepared> {
+    fn station_prepared(
+        &self,
+        v: &crate::ai::view::View,
+        s: &Ship,
+        after_common: u32,
+    ) -> Option<Prepared> {
         use crate::shipcmd::implant::MODULE;
         let service = station_service_due(
             &self.rules.balance.economy.market,
@@ -1804,7 +1845,8 @@ impl World {
         );
         let modules = self.station_kind(s.id) == "CB"
             && (s.gear.equipment.iter()).any(|m| m.kind == MODULE && !m.installed);
-        if !service && !modules {
+        let overloaded = |s: &Ship| s.market.is_some() && crate::ai::items::free_space(s) < 0;
+        if !service && !modules && v.hook(s).is_none() && !overloaded(s) {
             return None;
         }
         let mut ship = s.clone();
@@ -1826,12 +1868,51 @@ impl World {
                 }
             }
         }
+        let mut before = StationBefore::default();
+        if modules {
+            before.modules = Some(Box::new(ship.clone()));
+        }
+        if v.hook(&ship).is_some() {
+            ship.ai.pickups = crate::ai::items::pickup_list(v, &ship);
+        }
         if modules {
             let used = self.cb_modules(&mut ship);
             refit |= !used.is_empty();
             gone.extend(used);
         }
-        Some(Prepared { ship, gone, refit })
+        if overloaded(&ship) {
+            use crate::ai::shop::Seller;
+            let seller = ship.clone();
+            let log = std::mem::take(&mut ship.ai.wear_log);
+            let trade = crate::ai::overload::sell_at(v, &mut ship, Seller::Station(&seller), None);
+            ship.ai.wear_log = log;
+            if let (Some(t), Some(market)) = (trade, &mut ship.market) {
+                before.deals = t.log;
+                for (slot, sold) in market.iter_mut().zip(t.stock) {
+                    slot.count = slot.count.saturating_add(sold);
+                }
+            }
+            // События уничтожения исполняет общий проход станции при записи.
+            for it in seller.gear.equipment.iter().chain(&seller.gear.artifacts) {
+                if !ship
+                    .gear
+                    .equipment
+                    .iter()
+                    .chain(&ship.gear.artifacts)
+                    .any(|g| g.id == it.id)
+                {
+                    gone.push(it.clone());
+                }
+            }
+            before.sale = Some(Box::new(seller));
+            refit = true;
+        }
+        Some(Prepared {
+            ship,
+            gone,
+            refit,
+            before,
+        })
     }
 
     /// Микромодули трюма базы клана, без тяг: сначала на своё
@@ -1848,7 +1929,7 @@ impl World {
         while let Some((mi, k, pos)) = (s.gear.equipment.iter().enumerate())
             .filter(|(_, m)| m.kind == MODULE && !m.installed)
             .find_map(|(mi, m)| {
-                let pos = usize::try_from(m.mm?.index - 1).ok()?;
+                let pos = usize::try_from(m.mm?.index.checked_sub(1)?).ok()?;
                 let k = s.shop.iter().position(|it| self.module_fits(m, it))?;
                 Some((mi, k, pos))
             })
@@ -1876,7 +1957,7 @@ impl World {
             .collect();
         stations.sort_unstable();
         for (_, id) in stations.into_iter().rev() {
-            self.apply_station_turn(id, None);
+            self.run_station_turn(id, None, false);
         }
     }
 
@@ -1884,12 +1965,14 @@ impl World {
         &self,
         v: &crate::ai::view::View,
         s: &Ship,
+        before: &StationBefore,
         after_common: u32,
         galaxy: u32,
         next_id: u32,
     ) -> StationTurn {
         let mut rng = ShipRng(after_common);
-        let (probe, home, nodes, aims) = station_draws(v, s, self.is_player_star(s.star), &mut rng);
+        let (probe, home, nodes, aims) =
+            station_draws(v, s, before, self.is_player_star(s.star), &mut rng);
         // Недельный такт магазина до рынка, режимы 1 и 3 отключают такт.
         let tact = self.station_tact_at(s, &mut rng, galaxy, next_id);
         let mut market = s.market;
@@ -1905,6 +1988,14 @@ impl World {
         }
         StationTurn {
             after_common,
+            market_before: s.market,
+            hull_hp: s
+                .gear
+                .equipment
+                .iter()
+                .find(|i| i.kind == HULL)
+                .map(|i| i.hp),
+            shop_before: tact.as_ref().map(|_| (galaxy, next_id, s.shop.clone())),
             rng: rng.0,
             market,
             tact,
@@ -1924,7 +2015,7 @@ impl World {
     ) -> Option<StationTurn> {
         let mut s = v.ship(id)?.clone();
         // Дроид ходит раньше покупки и модулей: модуль корпуса меняет его вес, а с ним — повреждён ли он.
-        let common = v.w.station_after_common(&s);
+        let common = v.w.station_after_common(&mut s);
         if s.planet.is_some() || s.docked.is_some() || v.w.script_holds(id) {
             s.ai.rng = common;
             v.put(s);
@@ -1937,11 +2028,13 @@ impl World {
         if v.w.station_enemy_gone(&s) {
             s.ai.enemy = 0;
         }
-        if let Some(p) = v.w.station_prepared(&s, common) {
+        let mut before = StationBefore::default();
+        if let Some(p) = v.w.station_prepared(v, &s, common) {
             s = p.ship;
+            before = p.before;
         }
         let turn =
-            v.w.plan_station(v, &s, common, v.galaxy_rng(), v.next_item_id());
+            v.w.plan_station(v, &s, &before, common, v.galaxy_rng(), v.next_item_id());
         s.ai.rng = turn.rng;
         crate::targets::set_aims(&mut s, &turn.aims);
         s.market = turn.market;
@@ -1964,15 +2057,19 @@ impl World {
     /// Сутки станции на её месте среди кораблей звезды: общая часть, затем своя логика — если
     /// станция не под управлением скрипта.
     pub(crate) fn apply_station_turn(&mut self, id: ShipId, plan: Option<StationTurn>) {
+        self.run_station_turn(id, plan, true);
+    }
+
+    fn run_station_turn(&mut self, id: ShipId, plan: Option<StationTurn>, aiming: bool) {
         self.station_ended.insert(id);
         self.station_common_day(id);
         if !self.script_holds(id) {
-            self.station_own_turn(id, plan);
+            self.station_own_turn(id, plan, aiming);
         }
     }
 
     /// Своя логика станции после общей части суток, с возрастом базы `CB` и концом суток — походом и вылетом.
-    pub(crate) fn station_own_turn(&mut self, id: ShipId, plan: Option<StationTurn>) {
+    pub(crate) fn station_own_turn(&mut self, id: ShipId, plan: Option<StationTurn>, aiming: bool) {
         // Севшая или пристыкованная — взлёт, и сутки кончены.
         if self
             .ships
@@ -1997,8 +2094,11 @@ impl World {
             s.ai.enemy = 0;
         }
         // Ремонт, покупка из своего магазина, микромодули базы клана — до недельного такта магазина.
-        let prepared = (self.ships.get(&id)).and_then(|s| self.station_prepared(s, s.ai.rng));
+        let prepared = (self.ships.get(&id))
+            .and_then(|s| self.station_prepared(&crate::ai::view::View::light(self), s, s.ai.rng));
+        let mut before = StationBefore::default();
         if let Some(p) = prepared {
+            before = p.before;
             self.ships.insert(id, p.ship);
             if p.refit {
                 self.refresh_without_slots(id);
@@ -2006,16 +2106,30 @@ impl World {
             for it in &p.gone {
                 self.destroyed_gear(it);
             }
+            if let Some(seller) = &before.sale {
+                self.npc_deal_events(id, seller, None, &before.deals);
+            }
         }
         let Some(s) = self.ships.get(&id) else { return };
-        // Обработчик ремонта мода может дополнительно сдвинуть генератор.
+        // Обработчик ремонта мог создать предмет, изменить магазин или сдвинуть генератор.
         // Цели орудий — часть суток станции только при ИИ: прокрутка без решений целей не назначает.
-        let aiming = plan.is_some();
         let turn = plan
-            .filter(|t| t.after_common == s.ai.rng)
+            .filter(|t| {
+                t.after_common == s.ai.rng
+                    && t.market_before == s.market
+                    && t.hull_hp
+                        == s.gear
+                            .equipment
+                            .iter()
+                            .find(|i| i.kind == HULL)
+                            .map(|i| i.hp)
+                    && t.shop_before.as_ref().is_none_or(|(galaxy, next, shop)| {
+                        *galaxy == self.ai.rng && *next == self.ai.next_item_id && *shop == s.shop
+                    })
+            })
             .unwrap_or_else(|| {
-                let v = crate::ai::view::View::light(self);
-                self.plan_station(&v, s, s.ai.rng, self.ai.rng, self.ai.next_item_id)
+                let v = crate::ai::view::View::new(self);
+                self.plan_station(&v, s, &before, s.ai.rng, self.ai.rng, self.ai.next_item_id)
             });
         let StationTurn {
             rng,
@@ -2030,12 +2144,14 @@ impl World {
         if aiming {
             self.ai.aimed.insert(id);
         }
+        let mut gone = Vec::new();
         if let Some(t) = tact {
             self.ai.rng = t.galaxy;
             self.ai.next_item_id = self.ai.next_item_id.max(t.next_id);
             if let Some(s) = self.ships.get_mut(&id) {
                 s.shop = t.shop;
             }
+            gone = t.gone;
         }
         if let Some(s) = self.ships.get_mut(&id) {
             s.market = market;
@@ -2046,6 +2162,10 @@ impl World {
             s.ai.nodes =
                 s.ai.nodes
                     .saturating_add(nodes.clamp(0, i32::from(u16::MAX)) as u16);
+        }
+        // Код уничтоженного (событие 40) видит станцию после этих её суток: его правки рынка, целей и генератора остаются.
+        for it in &gone {
+            self.destroyed_gear(it);
         }
         self.cb_home_apply(id, home);
         // Смена предложения зонда: тот же номер предмета; предложения нет (станция без сейва) — новый номер.

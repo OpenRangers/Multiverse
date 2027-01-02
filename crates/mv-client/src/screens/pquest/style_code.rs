@@ -31,10 +31,10 @@ impl ScriptHost for Layout<'_> {
         let [Str(form), Str(element), rest @ ..] = args else {
             return None;
         };
-        if form != &f.screen {
+        if !form.is_empty() && form != &f.screen {
             return None;
         }
-        let id = f.find(element)?;
+        let id = f.path(element)?;
         let node = &mut f.nodes[id];
         match (name, rest) {
             ("UICheckElement", [Str(k)]) => {
@@ -49,7 +49,23 @@ impl ScriptHost for Layout<'_> {
                 node.depth = z.as_f64();
             }
             ("InterfaceSize", [w, h]) => node.size = (w.as_i64() as i32, h.as_i64() as i32),
-            ("InterfaceState", [v]) => node.active = v.as_i64() != 0,
+            ("InterfaceState", [] | [_]) => {
+                let button = node.kind == crate::forms::Kind::Button;
+                if let [v] = rest {
+                    let v = v.as_i64();
+                    node.active = v > 0;
+                    if button && v > 1 {
+                        node.btn.disable = v == 2;
+                    }
+                }
+                return Some(Int(if !node.active {
+                    0
+                } else if button && node.btn.disable {
+                    2
+                } else {
+                    1
+                }));
+            }
             ("InterfaceImage", [Str(key)]) => {
                 node.p.insert("Image".into(), key.clone());
             }

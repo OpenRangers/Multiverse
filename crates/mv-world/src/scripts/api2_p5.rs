@@ -144,6 +144,7 @@ impl Host<'_> {
                         usize::try_from(k.as_i64())
                             .ok()
                             .and_then(|k| it.extra.get(k))
+                            .filter(|(m, _)| m.index > 0)
                             .map_or(-1, |(m, _)| m.index - 1),
                     ),
                 })
@@ -286,8 +287,10 @@ impl Host<'_> {
                     return Some(Ok(Value::Int(0)));
                 };
                 let old = (p.orbit_speed * 10.0).round_ties_even() as i32;
-                if let Some(v) = a.get(1) {
-                    p.orbit_speed = v.as_f64() / 10.0;
+                if let Some(v) = a.get(1)
+                    && let Some(n) = super::finite_number(v)
+                {
+                    p.orbit_speed = n / 10.0;
                 }
                 Ok(Value::Int(old))
             }
@@ -378,8 +381,10 @@ impl Host<'_> {
                     return Some(Ok(Value::Float(0.0)));
                 };
                 let old = x.0;
-                if let Some(v) = a.get(1) {
-                    x.0 = v.as_f64();
+                if let Some(v) = a.get(1)
+                    && let Some(n) = super::finite_number(v)
+                {
+                    x.0 = n;
                 }
                 Ok(Value::Float(old))
             }
@@ -459,8 +464,10 @@ impl Host<'_> {
                 }
             }
             "SetCustomWeaponSizeAndCost" => {
-                if let Some(v) = arg(1) {
-                    cw.k_cost = v.as_f64();
+                if let Some(v) = arg(1)
+                    && let Some(n) = super::finite_number(v)
+                {
+                    cw.k_cost = n;
                 }
                 if let Some(v) = int(2) {
                     cw.avg_size = v;
@@ -486,8 +493,10 @@ impl Host<'_> {
                     }
                 } else {
                     for (level, v) in cw.levels.iter_mut().zip(a.iter().skip(4)) {
-                        if !matches!(v, Value::Int(0) | Value::Dword(0)) {
-                            *level = v.as_f64();
+                        if !matches!(v, Value::Int(0) | Value::Dword(0))
+                            && let Some(n) = super::finite_number(v)
+                        {
+                            *level = n;
                         }
                     }
                 }
@@ -504,11 +513,15 @@ impl Host<'_> {
                 if let Some(v) = int(3) {
                     cw.avg_range = v;
                 }
-                if let Some(v) = arg(4) {
-                    cw.radius2 = v.as_f64();
+                if let Some(v) = arg(4)
+                    && let Some(n) = super::finite_number(v)
+                {
+                    cw.radius2 = n;
                 }
-                if let Some(v) = arg(5) {
-                    cw.drop = v.as_f64();
+                if let Some(v) = arg(5)
+                    && let Some(n) = super::finite_number(v)
+                {
+                    cw.drop = n;
                 }
                 if let Some(v) = arg(6) {
                     cw.attacks = byte(v).max(1);

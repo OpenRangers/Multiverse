@@ -199,7 +199,6 @@ const C_GO_PRISON: i32 = 61_253;
 /// Значения уровней отношения.
 const REL_WAR: u8 = 5;
 const REL_BAD: u8 = 20;
-const REL_EXCELLENT: u8 = 90;
 
 const RACES: [&str; 5] = ["Maloc", "Peleng", "People", "Fei", "Gaal"];
 
@@ -320,7 +319,10 @@ impl World {
     /// Предложение боя правительства, если оно есть: «отказ от всех боёв» — нет.
     pub(crate) fn robot_offer(&self, sid: ShipId, planet: PlanetId) -> Option<Talk> {
         let s = self.ships.get(&sid)?;
-        if s.ai.robots.reject_all || s.order.kind == OrderKind::TakeOff {
+        if s.ai.robots.reject_all
+            || s.order.kind == OrderKind::TakeOff
+            || self.stars.get(&self.planets.get(&planet)?.star)?.ai.battle
+        {
             return None;
         }
         let map = self.robot_map_for(sid, planet)?;
@@ -551,11 +553,36 @@ impl World {
     /// сюжет навсегда. Корабль у Террона отчаливает: иначе он стоял бы там без приказа и без боя.
     pub fn robot_skip(&mut self, call: &RobotCall) {
         match &call.entry {
-            RobotEntry::Gov { .. } => {}
+            RobotEntry::Gov { planet, map, .. } => {
+                // При закрытии без итога можно повторить выбор в том же разговоре.
+                if let Some(t @ Talk::Robot { map: now, .. }) =
+                    self.robot_offer(call.owner, *planet)
+                    && now == *map
+                    && let Some(player) = self.players.values_mut().find(|p| p.ship == call.owner)
+                    && player.talk.as_ref().is_none_or(|old| {
+                        old.planet == *planet
+                            && old.talk.is_none()
+                            && old.greeting.is_none()
+                            && old.prison.is_none()
+                            && old.ceremony.is_none()
+                            && old.handed.is_none()
+                    })
+                {
+                    player.talk = Some(crate::gov::GovTalk {
+                        planet: *planet,
+                        talk: Some(t),
+                        handed: None,
+                        greeting: None,
+                        ceremony: None,
+                        prison: None,
+                    });
+                }
+            }
             RobotEntry::Terron { terron, .. } => self.leave_terron(call.owner, *terron),
             RobotEntry::Script { script, mark, .. } => {
                 let live = self.live_script(*script, *mark);
-                if live == usize::MAX || self.robot_held.iter().any(|c| c.owner == call.owner) {
+                // Один владелец может ждать исхода боёв нескольких разных скриптов.
+                if live == usize::MAX {
                     return;
                 }
                 let mut held = call.clone();
@@ -621,7 +648,7 @@ impl World {
         for sid in self.players.values().map(|p| p.ship).collect::<Vec<_>>() {
             let stuck = (self.ships.get(&sid))
                 .is_some_and(|s| s.docked == Some(t) && s.order.kind == OrderKind::None);
-            if stuck && !self.robot_calls.iter().any(|c| c.owner == sid) {
+            if stuck && !self.has_terron_call(sid, t) {
                 self.leave_terron(sid, t);
             }
         }
@@ -673,25 +700,7 @@ impl World {
             self.robot_restored(call.owner);
         }
         let out = match &call.entry {
-            RobotEntry::Gov {
-                planet,
-                map,
-                support,
-            } => {
-                let mut o = self.robot_gov_result(call.owner, *planet, *map, *support, code, stats);
-                if k > 1 && matches!(code, 2 | 3) {
-                    let (dm, de) = (o.money * i64::from(k - 1), o.exp * i64::from(k - 1));
-                    if let Some(s) = self.ships.get_mut(&call.owner) {
-                        s.ai.money =
-                            (i64::from(s.ai.money) + dm).clamp(0, i64::from(u32::MAX)) as u32;
-                        s.ai.exp += de;
-                        s.ai.free_exp += de;
-                    }
-                    o.money += dm;
-                    o.exp += de;
-                }
-                o
-            }
+            RobotEntry::Gov { .. } => self.robot_gov_result(call, code, stats, k),
             RobotEntry::Terron { terron, map } => {
                 let n = self.rules.robots.get(*map).map_or(0, RobotMap::number);
                 if matches!(code, 2..=4) {
@@ -806,13 +815,21 @@ impl World {
     /// Итог боя правительства.
     fn robot_gov_result(
         &mut self,
-        sid: ShipId,
-        planet: PlanetId,
-        map: usize,
-        support: u8,
+        call: &RobotCall,
         code: i32,
         stats: [i32; 6],
+        k: u32,
     ) -> RobotOutcome {
+        let RobotEntry::Gov {
+            planet,
+            map,
+            support,
+        } = call.entry
+        else {
+            return RobotOutcome::default();
+        };
+        let sid = call.owner;
+        let scale = i64::from(k.max(1));
         let rates = self.rules.balance.campaign.clone();
         let Some(r) = self.rules.robots.get(map).cloned() else {
             return RobotOutcome::default();
@@ -846,7 +863,7 @@ impl World {
                     2 => rates.loss_help,
                     _ => rates.loss_full,
                 };
-                out.money = floor_to(d as f64 * f, 10);
+                out.money = floor_to(d as f64 * f, 10) * scale;
                 if let Some(rel) = self.raw_relation(planet, sid) {
                     *rel = rel.saturating_sub(rates.loss_relation);
                 }
@@ -855,11 +872,12 @@ impl World {
             }
             3 => {
                 let pay = self.robot_win_money(s, seed);
-                out.money = pay[match support {
-                    1 => 0,
-                    2 => 1,
-                    _ => 2,
-                }];
+                out.money = scale
+                    * pay[match support {
+                        1 => 0,
+                        2 => 1,
+                        _ => 2,
+                    }];
                 // Опыт планетного квеста.
                 let q = f64::from(
                     self.rules
@@ -883,11 +901,12 @@ impl World {
                         / self.rules.balance.difficulty.term(self.ai.difficulty[7]),
                     10,
                 );
-                out.exp = match support {
-                    1 => e * rates.exp_solo,
-                    2 => round(e as f64 * rates.exp_help),
-                    _ => round(e as f64 * rates.exp_full),
-                };
+                out.exp = scale
+                    * match support {
+                        1 => e * rates.exp_solo,
+                        2 => round(e as f64 * rates.exp_help),
+                        _ => round(e as f64 * rates.exp_full),
+                    };
                 // Отношение планеты: прибавка `max(0, 70 − отношение)` с обаянием (`+ Round(обаяние · прибавка · 0,2)`),
                 // потолок 100.
                 let charm = f64::from(crate::ai::buy::skill_of(self, s, 4));
@@ -896,27 +915,21 @@ impl World {
                     let add = add + round(charm * f64::from(add) * rates.relation_charm) as i32;
                     *rel = (i32::from(*rel) + add).min(100) as u8;
                 }
-                // Главная пиратская — каскадом война → плохо → норма → хорошо → отлично: итог 90, было ≥ 80 — как было.
-                if pirate
-                    && let Some(m) = self.main_pirate_planet()
-                    && let Some(rel) = self.raw_relation(m, sid)
-                    && crate::infoship::relation_level(i32::from(*rel)) < 4
-                {
-                    *rel = REL_EXCELLENT;
+                if pirate {
+                    self.reward_pirate_relations(sid);
                 }
-                self.ai.events.push(crate::aidata::GalaxyEvent {
-                    texts: Vec::new(),
-                    kind: "PlayerFinishesPlanetaryBattle".into(),
-                    day: n,
-                    data: vec![r.number(), out.money as i32, out.exp as i32],
-                });
                 out.line = Some(line(format!("RobotsMap.{}.GovTextWin", r.id)));
-                self.robot_record(sid, r.number(), stats, i32::from(support), 3, true);
                 // Дополнительная награда победы — все четыре ветви.
                 out.award = self
                     .extra_award(sid, planet, crate::rewards::Place::Robot, [true; 4])
                     .map(|a| a.text)
                     .unwrap_or_default();
+                self.galaxy_event(
+                    "PlayerFinishesPlanetaryBattle",
+                    vec![r.number(), out.money as i32, out.exp as i32],
+                    Vec::new(),
+                );
+                self.robot_record(sid, r.number(), stats, i32::from(support), 3, true);
             }
             4 => {
                 if let Some(rel) = self.raw_relation(planet, sid) {
@@ -952,13 +965,19 @@ impl World {
         out
     }
 
+    fn has_terron_call(&self, sid: ShipId, terron: ShipId) -> bool {
+        self.robot_calls.iter().any(|c| {
+            c.owner == sid && matches!(c.entry, RobotEntry::Terron { terron: t, .. } if t == terron)
+        })
+    }
+
     /// Корабль игрока пристыковался к Террону: заявка на бой; карты `Terron` нет — боя нет.
     pub(crate) fn robot_terron(&mut self, sid: ShipId, terron: ShipId) {
         let Some(map) = self.rules.robots.iter().position(|r| r.terron) else {
             self.leave_terron(sid, terron);
             return;
         };
-        if self.robot_calls.iter().any(|c| c.owner == sid) {
+        if self.has_terron_call(sid, terron) {
             return;
         }
         self.robot_calls.push(RobotCall {

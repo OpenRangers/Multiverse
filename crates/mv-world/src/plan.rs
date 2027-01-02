@@ -90,6 +90,20 @@ impl Plan {
         }
     }
 
+    /// Когда корабль с этим планом уходит из звезды: телепорт — до
+    /// первого шага, прыжок и вход в дыру — на шаге последнего узла (на шагах втягивания крюком корабль стоит).
+    pub(crate) fn leave_step(&self) -> usize {
+        if matches!(self.end, End::TeleportOut { .. }) {
+            return 0;
+        }
+        let stop = self.stop.min(self.nodes.len());
+        let mut k = stop;
+        while k - self.idle_at.iter().filter(|&&i| i < k).count() < stop {
+            k += 1;
+        }
+        k + 1
+    }
+
     /// Положение и курс в конце дня.
     pub fn finish(&self) -> Node {
         if self.stop == 0 {
@@ -225,13 +239,18 @@ impl World {
 
     /// Точка отправления прыжка к звезде `dest`: записывается в точку приказа при выдаче.
     pub fn departure_point(&self, s: &Ship, dest: StarId) -> Option<Pt> {
+        self.departure_from(s.star, s.seed, dest)
+    }
+
+    /// То же у корабля с зерном `seed` от звезды `from` (`MakeShipEnterStar` — не та, где он стоит).
+    pub(crate) fn departure_from(&self, from: StarId, seed: u32, dest: StarId) -> Option<Pt> {
         let routes = &self.rules.balance.routes;
-        let from = self.stars.get(&s.star)?;
+        let from = self.stars.get(&from)?;
         let to = self.stars.get(&dest)?;
         let b = dir((from.x, from.y), (to.x, to.y))
             + f64::from(rnd(
                 (from.seed as u32)
-                    .wrapping_add(s.seed)
+                    .wrapping_add(seed)
                     .wrapping_mul(to.seed as u32),
                 -routes.exit_angle,
                 routes.exit_angle,
@@ -432,7 +451,7 @@ impl World {
 
     fn plan_fly(&self, s: &Ship, ctx: &Ctx, plan: Plan) -> Plan {
         let d = (s.order.x, s.order.y);
-        if s.id != 0 && self.ai.bosses[2] == s.id && d.0.abs() < 1e-9 && d.1.abs() < 1e-9 {
+        if s.id != 0 && self.ai.bosses[2] == s.id && self.terron_phase() == 0 {
             return plan_terron(s, ctx, plan);
         }
         let nodes = self.path_to_stretched(s, ctx, d);
@@ -1007,25 +1026,28 @@ impl World {
             .sum()
     }
 
-    /// Радиус слежения корабля `s` за `tg` и есть ли у него несломанное надетое оружие. Считается
+    /// Радиус слежения корабля `s` за `tg` и есть ли надетое оружие (даже сломанное). Считается
     /// по режиму приказа, даже если эффективный режим стал 0; целое: 0,85 дальности, округлённое.
     pub(crate) fn follow_ring(&self, s: &Ship, tg: &Ship) -> (f64, bool) {
         let routes = &self.rules.balance.routes;
-        let ranges: Vec<f64> = s
+        let guns = s
             .gear
             .equipment
             .iter()
-            .filter(|i| (WEAPON_FIRST..=WEAPON_LAST).contains(&i.kind) && i.installed && !i.broken)
-            .map(|i| self.weapon_range(s, i).max(routes.min_range))
-            .collect();
-        let armed = !ranges.is_empty();
-        let r = match s.order.state & 0xFF {
-            1 if armed => {
-                round_even(routes.pursuit * ranges.iter().copied().fold(f64::INFINITY, f64::min))
-            }
-            2 if armed => round_even(routes.pursuit * ranges.iter().copied().fold(0.0, f64::max)),
-            _ => (s.collision_radius + tg.collision_radius).trunc() + routes.gap,
+            .filter(|i| (WEAPON_FIRST..=WEAPON_LAST).contains(&i.kind) && i.installed);
+        let armed = guns.clone().next().is_some();
+        let ranges = guns
+            .filter(|i| !i.broken && self.usable_by_tech(s, i))
+            .map(|i| self.weapon_range(s, i).max(routes.min_range));
+        let range = match s.order.state & 0xFF {
+            1 => ranges.reduce(f64::min),
+            2 => ranges.reduce(f64::max),
+            _ => None,
         };
+        let r = range.map_or_else(
+            || (s.collision_radius + tg.collision_radius).trunc() + routes.gap,
+            |r| round_even(routes.pursuit * r),
+        );
         (r, armed)
     }
 
@@ -1064,8 +1086,10 @@ impl World {
             // Цель — он сам: правило то же, и корабль
             // летит по прямой под углом личного смещения.
             let target = (self.ships.get(&s.order.obj)).filter(|x| locked || here(x));
-            // Нулевая скорость приказ под замком скрипта не снимает.
-            if locked && target.is_some_and(|x| s.speed <= 0.0 || x.id == s.id) {
+            // Нулевая скорость приказ под замком скрипта не снимает; упакованный в артефакт дрон — не
+            // погибшая цель: приказ остаётся, корабль стоит.
+            let packed = target.is_none() && self.packed_drone(s.order.obj);
+            if locked && (packed || target.is_some_and(|x| s.speed <= 0.0 || x.id == s.id)) {
                 out.push((id, plan));
                 continue;
             }
@@ -1744,7 +1768,7 @@ fn settle_fly(s: &Ship, ctx: &Ctx, plan: &mut Plan) {
     }
 }
 
-/// Террон с приказом «полёт» к точке (0, 0): вместо прямой — круг вокруг центра звезды
+/// Террон с приказом «полёт» до похода к звезде: вместо прямой — круг вокруг центра звезды
 /// с нынешним радиусом. Шаг узла — поворот на `скорость / число_шагов / радиус` рад в сторону роста `atan2(y, x)`,
 /// узлов на один меньше, чем шагов; курс не меняется, приказ остаётся.
 fn plan_terron(s: &Ship, ctx: &Ctx, plan: Plan) -> Plan {

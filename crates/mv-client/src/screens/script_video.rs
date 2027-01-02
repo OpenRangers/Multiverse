@@ -7,7 +7,7 @@
 //! Решение движка: кадры читаются по порядку ([`crate::video`]), опрос — каждый кадр окна, а не каждые 5 мс.
 
 use crate::forms::{Rect, draw::push_clipped};
-use crate::gfx::{Draw, Gfx, TexId};
+use crate::gfx::{Draw, Gfx, OwnTex};
 use mv_media::Rgba;
 use std::path::Path;
 
@@ -53,8 +53,8 @@ pub struct ScriptVideo {
     vid: crate::video::Video,
     pub ship: bool,
     t0: Option<u64>,
-    tex: Option<TexId>,
-    black: Option<TexId>,
+    tex: OwnTex,
+    black: OwnTex,
     applied: Option<u32>,
     size: (i32, i32),
 }
@@ -67,8 +67,8 @@ impl ScriptVideo {
             vid,
             ship: false,
             t0: None,
-            tex: None,
-            black: None,
+            tex: OwnTex::default(),
+            black: OwnTex::default(),
             applied: None,
             size: (0, 0),
         })
@@ -93,10 +93,10 @@ impl ScriptVideo {
             && let Some((index, im)) = self.vid.take_frame(k)
         {
             self.size = (im.w as i32, im.h as i32);
-            self.tex = Some(gfx.video_frame(self.tex, im));
+            self.tex.0 = Some(gfx.video_frame(self.tex.0, im));
             self.applied = Some(index);
         }
-        let black = *self.black.get_or_insert_with(|| {
+        let black = *self.black.0.get_or_insert_with(|| {
             gfx.upload(&Rgba {
                 w: 1,
                 h: 1,
@@ -105,7 +105,7 @@ impl ScriptVideo {
         });
         let mut out = Vec::new();
         push_clipped(&mut out, black, full, [0.0, 0.0, 1.0, 1.0], &full, 1.0);
-        if let Some(t) = self.tex {
+        if let Some(t) = self.tex.0 {
             let mut r = fit((full.w, full.h), self.size);
             r.x += full.x;
             r.y += full.y;

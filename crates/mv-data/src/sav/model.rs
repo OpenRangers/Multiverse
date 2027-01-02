@@ -470,6 +470,8 @@ pub struct Player {
     pub in_prison: bool,
     pub talk_closed: bool,
     pub scan_closed: bool,
+    /// Логика хамелеона по сериям 0…2.
+    pub chameleon_logic: [u8; 3],
     /// Счётчик отсидок (третий `u16` «счётчиков», статистика достижений).
     pub prison_stays: u16,
     /// Остаток «счётчиков»: разведано клеток, смен гражданства, смен стороны.
@@ -677,6 +679,9 @@ pub struct Ship {
     pub relations: Vec<u8>,
     /// Положение: 0 доминатор … 9 особый.
     pub standing: u8,
+    /// Запрет выброса имущества и действующий договор с игроком.
+    pub no_drop: bool,
+    pub cargo_pact: bool,
     /// Ограничение цели и «без разговора» (третий).
     pub target_limit: u8,
     pub no_talk: bool,
@@ -1029,10 +1034,20 @@ pub struct CustomWeapon {
     pub planet_kind: u8,
 }
 
-/// Переопределения элементов интерфейса: форма, путь элемента и значение `Interface*`; исходные значения
-/// элемента из записи не нужны — их знает сам экран.
+/// Исходные значения формы из импортированной записи.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OriginalUi {
+    pub state: Vec<(String, String, u8)>,
+    pub text: Vec<(String, String, String)>,
+    pub image: Vec<(String, String, String)>,
+    pub pos: Vec<(String, String, (i32, i32, f64))>,
+    pub size: Vec<(String, String, [i32; 2])>,
+}
+
+/// Переопределения элементов интерфейса. Положение хранится как сдвиг.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiLists {
+    pub original: OriginalUi,
     pub state: Vec<(String, String, i32)>,
     pub text: Vec<(String, String, String)>,
     pub image: Vec<(String, String, String)>,

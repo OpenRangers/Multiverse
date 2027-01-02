@@ -103,6 +103,7 @@ impl World {
             copy.connections.clear();
             copy.script_takes.clear();
             copy.film_fx.clear();
+            copy.film_items.clear();
         }
         let mark = self.autosave.next_mark();
         self.autosave.ready = Some(AutosaveCopy {
@@ -140,7 +141,9 @@ impl World {
                 }
             };
             let mut queued = self.robot_calls.iter().chain(&self.robot_held);
-            if wanted && !queued.any(|q| q.owner == c.owner) {
+            // В очереди и у отложенных боёв номер скрипта уже сдвинут при удалении.
+            // Один игрок может ждать двух разных заказов StartRobots.
+            if wanted && !queued.any(|q| q == &c) {
                 self.robot_calls.insert(0, c);
             }
         }

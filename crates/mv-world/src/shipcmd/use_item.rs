@@ -495,19 +495,42 @@ impl World {
         Some(id)
     }
 
-    /// `ArtMissileDef`: снаряды звезды игрока, пущенные им, кончаются — время полёта 10 000. Артефакт остаётся.
+    /// Ангар места принимает дрона игрока, всё сразу: игрок
+    /// на планете с владельцем или пристыкован к станции, не на мостике флагмана, очередь его аркадных боёв пуста, в
+    /// ангаре есть место.
+    pub(crate) fn hangar_takes_drone(&self, sid: ShipId) -> bool {
+        let Ok(s) = self.ship_free(sid) else {
+            return false;
+        };
+        let berth = match (s.docked, s.planet) {
+            (Some(d), _) => self.ships.get(&d).is_some_and(Ship::is_station),
+            (None, Some(p)) => {
+                (self.planets.get(&p)).is_some_and(|p| p.owner != crate::econ::OWNER_EMPTY)
+            }
+            _ => false,
+        };
+        berth
+            && !self.on_bridge(sid)
+            && !self.waits_for_arcade(sid)
+            && self.drone_hangar_has_room(s)
+    }
+
+    /// Игрок на мостике флагмана: место его — станция-двойник, где бы мостик ни открыли.
+    fn on_bridge(&self, sid: ShipId) -> bool {
+        self.bridge_mode(sid) > 0 && self.bridge_shown(sid)
+    }
+
+    /// `ArtTranclucator`: в обычном космосе — дрон рядом, на планете и у станции — в ангар
+    /// ([`World::hangar_takes_drone`]); нельзя, в гипере тоже, — [`Reject::NoHangarPlace`], артефакт остаётся.
     pub(crate) fn release_player_drone(&mut self, sid: ShipId, id: u32) -> Result<(), Reject> {
         let s = self.ships.get(&sid).ok_or(Reject::NoPlayer)?;
-        if s.hyper {
-            return Err(Reject::OnlyInSpace);
-        }
         if let Some(k) = s
             .gear
             .artifacts
             .iter()
             .position(|it| it.id == id && it.kind == ART_TRANCLUCATOR)
         {
-            if s.in_space() {
+            if s.in_space() && s.docked.is_none() && !self.on_bridge(sid) {
                 self.release_drone(sid, k)
             } else {
                 self.release_drone_hangar(sid, k)
@@ -518,6 +541,7 @@ impl World {
         }
     }
 
+    /// `ArtMissileDef`: снаряды звезды игрока, пущенные им, кончаются — время полёта 10 000. Артефакт остаётся.
     pub(crate) fn use_missile_def(&mut self, sid: ShipId) {
         let star = self.ships[&sid].star;
         if let Some(st) = self.stars.get_mut(&star) {

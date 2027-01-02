@@ -136,6 +136,121 @@ fn apply_states(
 /// События, которые ждут файла профиля: он не прочитался или не записался.
 static WAITING: std::sync::Mutex<Vec<(String, Op)>> = std::sync::Mutex::new(Vec::new());
 
+// Повторно проверяем диск только до успешного чтения очереди при запуске.
+static RESTORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+const DEFERRED: &str = "achievements.pending";
+
+fn backup_queue() -> Option<std::path::PathBuf> {
+    // Не переносим события в чужой профиль (в частности, из тестового профиля).
+    if std::env::var_os("MV_PROFILE_DIR").is_some() {
+        return None;
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            std::path::PathBuf::from(p)
+                .join("Multiverse")
+                .join(DEFERRED)
+        })
+}
+
+fn queue_bytes(events: &[(String, Op)]) -> Vec<u8> {
+    let mut data = String::new();
+    for (key, op) in events {
+        let (tag, value) = match *op {
+            Op::Once => ("once", 0),
+            Op::Add(v) => ("add", v),
+            Op::Max(v) => ("max", v),
+        };
+        data.push_str(&format!("{key} {tag} {value}\n"));
+    }
+    data.into_bytes()
+}
+
+/// Отложенные события. Испорченный файл — в сторону, как и `achievements.dat`: целые строки из него берём, а отказ навсегда
+/// остановил бы запись достижений.
+fn read_queue(
+    path: &std::path::Path,
+    wait: std::time::Duration,
+) -> std::io::Result<Vec<(String, Op)>> {
+    let Some(data) = crate::safe_file::read_within(path, wait)? else {
+        return Ok(vec![]);
+    };
+    let text = String::from_utf8_lossy(&data);
+    let rows: Vec<_> = text.lines().map(queue_row).collect();
+    if rows.iter().any(Option::is_none) {
+        crate::safe_file::keep_bad(path)?;
+    }
+    Ok(rows.into_iter().flatten().collect())
+}
+
+fn queue_row(line: &str) -> Option<(String, Op)> {
+    let mut row = line.split_ascii_whitespace();
+    let key = row.next().filter(|k| KEYS.contains(k))?;
+    let tag = row.next()?;
+    let value = row.next()?.parse().ok()?;
+    if row.next().is_some() {
+        return None;
+    }
+    let op = match tag {
+        "once" => Op::Once,
+        "add" => Op::Add(value),
+        "max" => Op::Max(value),
+        _ => return None,
+    };
+    Some((key.to_string(), op))
+}
+
+fn defer(path: &std::path::Path, events: &[(String, Op)]) -> std::io::Result<()> {
+    let wait = crate::safe_file::BUSY;
+    let mut all = read_queue(path, wait)?;
+    all.extend_from_slice(events);
+    crate::safe_file::write_within(path, &queue_bytes(&all), wait)
+}
+
+/// Перед записью заменяем прибавления в очереди достигнутыми значениями.
+/// Обрыв между записью профиля и очисткой очереди не должен удвоить счётчики.
+fn replay(
+    path: &std::path::Path,
+    queue: &std::path::Path,
+    now: u32,
+    seed: u32,
+    wait: std::time::Duration,
+) -> std::io::Result<Vec<String>> {
+    let mut events = read_queue(queue, wait)?;
+    if events.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut states = read_states(path, wait)?;
+    let (new, reached) = apply_states(&mut states, &events, now, seed);
+    if let Some(data) = new {
+        for (key, op) in &mut events {
+            if matches!(op, Op::Add(_)) {
+                *op = Op::Max(states[&*key].value);
+            }
+        }
+        crate::safe_file::write_within(queue, &queue_bytes(&events), wait)?;
+        crate::safe_file::write_within(path, &data, wait)?;
+    }
+    crate::safe_file::write_within(queue, b"", wait)?;
+    Ok(reached)
+}
+
+fn read_states(
+    path: &std::path::Path,
+    wait: std::time::Duration,
+) -> std::io::Result<BTreeMap<String, State>> {
+    let old = crate::safe_file::read_within(path, wait)?;
+    Ok(match old.as_deref().map(decode) {
+        Some(Some(s)) => s,
+        None => BTreeMap::new(),
+        Some(None) => {
+            crate::safe_file::keep_bad(path)?;
+            BTreeMap::new()
+        }
+    })
+}
+
 /// События `events` — в файл профиля `path`; записаны — список пуст, иначе ждут следующего раза. Файл есть, но не
 /// читается — не трогаем его, испорченный — откладываем: пустой профиль поверх прежнего стёр бы все достижения.
 /// Занятый файл ждём не дольше `wait`. Итог — ключи, полученные сейчас, по порядку событий.
@@ -146,18 +261,10 @@ fn apply_file(
     seed: u32,
     wait: std::time::Duration,
 ) -> std::io::Result<Vec<String>> {
-    let old = crate::safe_file::read_within(path, wait)?;
-    let mut states = match old.as_deref().map(decode) {
-        Some(Some(s)) => s,
-        None => BTreeMap::new(),
-        Some(None) => {
-            crate::safe_file::keep_bad(path)?;
-            BTreeMap::new()
-        }
-    };
+    let mut states = read_states(path, wait)?;
     let (new, reached) = apply_states(&mut states, events, now, seed);
     if let Some(d) = new {
-        crate::safe_file::write(path, &d)?;
+        crate::safe_file::write_within(path, &d, wait)?;
     }
     events.clear();
     Ok(reached)
@@ -178,7 +285,7 @@ pub fn profile_apply(key: &str, op: Op) -> Vec<String> {
 /// программы (`last`). Итог — как у [`profile_apply`].
 pub fn profile_retry(last: bool) -> Vec<String> {
     let mut events = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    if events.is_empty() {
+    if events.is_empty() && !RESTORE.load(Relaxed) {
         return Vec::new();
     }
     let wait = if last {
@@ -186,7 +293,41 @@ pub fn profile_retry(last: bool) -> Vec<String> {
     } else {
         std::time::Duration::ZERO
     };
-    profile_flush(&mut events, wait).unwrap_or_default()
+    match profile_flush(&mut events, wait) {
+        Ok(got) => got,
+        Err(e) if last && !events.is_empty() => {
+            let path = super::main_menu::profile_dir()
+                .map(|d| d.join(DEFERRED))
+                .or_else(backup_queue);
+            let saved = path
+                .ok_or_else(|| std::io::Error::other("нет папки профиля"))
+                .and_then(|p| defer(&p, &events).map(|()| p));
+            let warning = match saved {
+                Ok(path) => {
+                    events.clear();
+                    RESTORE.store(true, Relaxed);
+                    format!(
+                        "Не удалось обновить достижения ({e}). События отложены до следующего запуска.\nФайл очереди — {}",
+                        path.display()
+                    )
+                }
+                Err(err) => format!(
+                    "Не удалось обновить достижения ({e}) или сохранить очередь ({err}). Осталось событий: {}.",
+                    events.len()
+                ),
+            };
+            eprintln!(
+                "Не удалось обновить достижения: {e}. События в памяти: {}.",
+                events.len()
+            );
+            #[cfg(windows)]
+            crate::warning_box(&warning);
+            #[cfg(not(windows))]
+            eprintln!("{warning}");
+            vec![]
+        }
+        Err(_) => vec![],
+    }
 }
 
 /// События `events` — в файл профиля; папки профиля нет — событиям некуда.
@@ -194,22 +335,32 @@ fn profile_flush(
     events: &mut Vec<(String, Op)>,
     wait: std::time::Duration,
 ) -> std::io::Result<Vec<String>> {
-    let Some(dir) = super::main_menu::profile_dir() else {
-        events.clear();
-        return Ok(Vec::new());
-    };
+    let dir = super::main_menu::profile_dir()
+        .ok_or_else(|| std::io::Error::other("нет папки профиля"))?;
     let path = dir.join("achievements.dat");
     let utc = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let now = file_time(utc, super::save_load::local_shift(utc));
     let seed = now ^ std::process::id().rotate_left(16);
-    apply_file(&path, events, now, seed, wait)
+    let mut got = vec![];
+    if RESTORE.load(Relaxed) {
+        if let Some(backup) = backup_queue() {
+            got.extend(replay(&path, &backup, now, seed, wait)?);
+        }
+        got.extend(replay(&path, &dir.join(DEFERRED), now, seed, wait)?);
+        RESTORE.store(false, Relaxed);
+    }
+    if !events.is_empty() {
+        got.extend(apply_file(&path, events, now, seed, wait)?);
+    }
+    Ok(got)
 }
 
 /// Ключи, полученные в профиле, — серверу при входе; папки профиля нет или файл не читается —
 /// `None`.
 pub fn profile_got() -> Option<Vec<String>> {
+    profile_retry(false);
     let dir = super::main_menu::profile_dir()?;
     let old = crate::safe_file::read(&dir.join("achievements.dat")).ok()?;
     Some(got_keys(old.as_deref()))

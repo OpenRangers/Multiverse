@@ -61,8 +61,10 @@ pub fn build(cfg: &Cfg, screen: &str) -> Option<Form> {
         shown_card: None,
         memo: Default::default(),
         ui_orig: Default::default(),
+        ui_was: None,
         code_ev: Vec::new(),
         code_hover: Vec::new(),
+        drawn: Default::default(),
         free: Default::default(),
     };
     // Корень экрана — во весь экран; слой содержимого — блок `Panel` (п. 4), размер ставится всегда.

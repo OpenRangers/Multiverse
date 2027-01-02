@@ -30,6 +30,11 @@ const AMBER: &str = "254,217,7";
 /// Особый модуль.
 const SPECIAL: &str = "255,167,84";
 
+/// Модули — особый и обычный — входят в название только у корпуса, оборудования и орудий; у артефактов и прочего — своё имя, имя вида или блока.
+pub fn module_in_name(kind: u8) -> bool {
+    (HULL..=crate::speed::WEAPON_LAST).contains(&kind)
+}
+
 /// Имена видов артефактов 8…41.
 pub(crate) const ART_NAMES: [&str; 34] = [
     "Artefact",
@@ -165,25 +170,34 @@ impl World {
             self.lang(&format!("{base}.Name"))
                 .replace("<Type>", &self.lang(&format!("{base}.Type.{}", it.tech)))
         };
-        // У орудия имя особого модуля — только если у шаблона есть `TextReplace`.
-        let weapon_plain = (crate::speed::WEAPON_FIRST..=crate::speed::WEAPON_LAST).contains(&k)
-            && it
-                .special
-                .as_ref()
-                .is_some_and(|m| self.module_tpl(m).is_none_or(|t| t.text_replace.is_empty()));
-        if let Some(m) = it.special.as_ref().filter(|_| !weapon_plain)
-            && let Some(tpl) = self.module_tpl(m).filter(|m| !m.name.is_empty())
-        {
-            let n = tpl.name.replace(
-                "<Type>",
-                &self.lang(&format!("Items.Hull.Type.{}", it.tech)),
-            );
-            let tint = self
-                .module_look_block(tpl.hash)
-                .and_then(|b| b.get("Color"))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(SPECIAL);
-            return self.with_module_name(it, color(tint, &n));
+        // Имя особого модуля вместо названия — только у видов 42…68.
+        let special = (it.special.as_ref())
+            .filter(|_| module_in_name(k))
+            .and_then(|m| self.module_tpl(m));
+        if let Some(tpl) = special {
+            let tinted = |n: &str| {
+                let tint = self
+                    .module_look_block(tpl.hash)
+                    .and_then(|b| b.get("Color"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(SPECIAL);
+                color(tint, n)
+            };
+            let own = match k {
+                // Корпус: `<Type>` в имени — уровень корпуса; пустое имя остаётся пустым.
+                HULL if tpl.name.is_empty() => Some(String::new()),
+                HULL => {
+                    let level = self.lang(&format!("Items.Hull.Type.{}", it.tech));
+                    Some(tinted(&tpl.name.replace("<Type>", &level)))
+                }
+                // Оборудование с пустым именем модуля называется как обычно.
+                43..=49 => (!tpl.name.is_empty()).then(|| tinted(&tpl.name)),
+                // Орудие: только при `TextReplace`, без своего цвета, и пустое имя остаётся пустым.
+                _ => (!tpl.text_replace.is_empty()).then(|| tpl.name.clone()),
+            };
+            if let Some(own) = own {
+                return self.with_module_name(it, own);
+            }
         }
         let base = match k {
             0..=7 => self.lang(&format!("Items.Goods.Name.{}", k + 1)),
@@ -214,7 +228,8 @@ impl World {
             43..=49 => {
                 let block = format!("Items.{}", GEAR_BLOCKS[usize::from(k - 43)]);
                 // Своя фракция (моды) — `Items.<вид>.<фракция>Name`.
-                let own = (!it.faction.is_empty())
+                // С особым модулем, даже безымянным, — обычное название.
+                let own = (!it.faction.is_empty() && special.is_none())
                     .then(|| self.lang(&format!("{block}.{}Name", it.faction)))
                     .filter(|n| !n.is_empty());
                 if let Some(own) = own {
@@ -257,12 +272,13 @@ impl World {
         )
     }
 
+    /// Название с припиской обычного модуля — тоже только у видов 42…68.
     fn with_module_name(&self, it: &GearItem, base: String) -> String {
         let Some(m) = it
             .mm
             .as_ref()
             .and_then(|r| self.module_tpl(r))
-            .filter(|m| it.kind != crate::item_look::MODULE && !m.name.is_empty())
+            .filter(|m| module_in_name(it.kind) && !m.name.is_empty())
         else {
             return base;
         };
@@ -605,7 +621,7 @@ impl World {
             return (probes, drones);
         }
         let speeds = ["0,128,255", "0,255,0", AMBER];
-        let number = |v: i32, c: &str| {
+        let number = |v: i64, c: &str| {
             if v > 0 {
                 color(c, &v.to_string())
             } else {
@@ -641,8 +657,13 @@ impl World {
                         let done = self.explored(sid, *pid);
                         let mut terrain = self.lang("FormShip.StorageInfo.PlanetNO");
                         for (i, tag) in ["<Water>", "<Land>", "<Hill>"].iter().enumerate() {
-                            terrain = terrain
-                                .replace(tag, &number(p.surface[i * 2] - done[i], speeds[i]));
+                            terrain = terrain.replace(
+                                tag,
+                                &number(
+                                    i64::from(p.surface[i * 2]) - i64::from(done[i]),
+                                    speeds[i],
+                                ),
+                            );
                         }
                         let _ = write!(
                             probes.0,
@@ -654,7 +675,7 @@ impl World {
                         first = false;
                     }
                     let speed = [0, 1, 2]
-                        .map(|i| number(i32::from(t.speed[i]), speeds[i]))
+                        .map(|i| number(i64::from(t.speed[i]), speeds[i]))
                         .join("/");
                     let whole = it.condition.max(0.0) as i32;
                     let tenth = (it.condition.max(0.0) * 10.0) as i32 % 10;

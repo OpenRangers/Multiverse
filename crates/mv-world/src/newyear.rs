@@ -54,13 +54,19 @@ impl World {
         if count == 0 {
             return;
         }
-        let mut centers: Vec<(StarId, u32, ShipId)> = (self.ships.values())
-            .filter(|s| s.is_station() && s.ship_type == RANGER_CENTER)
-            .map(|s| (s.star, s.list_pos, s.id))
-            .collect();
-        centers.sort_unstable();
+        let stars: Vec<_> = if self.ai.star_order.is_empty() {
+            self.stars.keys().copied().collect()
+        } else {
+            self.ai.star_order.clone()
+        };
         let k = galaxy.wrapping_add(self.day) % count;
-        let Some(&(star, _, st)) = centers.get(k as usize) else {
+        let Some((star, st)) = stars
+            .into_iter()
+            .flat_map(|id| self.ships.listed(id))
+            .filter(|s| s.is_station() && s.ship_type == RANGER_CENTER)
+            .nth(k as usize)
+            .map(|s| (s.star, s.id))
+        else {
             return;
         };
         let station = self.ships[&st].seed;

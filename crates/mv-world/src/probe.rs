@@ -142,8 +142,26 @@ impl World {
     /// (суточная смена — прежний, после покупки — новый).
     pub(crate) fn set_probe_offer(&mut self, st: ShipId, t: i32, seed: u32, id: u32) {
         let p = self.make_probe(id, t, seed);
-        if let Some(s) = self.ships.get_mut(&st) {
-            s.ai.probe_offer = Some(p);
+        let Some(s) = self.ships.get_mut(&st) else {
+            return;
+        };
+        if s.ai.probe_offer.as_ref() == Some(&p) {
+            return;
+        }
+        s.ai.probe_offer = Some(p);
+        // В сутки станции зонд меняется под прежним номером. Уже открытое «плачу» должно показать новую цену.
+        for (&id, pl) in &self.players {
+            if let Some(t) = &pl.station
+                && t.station == st
+                && t.answers.iter().any(|l| {
+                    matches!(
+                        l.act,
+                        crate::talk::Act::Section(crate::talk::menu::Sec::ProbeYes)
+                    )
+                })
+            {
+                self.talk_stale.insert(id);
+            }
         }
     }
 

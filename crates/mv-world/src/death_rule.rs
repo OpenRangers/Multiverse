@@ -292,12 +292,12 @@ impl World {
             .partition(keep);
         s.gear.artifacts = kept;
         out.extend(gone);
-        let goods: Vec<(u8, u32, u32)> =
+        let goods: Vec<(u8, u32, i32)> =
             s.ai.cargo
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| c.count > 0)
-                .map(|(k, c)| (k as u8, c.count, c.paid))
+                .map(|(k, c)| (k as u8, c.count, crate::death::drop_price(c, c.count)))
                 .collect();
         for c in s.ai.cargo.iter_mut() {
             *c = CargoSlot::default();
@@ -306,8 +306,8 @@ impl World {
         for it in out {
             self.put_gear_in_space(star, at, it, true);
         }
-        for (kind, count, paid) in goods {
-            self.put_goods_in_space(star, at, kind, count, paid);
+        for (kind, count, cost) in goods {
+            self.put_goods_in_space(star, at, kind, count, cost);
         }
     }
 
@@ -404,14 +404,14 @@ impl World {
         self.ai.space_gear.insert(item.id, item);
     }
 
-    /// Товар `kind` числом `count` (уплачено `paid`) — в звезду около точки `at`.
+    /// Товар `kind` числом `count` (стоимость остатка `cost`, как у выпавшего в бою) — в звезду около точки `at`.
     fn put_goods_in_space(
         &mut self,
         star: StarId,
         at: (f64, f64),
         kind: u8,
         count: u32,
-        paid: u32,
+        cost: i32,
     ) {
         let id = self.take_item_id();
         let to = self.scatter(star, at, id);
@@ -425,7 +425,7 @@ impl World {
             x: to.0,
             y: to.1,
             size,
-            price: paid as i32,
+            price: cost,
             count: size,
         });
         st.items.push(crate::look::SpaceItem {
@@ -481,6 +481,7 @@ impl World {
             st.items.retain(|i| i.id != id);
             st.ai.items.retain(|i| i.id != id);
         }
+        self.stop_flight(id);
         let holder = self
             .ships
             .values()
@@ -535,28 +536,46 @@ impl World {
         self.normalize_places(sid);
     }
 
-    /// Простейшие радар, захват и фотонная пушка — то, с чем начинает почти любой новый рейнджер:
-    /// с одними корпусом, двигателем и баком погибший был беззащитен.
-    fn newbie_kit(&mut self, sid: ShipId) -> Vec<crate::GearItem> {
+    fn newbie_kit(&mut self, race: u8) -> Vec<crate::GearItem> {
         use crate::ai::shop::OFFER_WEAPON;
         use crate::ai::view::{HOOK, RADAR, View};
-        let owner = (self.ships.get(&sid)).map_or(2, |s| s.owner.clamp(0, 7) as u8);
-        let mut kit = Vec::new();
-        for (kind, weapon, size) in [(RADAR, 0, 45), (HOOK, 0, 60), (OFFER_WEAPON, 1, 30)] {
+        use crate::speed::{ENGINE, HULL, TANK};
+        let id = self.take_item_id();
+        let ranger = crate::newgame_start::HULL_RANGER;
+        let hull = crate::birth::hull_item(&View::new(self), ranger, 1, 250, race, -1, id);
+        let mut kit = vec![hull];
+        // Мир без таблиц магазина (тесты) предмета не соберёт: двигатель и бак — из заготовки.
+        let mut spare =
+            crate::cmd::starter_gear(&self.rules.balance, &mut self.ai.next_item_id).equipment;
+        spare.retain(|i| i.kind != HULL);
+        for (kind, weapon, size) in [
+            (ENGINE, 0, 60),
+            (TANK, 0, 40),
+            (RADAR, 0, 45),
+            (HOOK, 0, 60),
+            (OFFER_WEAPON, 1, 30),
+        ] {
             let id = self.take_item_id();
-            let it = crate::birth::gear(&View::new(self), kind, weapon, 1, size, owner, id);
-            // Мир без таблиц магазина (тесты) предмета не соберёт.
-            kit.extend((it.id == id).then_some(it));
+            let it = crate::birth::gear(&View::new(self), kind, weapon, 1, size, race, id);
+            let it = Some(it).filter(|i| i.id == id);
+            kit.extend(it.or_else(|| spare.iter().find(|i| i.kind == kind).cloned()));
         }
         kit
     }
 
-    /// Корабль новичка вместо снаряжения корабля `sid` (корпус, двигатель, бак нового рейнджера); `keep_pilot` —
+    /// Корабль новичка вместо снаряжения корабля `sid` ([`Self::newbie_kit`]); `keep_pilot` —
     /// здоровье пилота, знание техники и предметы с запретом выброса сохраняются. Остальное пропало: в космосе —
     /// обломками ([`World::wreck`]), на планете, станции и в гипере — вместе с кораблём.
     fn newbie_ship(&mut self, sid: ShipId, keep_pilot: bool) {
-        let mut gear = crate::cmd::starter_gear(&self.rules.balance, &mut self.ai.next_item_id);
-        gear.equipment.extend(self.newbie_kit(sid));
+        let Some(race) = self.ships.get(&sid).map(|s| s.race) else {
+            return;
+        };
+        let race = usize::try_from(race).unwrap_or(0) % crate::cmd::RACES.len();
+        let mut gear = Gear {
+            equipment: self.newbie_kit(race as u8),
+            health: vec![0.0; 24],
+            ..Gear::default()
+        };
         let Some(s) = self.ships.get_mut(&sid) else {
             return;
         };
@@ -566,36 +585,46 @@ impl World {
             gear.health = old.health;
             gear.tech_knowledge = old.tech_knowledge;
             gear.bonuses = old.bonuses;
-            for mut i in old.equipment {
-                if i.kind != crate::speed::HULL && kept_in_wreck(&i) {
-                    i.installed = false;
-                    gear.equipment.push(i);
-                } else {
-                    lost.push(i);
+            // Защищённый корпус — запасной, после нового корпуса новичка.
+            for (items, hold) in [
+                (old.equipment, &mut gear.equipment),
+                (old.artifacts, &mut gear.artifacts),
+            ] {
+                for mut i in items {
+                    if kept_in_wreck(&i) {
+                        i.installed = false;
+                        i.target = (0, 0);
+                        if let Some(c) = &mut i.capital {
+                            c.target = 0;
+                        }
+                        hold.push(i);
+                    } else {
+                        lost.push(i);
+                    }
                 }
             }
-            let (kept, gone) = old.artifacts.into_iter().partition(kept_in_wreck);
-            gear.artifacts = kept;
-            lost.extend::<Vec<GearItem>>(gone);
         } else {
             lost.extend(old.equipment.into_iter().chain(old.artifacts));
         }
-        s.gear = gear.into();
         for c in s.ai.cargo.iter_mut() {
             *c = CargoSlot::default();
         }
-        let race = usize::try_from(s.race).unwrap_or(0) % crate::cmd::RACES.len();
+        let hold = gear.equipment.iter().skip(1).chain(&gear.artifacts);
+        let weight = self.newbie_hull(gear.equipment[0].size, hold.map(|i| i.size).sum());
+        (gear.equipment[0].size, gear.equipment[0].hp) = (weight, weight);
+        let Some(s) = self.ships.get_mut(&sid) else {
+            return;
+        };
+        s.gear = gear.into();
         s.graph = format!("Ship.{}.Ranger", crate::cmd::RACES[race]);
-        s.speed = f64::from(self.rules.balance.founding.speed);
-        s.look.hull = Some(crate::look::HullLook {
-            weight: self.rules.balance.founding.hull,
-            kind: 0,
-            owner: race as u8,
-            flagship: 0,
-        });
+        Self::sync_hull_look(s);
+        let speed = self.formula_speed(&self.ships[&sid]);
+        if let Some(s) = self.ships.get_mut(&sid) {
+            s.speed = speed;
+        }
         // Пропавшее с кораблём уничтожено: событие 40.
         for it in &lost {
-            self.drone_records.remove(&it.id);
+            self.drone_lost(it.id);
             self.destroyed_gear(it);
         }
     }

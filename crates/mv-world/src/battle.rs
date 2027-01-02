@@ -273,11 +273,6 @@ impl World {
     /// стыковка не мешает); игрок на планете или в доке — только при стоянке не больше 2 суток или с открытым экраном
     /// текстового квеста.
     pub(crate) fn counted(&self, s: &Ship) -> bool {
-        self.counted_docked(s, self.quest_screen_open(s))
-    }
-
-    /// То же; `quest` — стоянка игрока не мешает: у него открыт экран квеста.
-    fn counted_docked(&self, s: &Ship, quest: bool) -> bool {
         if s.hyper {
             return false;
         }
@@ -290,7 +285,7 @@ impl World {
             return false;
         }
         !(player
-            && !quest
+            && !self.quest_screen_open(s)
             && (s.planet.is_some() || s.docked.is_some())
             && s.ai.days_docked > self.rules.balance.star_war.dock)
     }
@@ -329,12 +324,12 @@ impl World {
         }
         let control = st.ai.control[0];
         if control == SIDE_COALITION && !p.coalition {
-            self.planet_defenders(star, &mut p);
+            self.planet_defenders(star, gone, &mut p);
         }
         side_rules(&mut p, control, st.ai.faction);
         self.war_results(&mut p, control, st.ai.faction, st.ai.control[2]);
         if control == SIDE_DOMINATORS && p.coalition && p.pirates && !p.dominators {
-            self.dispute(star, &mut p);
+            self.dispute(star, gone, &mut p);
         }
         p
     }
@@ -477,8 +472,22 @@ impl World {
         }
     }
 
-    /// Защитники обитаемых планет коалиции звезды: гарнизоны, не в гипере, по таблице положений.
-    fn planet_defenders(&self, star: StarId, p: &mut Presence) {
+    /// Свои военные обитаемых планет коалиции звезды, по записанному положению: гарнизоны и те, кто числится
+    /// в самой звезде не в гипере, где бы ни стоял, — у станции и на необитаемой планете тоже.
+    fn planet_defenders(&self, star: StarId, gone: &[ShipId], p: &mut Presence) {
+        let ours = |s: &Ship| {
+            s.look.label == LABEL_MILITARY
+                && !self.is_player_ship(s)
+                && !s.hyper
+                && !gone.contains(&s.id)
+                // Выпавший из списка планеты, уходившей к пиратам, ей больше не свой.
+                && self.disowned.get(&s.id) != Some(&s.ai.home)
+                && (self.planets.get(&s.ai.home))
+                    .is_some_and(|x| x.star == star && (0..=4).contains(&x.owner))
+        };
+        for s in self.ships.in_star(star).filter(|s| ours(s)) {
+            p.mark(s.ai.standing);
+        }
         for (pid, list) in &self.garrison {
             let ok = self
                 .planets
@@ -492,22 +501,26 @@ impl World {
         }
     }
 
-    /// Спор коалиции и пиратов в звезде доминаторов без доминаторов; экран квеста стоящему игроку здесь не
-    /// помогает.
-    fn dispute(&self, star: StarId, p: &mut Presence) {
+    /// Спор коалиции и пиратов в звезде доминаторов без доминаторов. Отбор свой, шире [`World::counted`]: NPC — все не в гипере, и у станции, и на необитаемой планете; игрок на планете или у станции —
+    /// при стоянке не больше 2 суток, открытый экран квеста не помогает, необитаемая планета не мешает.
+    fn dispute(&self, star: StarId, gone: &[ShipId], p: &mut Presence) {
+        let argues = |s: &Ship| {
+            !s.hyper
+                && !gone.contains(&s.id)
+                && (!self.is_player_ship(s)
+                    || (s.planet.is_none() && s.docked.is_none())
+                    || s.ai.days_docked <= self.rules.balance.star_war.dock)
+        };
         let (mut k, mut pp, mut k4, mut p6) = (0u32, 0u32, 0u32, 0u32);
-        let mut has = [false; 9];
-        for s in self
-            .ships
-            .in_star(star)
-            .filter(|s| self.counted_docked(s, false))
-        {
+        // Своя фракция (9) в споре не участвует: признаки — только у 2, 3, 7 и 8.
+        let mut has = [false; 10];
+        for s in self.ships.in_star(star).filter(|s| argues(s)) {
             if !matches!(s.look.label, 1..=4) && !self.is_player_ship(s) {
                 continue;
             }
             let wins = u32::from(s.ai.system_wins[0]);
             let st = s.ai.standing;
-            has[usize::from(st.min(8))] = true;
+            has[usize::from(st.min(9))] = true;
             match st {
                 2 | 3 => k += wins,
                 4 => (k, k4) = (k + wins, k4 + wins),

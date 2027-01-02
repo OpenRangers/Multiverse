@@ -16,7 +16,10 @@ pub const MEASURE: Duration = Duration::from_millis(2500);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ev {
     /// Матч начался: ключи входа движку (без `-outdir`: папку даёт запуск боя).
-    Launch(Vec<String>),
+    Launch {
+        args: Vec<String>,
+        humans: Option<u8>,
+    },
     /// Боя через сервер не будет — почему.
     Failed(String),
 }
@@ -80,6 +83,7 @@ pub struct PartyRoom {
     map: MapInfo,
     created: bool,
     entered: bool,
+    launched: bool,
     /// Ждать всех перестали: мест стороны 1 — сколько пришло.
     shrink: Option<usize>,
     /// PvP: мест людей по сторонам и своя сторона (`None` — зритель).
@@ -167,6 +171,7 @@ impl PartyRoom {
             map,
             created: false,
             entered: false,
+            launched: false,
             shrink: None,
             pvp: false,
             want: [(1, players.clamp(1, wire::SEATS_PER_SIDE))].into(),
@@ -188,11 +193,22 @@ impl PartyRoom {
 
     /// Шаг без сети: строки сервера уже разобраны лобби, исходящие копятся в [`Lobby::out`].
     fn step(&mut self, now: Instant) -> Option<Ev> {
-        if let Some(a) = self.lobby.launch.take() {
-            return Some(Ev::Launch(without_outdir(a.args)));
-        }
-        if self.lobby.started {
+        if self.launched {
             return None;
+        }
+        if let Some(a) = self.lobby.launch.take() {
+            if a.spectate && !self.spectator() {
+                return Some(Ev::Failed("бой в комнате начался без вас".into()));
+            }
+            self.launched = true;
+            return Some(Ev::Launch {
+                args: without_outdir(a.args),
+                humans: if self.pvp || self.spectator() {
+                    None
+                } else {
+                    a.side_one_humans
+                },
+            });
         }
         if let Some(why) = self.lobby.gone.clone() {
             return Some(Ev::Failed(why));
@@ -211,6 +227,9 @@ impl PartyRoom {
                 "комната боя на сервере MatrixNet не собралась за {} с",
                 GIVE_UP.as_secs()
             )));
+        }
+        if self.lobby.started {
+            return None;
         }
         if self.lobby.in_room {
             self.in_room(now);
@@ -261,8 +280,13 @@ impl PartyRoom {
         let present = slots.iter().filter(|s| s.kind == 'P').count();
         // Владелец боя пропал — комнату сервер отдал гостю: ждать всех дольше некому, кроме него.
         let owner = self.owner || self.lobby.owner;
-        if owner && self.shrink.is_none() && now.duration_since(self.since) > WAIT_ALL {
+        if owner
+            && now.duration_since(self.since) > WAIT_ALL
+            && self.shrink.is_none_or(|n| n > present.max(1))
+        {
             self.shrink = Some(present.max(1));
+            self.gathered = None;
+            self.sent.remove("seats1");
         }
         // Мест людей по сторонам; ждать перестали — в кооперативе сколько пришло, в PvP — кто уже сидит (сторона без
         // людей отходит ИИ).
@@ -329,6 +353,16 @@ impl PartyRoom {
             {
                 self.lobby.sit(i);
                 self.mark("sit", now);
+            } else if self.pvp
+                && !self.lobby.owner
+                && mine.is_some()
+                && !slots.iter().any(|s| s.side == my_side && s.kind == 'O')
+                && !self.fresh("stand", now)
+            {
+                // Две занятые стороны могут ждать друг друга. Гость освобождает чужое
+                // место, а на своё садится по следующему STATE, как и вошедший зрителем.
+                self.lobby.spectate(true);
+                self.mark("stand", now);
             }
             return;
         };

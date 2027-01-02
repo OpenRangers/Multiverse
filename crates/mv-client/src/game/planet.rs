@@ -94,9 +94,13 @@ impl Game {
 
     /// Свой корабль садится в идущей плёнке суток: плёнка доигрывается до конца,
     /// корабль тает на второй половине пути, экран планеты — после конца плёнки, а не с приходом итога суток.
+    /// Так же — сутки «взлёта», в которых корабль остался на месте ([`Game::stay_film`]).
     pub(super) fn landing_film(&self) -> bool {
         self.playing()
             && self.me.as_ref().is_some_and(|m| {
+                if self.stay_film {
+                    return true;
+                }
                 self.film.as_ref().is_some_and(|f| {
                     f.events.iter().any(|e| {
                         matches!(e.kind, mv_film::EventKind::Land { ship, .. } | mv_film::EventKind::Dock { ship, .. } if ship == m.ship)
@@ -139,6 +143,14 @@ impl Game {
             });
         let main_pirate = landed.is_some_and(|id| self.main_pirate(id));
         let gov_first = first_is_gov(war, main_pirate);
+        // Оценка клада планеты посадки — из описания её звезды.
+        let treasure = (self.stars.iter().flat_map(|s| &s.objects))
+            .filter(|o| wild && Some(o.id) == landed)
+            .find_map(|o| match o.kind {
+                mv_proto::StarObjectKind::Planet { treasure, .. } => Some(treasure),
+                _ => None,
+            })
+            .flatten();
         let held = (self.turn_held(), self.takeoff_held());
         // Шары планет выдачи поиска инфоцентра.
         let search_graphs = self
@@ -158,6 +170,7 @@ impl Game {
             ui.wild.bg = bg;
             ui.wild.map = map;
         }
+        let dirty = std::mem::replace(&mut ui.wild.treasure, treasure) != treasure || dirty;
         // Торговля с кораблём (протокол 31): экран товаров «космос», пока у окна разговора есть товары.
         let trade = self
             .hail
@@ -321,6 +334,21 @@ impl Game {
             && ui.is_open()
         {
             ui.close();
+        }
+    }
+
+    /// Мостик закрыт — и крестиком, и ответом.
+    pub(super) fn bridge_left(&mut self) {
+        self.bridge = false;
+        self.station_talk = None;
+        self.leave_planet();
+    }
+
+    /// Мостик открывали на станции — снова её экран. Экран планеты
+    /// открывается сам: корабль на ней и стоит ([`Game::planet_here`]).
+    pub(super) fn bridge_place(&mut self) {
+        if self.me.as_ref().is_some_and(|m| m.docked.is_some()) {
+            self.send(Cmd::TalkOpen);
         }
     }
 
@@ -618,16 +646,23 @@ impl Game {
                 UiCmd::BridgeClose => {
                     if self.bridge {
                         self.send(Cmd::TalkClose);
-                        self.bridge = false;
-                        self.station_talk = None;
-                        self.leave_planet();
+                        self.bridge_left();
+                        self.bridge_place();
                     }
+                }
+                UiCmd::ClearGoodsMessages => {
+                    self.send(Cmd::ClearGoodsMessages);
+                    self.play_key("Sound.DelMsg");
                 }
                 UiCmd::RememberPrices { obj } => self.send(Cmd::RememberPrices { obj: Some(obj) }),
                 // Поиск инфоцентра: запрос — не команда мира у клиента, ответ —
                 // `ServerMsg::SearchResult`.
                 UiCmd::Search(q) => {
-                    self.log_line(&format!("→ поиск: категория {}, «{}»", q.cat, q.text));
+                    self.log_line(&format!(
+                        "→ поиск: категория {}, знаков {}",
+                        q.cat,
+                        q.text.chars().count()
+                    ));
                     let _ = self.cmd.send(mv_proto::ClientMsg::Search(q));
                 }
                 UiCmd::RobotRejectAll => self.send(Cmd::RobotRejectAll),
@@ -665,7 +700,9 @@ impl Game {
                 }
                 UiCmd::Buy { kind, count } => self.send(Cmd::BuyGoods { kind, count }),
                 UiCmd::Sell { kind, count } => self.send(Cmd::SellGoods { kind, count }),
-                UiCmd::BuyItem { id, swap } => self.send(Cmd::BuyItem { id, swap }),
+                UiCmd::BuyItem { id, swap, price } => {
+                    self.send(Cmd::BuyItem { id, swap, price });
+                }
                 UiCmd::ShopOpen => self.send(Cmd::ShopOpen),
                 UiCmd::Install { id, on } => self.send(Cmd::Install { id, on }),
                 UiCmd::Place { id, slot } => self.send(Cmd::Place { id, slot }),
@@ -696,10 +733,38 @@ impl Game {
                             id: item,
                             slot: None,
                         },
-                        WildCmd::ToOrbit { item, orbit } => Cmd::ProbeToOrbit { item, orbit },
+                        WildCmd::ToOrbit {
+                            item,
+                            orbit,
+                            target,
+                        } => Cmd::ProbeToOrbit {
+                            item,
+                            orbit,
+                            target,
+                        },
                         WildCmd::FromOrbit { orbit, item } => Cmd::ProbeFromOrbit { orbit, item },
-                        WildCmd::Swap { from, to, item } => Cmd::ProbeSwap { from, to, item },
-                        WildCmd::Take { col, row } => Cmd::TakeFind { col, row },
+                        WildCmd::Swap {
+                            from,
+                            to,
+                            item,
+                            target,
+                        } => Cmd::ProbeSwap {
+                            from,
+                            to,
+                            item,
+                            target,
+                        },
+                        WildCmd::Take {
+                            planet,
+                            item,
+                            col,
+                            row,
+                        } => Cmd::TakeFind {
+                            planet,
+                            item,
+                            col,
+                            row,
+                        },
                     })
                 }
                 // Правая кнопка по чужому кораблю ангара: скан, ответ — экран сканера.
@@ -939,22 +1004,18 @@ impl Game {
             objects.extend(ship_icons);
             let mut items: Vec<_> = self.scene.items.iter().collect();
             self.stage.items.sort(&mut items, |i| i.id);
-            objects.extend(
-                items
-                    .into_iter()
-                    .filter(|i| self.item_shown(i) && near(i.x, i.y))
-                    .map(|i| {
-                        // Блок `Data.SE.Item.<first>`, если он есть, иначе `<block>` (как картинка предмета).
-                        let known = star.items.iter().chain(&star.gone).find(|x| x.id == i.id);
-                        let img = known.and_then(|x| {
-                            x.first
-                                .as_deref()
-                                .and_then(|b| map(&format!("Item.{b}")))
-                                .or_else(|| map(&format!("Item.{}", x.block)))
-                        });
-                        at(img.unwrap_or_else(|| "Bm.Container.Map0".into()), i.x, i.y)
-                    }),
-            );
+            objects.extend(items.into_iter().filter_map(|i| {
+                let (x, y) = self.radar_item_at(i, me_at, range)?;
+                // Блок `Data.SE.Item.<first>`, если он есть, иначе `<block>` (как картинка предмета).
+                let known = star.items.iter().chain(&star.gone).find(|x| x.id == i.id);
+                let img = known.and_then(|x| {
+                    x.first
+                        .as_deref()
+                        .and_then(|b| map(&format!("Item.{b}")))
+                        .or_else(|| map(&format!("Item.{}", x.block)))
+                });
+                Some(at(img.unwrap_or_else(|| "Bm.Container.Map0".into()), x, y))
+            }));
             // Значок входа берётся из блока графики этой дыры.
             objects.extend(star.holes.iter().filter(|h| near(h.x, h.y)).map(|h| {
                 let icon = map(super::hole_graph(h)).unwrap_or_else(|| "GI,Bm.Hole.Map".into());
@@ -1020,8 +1081,7 @@ impl Game {
                     .collect(),
                 me: me_at,
                 range,
-                circle: (!self.playing() && self.replay.is_none())
-                    .then(|| self.radar_circle(gfx, range)),
+                circle: self.orders_mode().then(|| self.radar_circle(gfx, range)),
                 view: Some(view),
                 star: Some(star_icon),
                 planet_icons,
@@ -1052,6 +1112,7 @@ impl Game {
             film: film_step,
             radar: radar.as_ref(),
             quests: self.me.as_ref().map_or(&[][..], |m| &m.quests),
+            my_ship: self.me.as_ref().map_or(0, |m| m.ship),
             messages: self.me.as_ref().map_or(&[][..], |m| &m.messages),
             player: &self.name,
             stars: &self.stars,
@@ -1107,7 +1168,11 @@ impl Game {
             ui.card_seen(key);
         }
         ui.custom_hint(hint.as_deref());
-        ui.custom_frame(custom_on, target);
+        ui.custom_frame(
+            custom_on,
+            target,
+            self.inflight.contains(&super::Sent::CustomCheck),
+        );
         // Событие наведения остаётся корабельным. За пределами радара
         // видны только имя, портрет и подпись.
         let (card, space) = match (card, far) {
@@ -1138,6 +1203,13 @@ impl Game {
         if ui.film_shown() {
             out.extend(ui.film_draw(gfx, now, info.radar, film_radar_step));
         } else {
+            // Строка при входе ждёт здесь: экран планеты крупную подсказку прячет.
+            if !self.hud_under
+                && (self.me.as_ref()).is_some_and(|m| m.landed_on.is_none() && m.docked.is_none())
+                && let Some(text) = self.entry_large.take()
+            {
+                ui.large_message(text);
+            }
             out.extend(ui.hud_draw(gfx, now, &info));
         }
         // Оклик ИИ (протокол 25) — окно `ML.Talk` поверх вида системы и панели.
@@ -1162,6 +1234,17 @@ impl Game {
         true
     }
 
+    /// Радар и карта используют одну точку предмета в текущем кадре, в том числе при втягивании крюком.
+    pub(super) fn radar_item_at(
+        &self,
+        item: &super::scene::ItemArt,
+        me: Option<(f32, f32)>,
+        range: f32,
+    ) -> Option<(f32, f32)> {
+        let (x, y) = self.item_spot(item)?;
+        crate::screens::radar::in_range(me, range, x, y).then_some((x, y))
+    }
+
     /// Планета или звезда под мышью в виде системы: планета — круг радиуса графики, она
     /// выигрывает у звезды; звезда — круг радиуса системы (протокол 26). Карточка `InfoPlanet` — у планеты расы или
     /// пиратов, не главной пиратской, в звезде без особой фракции; прочие — `InfoStd` (протокол 28).
@@ -1182,7 +1265,7 @@ impl Game {
             let Some(pi) = star.planets.iter().find(|q| q.id == p.id) else {
                 continue;
             };
-            let r = pi.size as f32;
+            let r = pi.draw_r() as f32;
             if (wx - p.x).powi(2) + (wy - p.y).powi(2) < r * r {
                 return Some(Under::Planet(p.id));
             }
@@ -1207,7 +1290,7 @@ impl Game {
             Under::Planet(id) => {
                 let (planets, _) = self.poses();
                 let p = planets.iter().find(|p| p.id == id)?;
-                let r = star.planets.iter().find(|q| q.id == id)?.size as f32;
+                let r = star.planets.iter().find(|q| q.id == id)?.draw_r() as f32;
                 let morning = self.morning().filter(|_| film).map(|m| &m.info);
                 let info = morning.or_else(|| self.stars.iter().find(|s| s.id == star.id))?;
                 let o = info.objects.iter().find(|o| o.id == id)?;
@@ -1716,7 +1799,7 @@ impl Game {
     }
 
     /// Мышь на панели вида системы: `true` — событие ушло панели (под мышью её кнопка).
-    pub(super) fn hud_mouse(&mut self, down: bool) -> bool {
+    pub(super) fn hud_mouse(&mut self, press: Option<&Gfx>) -> bool {
         if self.screen != Screen::System || self.planet_active() {
             return false;
         }
@@ -1724,11 +1807,20 @@ impl Game {
         let Some(ui) = self.planet_ui.as_mut() else {
             return false;
         };
-        if down {
-            ui.hud_mouse_down() || ui.custom_click()
-        } else {
-            ui.hud_mouse_move(x, y)
+        let Some(gfx) = press else {
+            return ui.hud_mouse_move(x, y);
+        };
+        if ui.hud_mouse_down() {
+            return true;
         }
+        // С последнего кадра мышь могла перейти на другую цель, дыру или пустую точку.
+        if !self.custom_active() || self.off_map() {
+            return false;
+        }
+        let obj = self.custom_target_under(gfx);
+        self.planet_ui
+            .as_mut()
+            .is_some_and(|ui| ui.custom_click(obj))
     }
 
     pub(super) fn target_under(&self, gfx: &Gfx) -> Option<u32> {
@@ -1812,11 +1904,15 @@ impl Game {
             ui.alt = self.mods.alt;
             ui.ctrl = ctrl;
         }
-        let compl = k
-            .parse::<u8>()
-            .ok()
-            .filter(|_| k.len() == 1)
-            .and_then(|d| self.planet_ui.as_mut()?.compl_key(d, ctrl));
+        // Shift меняет логическую цифру на знак. Без физического кода
+        // остаётся логическая клавиша. Alt отсекает сама compl_key.
+        let digit = match self.phys_key.as_deref() {
+            Some(code) => code.strip_prefix("Digit"),
+            None => Some(k),
+        };
+        let compl = digit
+            .filter(|d| d.len() == 1 && k.chars().count() == 1)
+            .and_then(|d| self.planet_ui.as_mut()?.compl_key(d.parse().ok()?, ctrl));
         let Some(cmds) = compl.or_else(|| self.planet_ui.as_mut().and_then(|ui| ui.key(k))) else {
             return false;
         };

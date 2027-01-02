@@ -9,7 +9,10 @@
 //! - товар склада не предмет: у события 35 новой записи товара объект 1 — 0;
 //! - надел и снял у кораблей ИИ: раскладка «надеть лучшее» записывает каждое своё действие (`ShipAi::wear_log`), события
 //!   идут по этой записи, когда итог занесён в мир ([`World::wear_replay`]); изменения мимо раскладки (продано, выброшено,
-//!   куплено сразу надетым) — по разнице до и после.
+//!   куплено сразу надетым) — по разнице до и после;
+//! - проданное кораблём ИИ (40): решения считаются без кодов, поэтому запись раскладок хранит и корабль в миг продажи
+//!   ([`Sale`]). Событие идёт на этом виде корабля — деньги получены, предмет снят, показатели прежние, — а правки кода
+//!   переносятся на итог решений; на решения тех же суток они уже не влияют.
 
 use crate::model::*;
 use crate::scripts::events::*;
@@ -19,6 +22,177 @@ use mv_script::Value;
 
 fn item_ref(id: u32) -> Value {
     Value::Dword(if id == 0 { 0 } else { REF_ITEM | id })
+}
+
+/// Два служебных предмета-товара событий 47 и 48: номера
+/// постоянные, у верхнего края, куда счётчик галактики не доходит.
+const DEAL_ITEMS: [u32; 2] = [0x0FFF_FFF0, 0x0FFF_FFF1];
+
+/// Действия раскладок по порядку — номер предмета, надет ли — и продажи между ними.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WearLog {
+    acts: Vec<(u32, bool)>,
+    sales: Vec<Sale>,
+}
+
+/// Проданный кораблём ИИ предмет и корабль сразу после продажи; `at` — сколько действий раскладки было до неё.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sale {
+    at: usize,
+    item: GearItem,
+    then: Moment,
+}
+
+/// Что у корабля меняют его дела: снаряжение, груз, деньги, показатели.
+#[derive(Clone, Debug, PartialEq)]
+struct Moment {
+    gear: ShipGear,
+    cargo: [CargoSlot; 8],
+    money: u32,
+    measures: Option<crate::aidata::ShipMeasures>,
+    speed: f64,
+}
+
+impl WearLog {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&mut self, act: (u32, bool)) {
+        self.acts.push(act);
+    }
+
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        let n = self.acts.len();
+        self.acts.append(&mut other.acts);
+        let later = other.sales.drain(..);
+        self.sales.extend(later.map(|x| Sale { at: x.at + n, ..x }));
+    }
+
+    /// Оставить действия, для которых `keep`; продажи остаются на своих местах между ними.
+    pub(crate) fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+        for x in &mut self.sales {
+            x.at = self.acts[..x.at].iter().filter(|a| keep(a.0)).count();
+        }
+        self.acts.retain(|a| keep(a.0));
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.acts.is_empty() && self.sales.is_empty()
+    }
+
+    /// Предмет `item` только что продан: `s` уже без него, денег стало `money`. Пишется, если его код берёт событие 40.
+    pub(crate) fn sold(&mut self, w: &World, s: &Ship, money: i64, item: &GearItem) {
+        if item.id == 0 || !w.item_takes(item.kind, &item.name, item.id, ON_ITEM_DESTROY, 0) {
+            return;
+        }
+        let mut then = Moment::of(s);
+        then.money = money.clamp(0, i64::from(u32::MAX)) as u32;
+        self.sales.push(Sale {
+            at: self.acts.len(),
+            item: item.clone(),
+            then,
+        });
+    }
+
+    pub(crate) fn sale_count(&self) -> usize {
+        self.sales.len()
+    }
+
+    /// Прибавить `sum` к деньгам корабля в записях продаж, начиная с `from`: доход тех же суток, который решения копят
+    /// отдельно от корабля («невидимый прогресс»).
+    pub(crate) fn add_money(&mut self, from: usize, sum: i64) {
+        for x in self.sales.iter_mut().skip(from) {
+            let money = i64::from(x.then.money) + sum;
+            x.then.money = money.clamp(0, i64::from(u32::MAX)) as u32;
+        }
+    }
+
+    pub(crate) fn sold_ids(&self) -> Vec<u32> {
+        self.sales.iter().map(|x| x.item.id).collect()
+    }
+}
+
+impl From<Vec<(u32, bool)>> for WearLog {
+    fn from(acts: Vec<(u32, bool)>) -> Self {
+        Self {
+            acts,
+            sales: Vec::new(),
+        }
+    }
+}
+
+impl Moment {
+    fn of(s: &Ship) -> Self {
+        Self {
+            gear: s.gear.clone(),
+            cargo: s.ai.cargo,
+            money: s.ai.money,
+            measures: s.ai.measures,
+            speed: s.speed,
+        }
+    }
+
+    fn put(self, s: &mut Ship) {
+        s.gear = self.gear;
+        (s.ai.cargo, s.ai.money) = (self.cargo, self.money);
+        (s.ai.measures, s.speed) = (self.measures, self.speed);
+    }
+
+    /// Перенести на итог дел то, что код события сменил: было `then`, стало `seen`. Показатели — итога.
+    fn follow(&mut self, then: &Self, seen: &Self) {
+        let sum = |now: u32, a: u32, b: u32| {
+            (i64::from(now) + i64::from(b) - i64::from(a)).clamp(0, i64::from(u32::MAX)) as u32
+        };
+        self.money = sum(self.money, then.money, seen.money);
+        for ((c, a), b) in self.cargo.iter_mut().zip(&then.cargo).zip(&seen.cargo) {
+            c.count = sum(c.count, a.count, b.count);
+            c.cost = c.cost.wrapping_add(b.cost.wrapping_sub(a.cost));
+            c.bought = sum(c.bought, a.bought, b.bought);
+            c.paid = sum(c.paid, a.paid, b.paid);
+        }
+        if then.gear == seen.gear {
+            return;
+        }
+        let (gear, a, b) = (&mut *self.gear, &*then.gear, &*seen.gear);
+        follow_items(&mut gear.equipment, &a.equipment, &b.equipment);
+        follow_items(&mut gear.artifacts, &a.artifacts, &b.artifacts);
+        gear.cargo = sum(gear.cargo, a.cargo, b.cargo);
+        if a.bonuses != b.bonuses {
+            gear.bonuses.clone_from(&b.bonuses);
+        }
+        if a.health != b.health {
+            gear.health.clone_from(&b.health);
+        }
+        if a.tech_knowledge != b.tech_knowledge {
+            gear.tech_knowledge = b.tech_knowledge;
+        }
+    }
+}
+
+/// То же для списка предметов: снятые кодом уходят, новые — в конец, поправленные заменяются; место и признак «надет»,
+/// если код их не трогал, — из итога дел.
+fn follow_items(list: &mut Vec<GearItem>, then: &[GearItem], seen: &[GearItem]) {
+    let find = |l: &[GearItem], id: u32| l.iter().position(|i| i.id == id);
+    list.retain(|i| find(then, i.id).is_none() || find(seen, i.id).is_some());
+    for new in seen {
+        let Some(old) = find(then, new.id).map(|k| &then[k]) else {
+            list.push(new.clone());
+            continue;
+        };
+        if old == new {
+            continue;
+        }
+        if let Some(k) = find(list, new.id) {
+            let now = std::mem::replace(&mut list[k], new.clone());
+            if (old.installed, old.cell) == (new.installed, new.cell) {
+                (list[k].installed, list[k].cell) = (now.installed, now.cell);
+            }
+            if old.target == new.target {
+                list[k].target = now.target;
+            }
+        }
+    }
 }
 
 /// Место склада (вид 0 — планета, 1 — станция) ссылкой скрипта.
@@ -76,7 +250,7 @@ pub(crate) fn strip_actions(eq: &[GearItem]) -> Vec<(u32, bool)> {
 
 impl World {
     /// Есть ли в галактике игрок (события 40, 44, 45 без игрока не шлются).
-    fn any_player(&self) -> bool {
+    pub(crate) fn any_player(&self) -> bool {
         self.ships.values().any(|s| self.is_player_ship(s))
     }
 
@@ -138,7 +312,7 @@ impl World {
     /// вхолостую. Затем то, что изменилось мимо раскладки, по разнице с прежним кораблём `before`: ушедшее с корабля
     /// надетым — 45, надетое без записи — 44; снятое пересборкой слотов после раскладки событий не даёт, смена корпуса —
     /// тоже (признак ставится напрямую). Без записи — только разница: сначала все снятые, затем надетые.
-    pub(crate) fn wear_replay(&mut self, sid: ShipId, before: &Ship, log: &[(u32, bool)]) {
+    pub(crate) fn wear_replay(&mut self, sid: ShipId, before: &Ship, log: &WearLog) {
         self.wear_replay_shed(sid, before, log, None);
     }
 
@@ -147,7 +321,7 @@ impl World {
         &mut self,
         sid: ShipId,
         before: &Ship,
-        log: &[(u32, bool)],
+        log: &WearLog,
         shed: Option<&crate::ai::overload::Overload>,
     ) {
         if !self.act_ready() {
@@ -162,9 +336,39 @@ impl World {
     }
 
     /// [`World::wear_replay`] корабля, которого нет среди летающих (воин гарнизона): каким он стал — `now`.
-    pub(crate) fn wear_events(&mut self, before: &Ship, now: &Ship, log: &[(u32, bool)]) {
+    pub(crate) fn wear_events(&mut self, before: &Ship, now: &Ship, log: &WearLog) {
         self.wear_diff(before, now, log, &[]);
-        self.gone_events(before, now, &[]);
+        self.gone_events(before, now, &log.sold_ids());
+    }
+
+    /// Корабль `sid` в космосе, на планете или в гарнизоне.
+    fn trader(&mut self, sid: ShipId) -> Option<&mut Ship> {
+        if self.ships.contains_key(&sid) {
+            return self.ships.get_mut(&sid);
+        }
+        (self.garrison.values_mut().flatten()).find(|s| s.id == sid)
+    }
+
+    /// Событие 40 проданного предмета ([`Sale`]): код видит корабль `sid` в миг продажи, правки кода — на итог его дел.
+    fn sale_event(&mut self, sid: ShipId, x: &Sale) {
+        let Some(s) = self.trader(sid) else {
+            return self.destroyed_gear(&x.item);
+        };
+        let mut now = Moment::of(s);
+        x.then.clone().put(s);
+        self.destroyed_gear(&x.item);
+        let Some(s) = self.trader(sid) else {
+            return;
+        };
+        now.follow(&x.then, &Moment::of(s));
+        now.put(s);
+    }
+
+    /// Только продажи записи `log` (подгонка порождённого скриптом: раскладок у неё нет).
+    pub(crate) fn sale_events(&mut self, sid: ShipId, log: &WearLog) {
+        for x in &log.sales {
+            self.sale_event(sid, x);
+        }
     }
 
     /// Чего не стало у корабля за его дела без участия игрока (`before` → `now`): проданное на стоянке и истраченное
@@ -203,7 +407,7 @@ impl World {
     }
 
     /// События записи `log`, затем разницы `before` и `now`, кроме предметов `out`.
-    fn wear_diff(&mut self, before: &Ship, now: &Ship, log: &[(u32, bool)], out: &[u32]) {
+    fn wear_diff(&mut self, before: &Ship, now: &Ship, log: &WearLog, out: &[u32]) {
         fn gear(s: &Ship) -> impl Iterator<Item = &GearItem> {
             (s.gear.equipment.iter().chain(&s.gear.artifacts)).filter(|i| i.kind != HULL)
         }
@@ -211,7 +415,19 @@ impl World {
         let mut worn: Vec<u32> = (gear(before).filter(|i| i.installed))
             .map(|i| i.id)
             .collect();
-        for &(id, on) in log {
+        let mut sales = log.sales.iter().peekable();
+        // Проданное надетым сперва снято (45), потом уничтожено (40).
+        let sale = |w: &mut World, worn: &mut Vec<u32>, x: &Sale| {
+            if let Some(k) = worn.iter().position(|&id| id == x.item.id) {
+                worn.remove(k);
+                w.equip_event(&x.item, false);
+            }
+            w.sale_event(now.id, x);
+        };
+        for (n, &(id, on)) in log.acts.iter().enumerate() {
+            while let Some(x) = sales.next_if(|x| x.at <= n) {
+                sale(self, &mut worn, x);
+            }
             worn.retain(|&x| x != id);
             if on {
                 worn.push(id);
@@ -225,9 +441,12 @@ impl World {
                 });
             self.equip_event(&it, on);
         }
+        for x in sales {
+            sale(self, &mut worn, x);
+        }
         for it in gear(before).filter(|i| worn.contains(&i.id) && !out.contains(&i.id)) {
             let here = all.iter().find(|n| n.id == it.id);
-            if here.is_none_or(|n| log.is_empty() && !n.installed) {
+            if here.is_none_or(|n| log.acts.is_empty() && !n.installed) {
                 self.equip_event(it, false);
             }
         }
@@ -245,7 +464,7 @@ impl World {
         let Some(s) = self.ships.get(&sid).cloned() else {
             return;
         };
-        self.wear_replay(sid, &s, &rewear(&s));
+        self.wear_replay(sid, &s, &rewear(&s).into());
     }
 
     /// Событие 35 `OnMovingItemToStorage`: новая запись склада корабля `sid` в месте `at` (вид, номер). Предмет —
@@ -386,8 +605,7 @@ impl World {
         if !self.act_ready() || !self.ships.get(&sid).is_some_and(|s| self.act_any_on(s)) {
             return illegal;
         }
-        let goods = |w: &mut World, n: u32, sum: i64| {
-            let id = w.take_item_id();
+        let goods = |w: &mut World, id: u32, n: u32, sum: i64| {
             let it = GearItem {
                 id,
                 kind,
@@ -399,12 +617,12 @@ impl World {
             id
         };
         let o1 = if bought.is_some() {
-            goods(self, n, sum)
+            goods(self, DEAL_ITEMS[0], n, sum)
         } else {
             let mid = i64::from(self.price_bounds()[usize::from(kind)].mid);
-            goods(self, n, mid * i64::from(n))
+            goods(self, DEAL_ITEMS[0], n, mid * i64::from(n))
         };
-        let o2 = bought.map_or(0, |(m, s)| goods(self, m, s));
+        let o2 = bought.map_or(0, |(m, s)| goods(self, DEAL_ITEMS[1], m, s));
         let ev = if bought.is_some() {
             ON_SHIP_SELLS_GOODS
         } else {
@@ -434,12 +652,7 @@ impl World {
                 .zip(self.ships.get(&sid))
                 .is_some_and(|(p, s)| !crate::planetcmd::legal_for(p, k, s));
             // Закупочная часть: цена единицы — половина к чётному, потом умножение; «куплено» NPC не ведёт — 0.
-            let part = d.sold.then(|| {
-                let was = before.ai.cargo[k];
-                let m = d.n.min(was.bought);
-                let unit = (f64::from(was.paid) / f64::from(was.bought.max(1))).round_ties_even();
-                (m, unit as i64 * i64::from(m))
-            });
+            let part = (d.sold).then(|| crate::planetcmd::bought_part(&before.ai.cargo[k], d.n));
             self.goods_deal_event(sid, d.kind, (d.n, d.sum), part, illegal);
         }
     }

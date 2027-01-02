@@ -369,7 +369,7 @@ impl World {
                     .replace("<Money>", &crate::talk::yellow(&price.to_string()));
                 let ok = key(self, "PlayerBuyTechOk")
                     .replace("<Money>", &crate::talk::yellow(&price.to_string()));
-                let act = (i64::from(s.ai.money) >= price).then_some(Sec::BuyTechOk(c));
+                let act = (i64::from(s.ai.money) >= price).then_some(Sec::BuyTechAt(c, price));
                 let no = key(self, "PlayerBuyTechNo");
                 (
                     t,
@@ -379,8 +379,12 @@ impl World {
                     ],
                 )
             }
-            Sec::BuyTechOk(c) => {
+            Sec::BuyTechOk(c) => return Some(self.section_taken(sid, st, Sec::BuyTech(c))),
+            Sec::BuyTechAt(c, offered) => {
                 let price = self.tech_price(self.ships.get(&sid)?, c);
+                if offered != price {
+                    return Some(self.section_taken(sid, st, Sec::BuyTech(c)));
+                }
                 if !self.tech_offer(sid, c) || i64::from(self.ships[&sid].ai.money) < price {
                     return None;
                 }

@@ -17,7 +17,10 @@ pub fn deg(r: f64) -> f64 {
 
 /// `норм(a)` — к `[0, 360)` прибавлением или вычитанием 360; аргумент и итог — `f32`.
 pub fn norm(a: f64) -> f64 {
-    let mut a = a as f32;
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let mut a = if a.abs() > 1440.0 { a % 360.0 } else { a } as f32;
     while a < 0.0 {
         a += 360.0;
     }

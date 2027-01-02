@@ -1,11 +1,10 @@
 //! Логика перенесена из лаунчера и сервера MatrixNet v1.1.2 (GNU GPL версии 2 или новее), авторы — участники проекта
 //! MatrixNet. Подробнее — `NOTICE.md`.
 
-use super::kit;
+use super::{kit, prepare};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 
 /// Окно игры (HWND) — владелец лаунчера.
 static HOST: AtomicIsize = AtomicIsize::new(0);
@@ -126,19 +125,12 @@ pub fn args(host: isize, server: &str, mods: &str, name: &str) -> Vec<String> {
 }
 
 const NO_KIT: &str = "Не найден комплект MatrixNet для планетарных боёв.\n\nОн лежит в папке MatrixNet рядом с \
-                      Multiverse.exe. Переустановите комплект Multiverse.";
-
-const PREPARE_LIMIT: Duration = Duration::from_secs(120);
-
-fn check_prepare_time(elapsed: Duration) -> Result<bool, String> {
-    if elapsed >= PREPARE_LIMIT {
-        return Err("Подготовка MatrixNet заняла больше двух минут. Запустите MatrixNet.exe отдельно и повторите попытку.".into());
-    }
-    Ok(true)
-}
+                      Multiverse.exe. Если папка на месте, MatrixNet.exe мог убрать антивирус: верните файл из \
+                      карантина или переустановите комплект Multiverse.";
 
 enum Stage {
-    Prepare(Child, Instant),
+    /// Комплект этой папки готовится ([`prepare`]); закрытое окно ожидания подготовку не обрывает.
+    Prepare(PathBuf),
     /// Лаунчер открыт.
     Run(Child),
 }
@@ -176,20 +168,14 @@ impl Run {
         if let Ok(extra) = std::env::var("MV_LAUNCHER_ARGS") {
             args.extend(extra.split_whitespace().map(String::from));
         }
-        let stage = match kit::ready(&root) {
-            Ok(_) => Stage::Run(spawn(&exe, &args)?),
-            Err(why) => {
-                let Some(game) = game else {
-                    return Err(why);
-                };
-                println!(
-                    "лаунчер MatrixNet: первый запуск комплекта {}",
-                    root.display()
-                );
-                Stage::Prepare(
-                    prepare(&root, game).map_err(|e| format!("{why}\n\n{e}"))?,
-                    Instant::now(),
-                )
+        let stage = match (kit::ready(&root), game) {
+            _ if prepare::running(&root) => Stage::Prepare(root),
+            (Ok(_), _) => Stage::Run(spawn(&exe, &args)?),
+            (Err(why), None) => return Err(why),
+            (Err(_), Some(game)) => {
+                println!("лаунчер MatrixNet: готовим комплект {}", root.display());
+                prepare::begin(&root, game);
+                Stage::Prepare(root)
             }
         };
         OPEN.store(true, Ordering::Relaxed);
@@ -210,19 +196,14 @@ impl Run {
     /// Шаг кадра: `Ok(true)` — лаунчер открыт, `Ok(false)` — закрыт, `Err` — не открылся (текст игроку).
     pub fn poll(&mut self) -> Result<bool, String> {
         match &mut self.stage {
-            Stage::Prepare(c, since) => match c.try_wait() {
-                Ok(None) => check_prepare_time(since.elapsed()),
-                Ok(Some(st)) if st.success() => {
+            Stage::Prepare(root) => match prepare::state(root) {
+                Some(prepare::State::Done(r)) => {
+                    r?;
                     println!("лаунчер MatrixNet: комплект готов");
                     self.stage = Stage::Run(spawn(&self.exe, &self.args)?);
                     Ok(true)
                 }
-                Ok(Some(st)) => Err(format!(
-                    "Первый запуск комплекта MatrixNet не удался (код {}).\n\nЗапустите MatrixNet.exe из папки \
-                     MatrixNet рядом с Multiverse.exe — он скажет, чего не хватает.",
-                    st.code().unwrap_or(-1)
-                )),
-                Err(e) => Err(format!("Первый запуск комплекта MatrixNet: {e}")),
+                _ => Ok(true),
             },
             Stage::Run(c) => match c.try_wait() {
                 Ok(None) => {
@@ -261,12 +242,6 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        // Отмена и истечение срока прерывают только подготовку, не открытый лаунчер.
-        if let Stage::Prepare(c, _) = &mut self.stage
-            && c.kill().is_ok()
-        {
-            let _ = c.wait();
-        }
         OPEN.store(false, Ordering::Relaxed);
         PID.store(0, Ordering::Relaxed);
     }
@@ -288,35 +263,13 @@ fn spawn(exe: &Path, args: &[String]) -> Result<Child, String> {
     Ok(c)
 }
 
-/// И при подготовке, и при запуске у клиента может не быть консоли.
+/// У клиента может не быть консоли.
 fn detached(exe: &Path) -> Command {
     let mut c = Command::new(exe);
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     c
-}
-
-fn prepare_command(root: &Path, game: &Path) -> Command {
-    let mut c = detached(&root.join("MatrixNet.exe"));
-    c.arg("-install").arg(game).current_dir(root);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    c
-}
-
-fn prepare(root: &Path, game: &Path) -> Result<Child, String> {
-    let mut c = prepare_command(root, game);
-    c.spawn().map_err(|e| {
-        format!(
-            "Не удалось запустить {}: {e}",
-            Path::new(c.get_program()).display()
-        )
-    })
 }
 
 /// Процесс активного окна и класс окна.

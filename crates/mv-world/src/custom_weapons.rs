@@ -97,6 +97,18 @@ pub struct CustomWeapon {
     pub planet_kind: u8,
 }
 
+/// DamageSet обычного орудия из Lang.dat: поиск по подстрокам,
+/// три метки задаются только из скрипта.
+pub(crate) fn stock_flags(s: &str) -> u32 {
+    let mut flags = 0;
+    for (i, name) in FLAG_NAMES.into_iter().enumerate() {
+        if !matches!(name, "DecelerateA" | "DecelerateAEx" | "NonLethal") && s.contains(name) {
+            flags |= 1 << i;
+        }
+    }
+    flags
+}
+
 /// Метки урона по строке имён через запятую; число — как есть.
 pub fn parse_flags(s: &str) -> u32 {
     if let Ok(n) = s.trim().parse::<i64>() {
@@ -264,11 +276,6 @@ pub(crate) fn node_weapon(list: &[CustomWeapon], it: &GearItem) -> bool {
     }
 }
 
-/// Имя предмета защищает его от выброса из магазина; имя вида 68 — его описание, оно не защищает.
-pub(crate) fn unnamed(it: &GearItem) -> bool {
-    it.kind == KIND || it.name.is_empty()
-}
-
 impl World {
     pub(crate) fn weapon_pool(&self) -> Pool<'_> {
         Pool {
@@ -321,10 +328,10 @@ impl World {
         crate::combat_events::weapon_marks(&self.rules.shop.guns, it.kind, &mods)
     }
 
-    /// Рисунки орудия: выстрел, побочное попадание, «область».
-    pub(crate) fn weapon_looks(&self, it: &GearItem) -> [ShotEffect; 3] {
+    /// Рисунки орудия: выстрел и побочное попадание; «область» — [`World::weapon_area`].
+    pub(crate) fn weapon_looks(&self, it: &GearItem) -> [ShotEffect; 2] {
         match self.custom_of(it) {
-            Some(c) => [0, 1, 2].map(|i| look(&c.graphics[i])),
+            Some(c) => [0, 1].map(|i| look(&c.graphics[i])),
             None => [
                 ShotEffect::Block(it.kind.saturating_sub(50)),
                 match it.kind {
@@ -332,19 +339,17 @@ impl World {
                     62 => ShotEffect::Block(12),
                     _ => ShotEffect::NoGraph,
                 },
-                if it.kind == 63 {
-                    ShotEffect::Block(13)
-                } else {
-                    ShotEffect::NoGraph
-                },
             ],
         }
     }
 
-    /// Вспышка «области» своего орудия с выстрелом `Exploder`; имени нет — вспышки нет, у
-    /// обычного вида 61 её тоже нет.
+    /// Вспышка «области» орудия: у `Exploder` — на погибшей цели, у `AreaDamage` — на самом
+    /// стрелке. Имени нет — вспышки нет; из обычных орудий она есть только у вида 63, кольцо вокруг стрелка.
     pub(crate) fn weapon_area(&self, it: &GearItem) -> Option<ShotEffect> {
-        let name = &self.custom_of(it)?.graphics[2];
+        let Some(c) = self.custom_of(it) else {
+            return (it.kind == 63).then_some(ShotEffect::Block(13));
+        };
+        let name = &c.graphics[2];
         if name.strip_prefix("Weapon.") == Some("MissileHit") {
             return Some(ShotEffect::MissileHit);
         }
@@ -512,7 +517,7 @@ pub fn from_vanilla(t: &ShopTables, lang: &CfgTree, kind: u8) -> Option<CustomWe
         }
     };
     let flags = match stats("DamageSet") {
-        Some(s) => parse_flags(s),
+        Some(s) => stock_flags(s),
         None => t.guns.marks(kind),
     };
     Some(CustomWeapon {

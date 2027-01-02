@@ -419,12 +419,11 @@ pub fn planet_std_text(
         lines.join("\n")
     };
     // Оценка клада анализатором — только у необитаемой.
-    if let (6, Some(t)) = (*holder, treasure) {
-        let grade = ["Nothing", "Few", "Some", "Many", "Lots"][usize::from((*t).min(4))];
-        if let Some(s) = lang(&format!("Planet.NotCivil.Treasure.{grade}")) {
-            text.push('\n');
-            text.push_str(&s);
-        }
+    if let (6, Some(t)) = (*holder, treasure)
+        && let Some(s) = treasure_line(*t, lang)
+    {
+        text.push('\n');
+        text.push_str(&s);
     }
     let y = |s: String| format!("<color={PARTNER}>{s}</color>");
     let cells = |n: u32| {
@@ -459,6 +458,12 @@ pub fn planet_std_text(
                 .map(|r| get(format!("Relations.Type.{}", r.min(4))))
                 .unwrap_or_default()),
         )
+}
+
+/// Строка оценки клада необитаемой планеты: в карточке космоса и в окне «о планете» на её экране.
+pub fn treasure_line(grade: u8, lang: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let name = ["Nothing", "Few", "Some", "Many", "Lots"][usize::from(grade.min(4))];
+    lang(&format!("Planet.NotCivil.Treasure.{name}"))
 }
 
 /// Размер `InfoStd`: цель от наименьшего по рамке

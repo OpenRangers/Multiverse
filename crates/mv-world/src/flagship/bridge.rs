@@ -55,12 +55,20 @@ impl World {
         }
     }
 
-    /// Первое сохранение создаёт двойника даже без входа на мостик.
     pub fn prepare_bridges(&mut self) {
+        let before = self.ai.rng;
         let mut ids = self.players.values().map(|p| p.ship).collect::<Vec<_>>();
         ids.extend(self.ships.values().filter(|s| s.human).map(|s| s.id));
         for sid in ids {
             self.ensure_bridge(sid);
+        }
+        self.ai.first_rng = (self.ai.rng != before).then_some(before);
+    }
+
+    /// Загружена запись, создавшая двойников: генератор галактики — до их создания ([`World::prepare_bridges`]).
+    pub fn restore_first_rng(&mut self) {
+        if let Some(rng) = self.ai.first_rng.take() {
+            self.ai.rng = rng;
         }
     }
 

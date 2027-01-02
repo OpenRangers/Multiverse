@@ -17,6 +17,7 @@
 
 use super::{PlanetUi, UiCmd};
 use crate::forms::input::CodeEvent;
+use crate::forms::redone::{MARKS, Redone, Shown};
 use crate::forms::{Form, Kind, NodeId, build};
 use mv_core::ml;
 use mv_data::cfg::Cfg;
@@ -37,16 +38,59 @@ pub struct OwnWin {
     /// События, случившиеся до следующего вопроса сервера.
     queue: VecDeque<Pend>,
     /// Ввод игрока, ушедший с последним событием: что изменено после — не затирать ответом сервера.
-    told: Option<mv_proto::FormEvent>,
+    told: Option<Pend>,
 }
 
-/// Событие своего окна в очереди; у фиксируемой кнопки — её нажатость после этого щелчка.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ввод сохраняется в момент события, включая клавишу до её обработки полем.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Pend {
-    kind: u8,
-    node: u32,
-    key: (i32, i32),
-    down: Option<bool>,
+    ev: mv_proto::FormEvent,
+    edit: Option<(String, String, usize)>,
+}
+
+impl Pend {
+    /// Учитываем только изменения скрипта, не подменяя снимок более поздним вводом.
+    fn update(&mut self, sent: &mv_proto::FormEvent, now: &mv_proto::FormEvent, caret: usize) {
+        for (old, new) in sent.texts.iter().zip(&now.texts) {
+            if old != new
+                && let Some(t) = self.ev.texts.iter_mut().find(|t| t.0 == new.0)
+            {
+                t.1.clone_from(&new.1);
+            }
+        }
+        for (old, new) in sent.downs.iter().zip(&now.downs) {
+            if old != new
+                && let Some(d) = self.ev.downs.iter_mut().find(|d| d.0 == new.0)
+            {
+                d.1 = new.1;
+            }
+        }
+        if sent.focus != now.focus {
+            self.ev.focus = now.focus;
+        }
+        if self.ev.focus == now.focus
+            && let Some(edit) = &mut self.edit
+        {
+            edit.2 = caret;
+        }
+    }
+}
+
+fn edit_key(f: &mut Form, i: NodeId, caret: &mut usize, key: &str, text: &str, keymod: i32) {
+    let mut t = f.nodes[i].text.concat();
+    let max = f.nodes[i]
+        .param("MaxLen")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(256);
+    let mut changed = crate::forms::edit::key(&mut t, caret, key, keymod & 1 != 0);
+    if !changed && keymod & 6 == 0 {
+        for c in text.chars().filter(|c| !c.is_control()) {
+            changed |= crate::forms::edit::insert(&mut t, caret, c, max);
+        }
+    }
+    if changed {
+        f.nodes[i].text = vec![t];
+    }
 }
 
 /// Больше событий в очередь не берём: зажатая клавиша при медленной связи копила бы их без конца.
@@ -55,7 +99,10 @@ const QUEUE_MAX: usize = 32;
 /// Событие — в очередь. Уход мыши с элемента, вход на который ещё не ушёл, снимает этот вход: мышь, проведённая по ряду
 /// кнопок, иначе показывала бы их описания ещё секунды.
 fn put_event(q: &mut VecDeque<Pend>, p: Pend) {
-    if p.kind == ml::LEAVE && (q.back()).is_some_and(|b| b.kind == ml::ENTER && b.node == p.node) {
+    if p.ev.kind == ml::LEAVE
+        && q.back()
+            .is_some_and(|b| b.ev.kind == ml::ENTER && b.ev.node == p.ev.node)
+    {
         q.pop_back();
     } else if q.len() < QUEUE_MAX {
         q.push_back(p);
@@ -65,6 +112,7 @@ fn put_event(q: &mut VecDeque<Pend>, p: Pend) {
 /// Исполнится ли ждавшее событие: элемент, который код за это время скрыл, событий не получает, выключенная кнопка —
 /// щелчка.
 fn alive(f: &Form, p: &Pend) -> bool {
+    let p = &p.ev;
     if matches!(p.kind, CLOSE | ml::KEY) {
         return true;
     }
@@ -128,6 +176,8 @@ struct Orig {
     p: crate::forms::Params,
     /// Параметры, которые поменяла смена стиля: при следующем наложении возвращаются к описанию.
     styled: BTreeSet<String>,
+    /// Что осталось на экране от вида до картинки и размера скрипта.
+    redone: Redone,
 }
 
 /// Параметры элемента со стилем `name`: параметры `ML.<name>`, поверх — свои параметры описания. Свои — те
@@ -187,15 +237,32 @@ fn prepare_edits(f: &mut Form) {
 }
 
 /// Наложить отличия своего окна на форму: исходные значения запоминаются при первом наложении, снятые возвращаются.
-fn apply(cfg: &Cfg, f: &mut Form, orig: &mut BTreeMap<NodeId, Orig>, st: &mv_proto::FormState) {
+fn apply(
+    res: &mut crate::forms::res::Res,
+    f: &mut Form,
+    orig: &mut BTreeMap<NodeId, Orig>,
+    st: &mv_proto::FormState,
+) {
     let want: BTreeMap<NodeId, &mv_proto::FormNode> = st
         .nodes
         .iter()
         .filter(|n| (n.node as usize) < f.nodes.len())
         .map(|n| (n.node as usize, n))
         .collect();
-    let ids: Vec<NodeId> = orig.keys().chain(want.keys()).copied().collect();
-    for id in ids {
+    // Кто был на экране — до правок этого же ответа: он мог показать предка.
+    // Окно передаёт только отличия от описания. Сохраняем также исходные
+    // поля и фиксаторы до первого ввода игрока, в том числе после resize.
+    let input = (0..f.nodes.len())
+        .filter(|&i| is_edit(f, i) || (f.nodes[i].kind == Kind::Button && f.is_fix(i)));
+    let ids: BTreeMap<NodeId, bool> = orig
+        .keys()
+        .chain(want.keys())
+        .copied()
+        .chain(input)
+        .map(|id| (id, f.was_shown(id)))
+        .collect();
+    for (id, live) in ids {
+        let was = Shown::of(&f.nodes[id], live);
         let n = &mut f.nodes[id];
         let o = orig.entry(id).or_insert_with(|| Orig {
             active: n.active,
@@ -208,6 +275,7 @@ fn apply(cfg: &Cfg, f: &mut Form, orig: &mut BTreeMap<NodeId, Orig>, st: &mv_pro
             depth: n.depth,
             p: n.p.clone(),
             styled: BTreeSet::new(),
+            redone: Redone::default(),
         });
         for k in std::mem::take(&mut o.styled) {
             match o.p.get(&k) {
@@ -225,14 +293,19 @@ fn apply(cfg: &Cfg, f: &mut Form, orig: &mut BTreeMap<NodeId, Orig>, st: &mv_pro
         };
         n.p.remove("MvRescale");
         n.pos = o.pos;
-        n.size = o.size;
         n.depth = o.depth;
+        let base = o.image.as_deref();
         let Some(s) = want.get(&id) else {
+            o.redone.size(n, o.size, None, was, res);
+            if let Some(v) = base.filter(|_| o.redone.has_path()) {
+                o.styled.extend(MARKS.map(String::from));
+                o.redone.image(n, base, v, live);
+            }
             continue;
         };
         if let Some(name) = s.style.as_deref() {
             let label = n.kind == Kind::Label;
-            let t = restyle(cfg, label, &o.p, name);
+            let t = restyle(&res.cfg, label, &o.p, name);
             let keys: BTreeSet<String> = t.keys().chain(o.p.keys()).cloned().collect();
             for k in keys {
                 let (want_v, base) = (t.get(&k), o.p.get(&k));
@@ -263,19 +336,21 @@ fn apply(cfg: &Cfg, f: &mut Form, orig: &mut BTreeMap<NodeId, Orig>, st: &mv_pro
         }
         if let Some(v) = &s.image {
             // У буфера картинка — от `Rescale`: вписать в элемент.
-            let k = if n.kind == crate::forms::Kind::GraphBuf {
-                "MvRescale"
+            if n.kind == crate::forms::Kind::GraphBuf {
+                n.p.insert("MvRescale".into(), v.clone());
             } else {
-                "Image"
-            };
-            n.p.insert(k.into(), v.clone());
+                o.styled.extend(MARKS.map(String::from));
+                o.redone.image(n, base, v, live);
+            }
+        } else if let Some(v) = base.filter(|_| o.redone.has_path()) {
+            // Код вернул картинку описания: она тоже создана заново.
+            o.styled.extend(MARKS.map(String::from));
+            o.redone.image(n, base, v, live);
         }
         if let Some(v) = s.pos {
             n.pos = v;
         }
-        if let Some(v) = s.size {
-            n.size = v;
-        }
+        o.redone.size(n, o.size, s.size, was, res);
         if let Some(v) = s.depth {
             n.depth = f64::from(v);
         }
@@ -351,6 +426,12 @@ impl PlanetUi {
             if self.screen != name || self.form.is_none() {
                 self.open_over(name, size, true);
             }
+            // open_over может сохранить прежнюю форму или перенаправить в Gov.
+            if self.screen != name || self.form.as_ref().is_none_or(|f| f.screen != name) {
+                self.script_answers
+                    .push((id, mv_proto::ScriptAnswer::Cancel));
+                return;
+            }
             if let Some(f) = self.form.as_mut() {
                 prepare_edits(f);
             }
@@ -376,9 +457,30 @@ impl PlanetUi {
         };
         let was = form_event(f, o.focus, 0, 0, (0, 0));
         o.state.clone_from(st);
-        apply(&self.res.cfg, f, &mut o.orig, st);
+        apply(&mut self.res, f, &mut o.orig, st);
         let mut focus = st.focus.map(|v| v as usize).filter(|&i| i < f.nodes.len());
-        if let Some(told) = &o.told {
+        let mut edited = None;
+        if let Some(p) = o.told.take() {
+            let told = &p.ev;
+            // Сначала OnKey сервера, затем та же клавиша у поля, выбранного кодом.
+            let mut caret = o.caret;
+            if let Some((key, text, before)) = p.edit
+                && let Some(i) = focus.filter(|&i| is_edit(f, i))
+            {
+                caret = if st.focus == told.focus {
+                    before
+                } else {
+                    f.nodes[i].text.concat().chars().count()
+                };
+                edit_key(f, i, &mut caret, &key, &text, told.keymod);
+                edited = Some((i, caret));
+            }
+            if !o.queue.is_empty() {
+                let now = form_event(f, focus, 0, 0, (0, 0));
+                for pending in &mut o.queue {
+                    pending.update(told, &now, caret);
+                }
+            }
             keep_typed(f, told, &was);
             // Поле, выбранное после отправки, остаётся выбранным.
             if was.focus != told.focus && st.focus == told.focus {
@@ -393,6 +495,9 @@ impl PlanetUi {
             o.caret = focus.map_or(0, |i| f.nodes[i].text.concat().chars().count());
         }
         if let Some(i) = o.focus.filter(|&i| is_edit(f, i)) {
+            if let Some((_, caret)) = edited.filter(|v| v.0 == i) {
+                o.caret = caret;
+            }
             o.caret = o.caret.min(f.nodes[i].text.concat().chars().count());
             crate::forms::edit::mark(f, i, Some(o.caret), true);
         }
@@ -419,7 +524,7 @@ impl PlanetUi {
         if let (Some(o), Some(f)) = (&mut self.own, &mut self.form) {
             prepare_edits(f);
             o.orig.clear();
-            apply(&self.res.cfg, f, &mut o.orig, &o.state);
+            apply(&mut self.res, f, &mut o.orig, &o.state);
             restore_input(f, input, o.caret);
         }
     }
@@ -479,14 +584,13 @@ impl PlanetUi {
         let (Some(o), Some(f)) = (self.own.as_mut(), self.form.as_ref()) else {
             return;
         };
-        let id = node as usize;
-        let fix = kind == ml::PRESS && id < f.nodes.len() && f.is_fix(id);
-        let p = Pend {
-            kind,
-            node,
-            key,
-            down: fix.then(|| f.nodes[id].btn.down),
-        };
+        let ev = form_event(f, o.focus, kind, node, key);
+        self.own_enqueue(Pend { ev, edit: None });
+    }
+
+    fn own_enqueue(&mut self, mut p: Pend) {
+        let Some(o) = self.own.as_mut() else { return };
+        p.ev.film = self.film_on;
         if o.id.is_none() {
             put_event(&mut o.queue, p);
         } else {
@@ -496,24 +600,12 @@ impl PlanetUi {
 
     /// Событие — ответом на вопрос, который ждёт.
     fn own_send(&mut self, p: Pend) {
-        let (Some(o), Some(f)) = (self.own.as_mut(), self.form.as_ref()) else {
-            return;
-        };
-        let Some(id) = o.id.take() else {
-            return;
-        };
+        let Some(o) = self.own.as_mut() else { return };
+        let Some(id) = o.id.take() else { return };
         o.sent = self.now;
-        let mut ev = form_event(f, o.focus, p.kind, p.node, p.key);
-        ev.film = self.film_on;
-        // Кнопку могли щёлкнуть ещё раз, пока это событие ждало.
-        if let Some(down) = p.down
-            && let Some(d) = ev.downs.iter_mut().find(|d| d.0 == p.node)
-        {
-            d.1 = down;
-        }
-        o.told = Some(ev.clone());
         self.script_answers
-            .push((id, mv_proto::ScriptAnswer::Form(ev)));
+            .push((id, mv_proto::ScriptAnswer::Form(p.ev.clone())));
+        o.told = Some(p);
     }
 
     /// Уход мыши ещё относится к прежнему экрану, даже если к отправке уже открыт другой.
@@ -523,6 +615,52 @@ impl PlanetUi {
             && ml::runs_code(screen)
         {
             push_ev(&mut self.ui_keys, screen, f.close_hover_code());
+            let kept = f.hover_kept();
+            if kept.is_empty() {
+                self.hover_kept.remove(screen);
+            } else {
+                self.hover_kept.insert(screen.to_string(), kept);
+            }
+        }
+    }
+
+    /// Игровое меню принимает код, пока его не перекрыло другое окно.
+    fn menu_receives_code(&self) -> bool {
+        self.game_menu.as_ref().is_some_and(|m| !m.asking())
+            && self.script_win.is_none()
+            && self.script_video.is_none()
+            && self.intro.is_none()
+            && self.quick.is_none()
+            && self.sub_msg.is_none()
+            && self.sub_win.is_none()
+            && self.save_ask.is_none()
+            && self.save_win.is_none()
+            && self.game_end.is_none()
+            && self.game_load.is_none()
+            && self.space_load.is_none()
+    }
+
+    pub fn menu_key_code(&mut self, code: &str, phys: Option<&str>, keymod: i32) {
+        if self.menu_receives_code()
+            && let Some(key) = phys.and_then(ml::vk_physical).or_else(|| ml::vk_code(code))
+            && let Some(menu) = &self.game_menu
+            && menu.form.key_forms().iter().any(|form| form == "GameMenu")
+        {
+            self.ui_keys.push(UiCodeOut {
+                form: "GameMenu".into(),
+                node: 0,
+                kind: ml::KEY,
+                key,
+                keymod,
+            });
+        }
+    }
+
+    pub fn menu_right_code(&mut self) {
+        if self.menu_receives_code()
+            && let Some(menu) = &mut self.game_menu
+        {
+            menu.form.code_right(None);
         }
     }
 
@@ -597,26 +735,6 @@ impl PlanetUi {
             if self.script_win.is_some() {
                 return false;
             }
-            let shift = keymod & 1 != 0;
-            if let (Some(o), Some(f)) = (self.own.as_mut(), self.form.as_mut())
-                && let Some(i) = o.focus.filter(|&i| is_edit(f, i))
-            {
-                let mut t = f.nodes[i].text.concat();
-                let max = f.nodes[i]
-                    .param("MaxLen")
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(256);
-                let mut changed = crate::forms::edit::key(&mut t, &mut o.caret, key, shift);
-                if !changed && keymod & 6 == 0 {
-                    for c in text.chars().filter(|c| !c.is_control()) {
-                        changed |= crate::forms::edit::insert(&mut t, &mut o.caret, c, max);
-                    }
-                }
-                if changed {
-                    f.nodes[i].text = vec![t];
-                    crate::forms::edit::mark(f, i, Some(o.caret), true);
-                }
-            }
             let has_key = self
                 .form
                 .as_ref()
@@ -628,7 +746,17 @@ impl PlanetUi {
             } else if key == "Escape" && !has_key {
                 self.own_event(CLOSE, 0, (0, 0));
             } else if let (true, Some(vk)) = (has_key, vk) {
-                self.own_event(ml::KEY, 0, (vk, keymod));
+                if let (Some(o), Some(f)) = (&self.own, &self.form) {
+                    self.own_enqueue(Pend {
+                        ev: form_event(f, o.focus, ml::KEY, 0, (vk, keymod)),
+                        edit: Some((key.into(), text.into(), o.caret)),
+                    });
+                }
+            } else if let (Some(o), Some(f)) = (&mut self.own, &mut self.form)
+                && let Some(i) = o.focus.filter(|&i| is_edit(f, i))
+            {
+                edit_key(f, i, &mut o.caret, key, text, keymod);
+                crate::forms::edit::mark(f, i, Some(o.caret), true);
             }
             return true;
         }
@@ -683,9 +811,6 @@ impl PlanetUi {
         let form = if hud { &mut self.hud } else { &mut self.form };
         if let Some(f) = form {
             f.code_right(stop);
-        }
-        if let Some(f) = self.galaxy.as_mut().filter(|_| !hud) {
-            f.code_right(None);
         }
     }
 

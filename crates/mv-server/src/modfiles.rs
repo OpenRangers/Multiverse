@@ -96,6 +96,22 @@ fn sha256(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
+fn check_mod_file_size(path: &str, bytes: u64) -> anyhow::Result<()> {
+    let limit = mv_proto::HUB_MOD_FILE_MAX;
+    anyhow::ensure!(
+        bytes <= limit,
+        "файл мода «{path}» больше предела раздачи {limit} байт"
+    );
+    Ok(())
+}
+
+// Хаб отдаёт всю опись одним сообщением, включая пути и контрольные суммы.
+fn check_list_frame(list: &HubModList) -> anyhow::Result<()> {
+    mv_proto::encode(&ServerMsg::HubModList(Box::new(list.clone())))
+        .map_err(|e| anyhow::anyhow!("список файлов модов не помещается в кадр: {e}"))?;
+    Ok(())
+}
+
 impl ModFiles {
     pub fn scan(game: &Path, mods: &[String]) -> anyhow::Result<Self> {
         let root = mv_data::install::mods_dir(game);
@@ -129,13 +145,11 @@ impl ModFiles {
                     continue;
                 };
                 let size = std::fs::metadata(&f)?.len();
-                if !mv_proto::mod_file_ok(&rel, mods)
-                    || size > mv_proto::HUB_MOD_FILE_MAX
-                    || me.by_key.contains_key(&key(&rel))
-                {
+                if !mv_proto::mod_file_ok(&rel, mods) || me.by_key.contains_key(&key(&rel)) {
                     skipped += 1;
                     continue;
                 }
+                check_mod_file_size(&rel, size)?;
                 total += size;
                 anyhow::ensure!(
                     total <= mv_proto::HUB_MOD_TOTAL_MAX
@@ -152,6 +166,7 @@ impl ModFiles {
                 me.paths.push(f);
             }
         }
+        check_list_frame(&me.list)?;
         tracing::info!(
             "моды для раздачи: {} модов, {} файлов, {} МБ; пропущено файлов: {skipped}",
             mods.len(),

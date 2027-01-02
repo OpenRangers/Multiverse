@@ -170,15 +170,14 @@ pub fn nine_sides(
         return out;
     }
     let (s_mid, d_mid) = (sh - t - b, h - t - b);
-    let zones: Vec<(u32, u32)> = zones
-        .iter()
-        .copied()
-        .filter(|&(a, z)| a >= t && z <= sh - b && a < z)
-        .collect();
-    let stretch: u32 = zones.iter().map(|&(a, z)| z - a).sum();
-    if zones.is_empty() || d_mid < s_mid {
+    if zones.is_empty()
+        || d_mid < s_mid
+        || zones.iter().any(|&(a, z)| a < t || z > sh - b || a >= z)
+        || zones.windows(2).any(|pair| pair[0].1 > pair[1].0)
+    {
         return out;
     }
+    let stretch: u32 = zones.iter().map(|&(a, z)| z - a).sum();
     let extra = d_mid - (s_mid - stretch);
     // Куски по высоте: (откуда, сколько строк, куда, сколько строк).
     let mut parts = Vec::new();

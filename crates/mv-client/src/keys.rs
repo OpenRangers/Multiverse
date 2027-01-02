@@ -9,7 +9,7 @@ use winit::{
 };
 
 /// Клавиша события для экранов: `logical_key`, а нет в нём буквы — набранный текст, буква без модификаторов, затем
-/// латинская буква по месту клавиши. О запасном пути — строка в журнал, раз на клавишу.
+/// латинская буква по месту клавиши. О запасном пути — строка в журнал, раз на способ подстановки.
 pub fn of(e: &KeyEvent, mods: ModifiersState) -> Key {
     let bare = e.key_without_modifiers();
     let (key, from) = pick(
@@ -22,36 +22,26 @@ pub fn of(e: &KeyEvent, mods: ModifiersState) -> Key {
     if e.state.is_pressed()
         && let Some(from) = from
     {
-        note(e, from);
+        note(from);
     }
     key
 }
 
-/// Сама буква в журнал не пишется: набирают и пароли.
-fn note(e: &KeyEvent, from: &str) {
-    static SEEN: Mutex<Vec<PhysicalKey>> = Mutex::new(Vec::new());
+/// Физический код клавиши тоже выдаёт букву пароля. Журнал знает только способ подстановки.
+fn note(from: &'static str) {
+    static SEEN: Mutex<Vec<&str>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    if seen.contains(&e.physical_key) {
-        return;
+    if let Some(line) = fallback_note(&mut seen, from) {
+        eprintln!("{line}");
     }
-    seen.push(e.physical_key);
-    eprintln!(
-        "клавиша {:?}: в раскладке {:?}, взято — {from}; раскладка {:#x}",
-        e.physical_key,
-        e.logical_key,
-        layout()
-    );
 }
 
-#[cfg(windows)]
-fn layout() -> usize {
-    // SAFETY: функция только читает раскладку своего потока.
-    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(0) }.0 as usize
-}
-
-#[cfg(not(windows))]
-fn layout() -> usize {
-    0
+fn fallback_note(seen: &mut Vec<&'static str>, from: &'static str) -> Option<String> {
+    if seen.contains(&from) {
+        return None;
+    }
+    seen.push(from);
+    Some(format!("неполная раскладка, взято — {from}"))
 }
 
 /// Выбор [`of`] и откуда буква (`None` — как у winit).

@@ -61,10 +61,12 @@ fn render(mask: &Rgba, light: Gray, surface: Psd) -> Rgba {
     };
     let globe = planet::render(&assets, 0, &[], 224, None);
     let mut thumbnail = Rgba::new(DIAMETER + 2 * PADDING, DIAMETER + 2 * PADDING);
-    let row_bytes = DIAMETER as usize * 4;
+    // Шар в заготовке — с пикселя (3, 3).
+    let (row_bytes, shift) = (DIAMETER as usize * 4, planet::DISK_SHIFT as usize);
     for y in 0..DIAMETER as usize {
-        let src = y * globe.w as usize * 4;
-        let dst = ((y + PADDING as usize) * thumbnail.w as usize + PADDING as usize) * 4;
+        let src = ((y + shift) * globe.w as usize + shift) * 4;
+        let at = PADDING as usize + shift;
+        let dst = ((y + at) * thumbnail.w as usize + at) * 4;
         thumbnail.px[dst..dst + row_bytes].copy_from_slice(&globe.px[src..src + row_bytes]);
     }
     thumbnail

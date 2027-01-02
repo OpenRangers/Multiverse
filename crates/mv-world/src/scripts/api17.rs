@@ -3,7 +3,7 @@ use crate::model::*;
 use mv_script::{Value, Var};
 
 /// Наибольшее пиратское звание.
-const PIRATE_TOP: u8 = 7;
+pub(crate) const PIRATE_TOP: u8 = 7;
 /// Общий зажим денег корабля.
 const MONEY_MAX: i64 = 100_000_000;
 /// Метка транклюкатора.

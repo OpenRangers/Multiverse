@@ -18,7 +18,7 @@ fn never_worn(kind: u8) -> bool {
 }
 
 /// Предметы корабля: снаряжение, артефакты, обещанный дроп, магазин и зонд станции, спутники, предмет дрона.
-fn ship_items(s: &mut Ship, f: &mut dyn FnMut(&mut GearItem)) {
+pub(crate) fn ship_items(s: &mut Ship, f: &mut dyn FnMut(&mut GearItem)) {
     s.gear.items_mut().for_each(&mut *f);
     (s.ai.sure_drop.iter_mut())
         .chain(s.shop.iter_mut())
@@ -138,6 +138,8 @@ impl World {
         crate::custom_weapons::sort(&mut self.ai.custom_weapons);
         self.heal_old_party();
         self.load_fixes();
+        self.unmark_guests();
+        self.free_stuck_explorers();
         self.own_heal();
         self.own_bind();
         self.heal_hyperlinks();

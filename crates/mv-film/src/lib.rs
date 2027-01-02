@@ -518,7 +518,7 @@ pub struct ScriptFx {
     /// Параметры ShowEffect. Без них и без звука — прежний статический эффект.
     #[serde(default)]
     pub shot: Option<ScriptShot>,
-    /// FilmSound. Пустая привязка — обычный звук без объекта.
+    /// FilmSound: номер объекта звука. 0 — объекта нет, звук молчит.
     #[serde(default)]
     pub sound: Option<u32>,
 }

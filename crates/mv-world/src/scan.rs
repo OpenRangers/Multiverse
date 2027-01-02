@@ -1,5 +1,4 @@
 use crate::Reject;
-use crate::ai::view::View;
 use crate::combat::dom_series;
 use crate::model::*;
 
@@ -139,13 +138,20 @@ impl World {
         if k.id == i.id {
             return Ok(true);
         }
-        let here = i.planet.is_some() && i.planet == k.planet
-            || i.docked.is_some() && i.docked == k.docked;
-        let far = !here && (k.x - i.x).hypot(k.y - i.y) > self.radar_reach(i);
-        if k.star != i.star || k.hyper || i.hyper || far {
+        if !self.in_scan_range(i, k) {
             return Err(Some(Reject::ScanOutRange));
         }
         if k.is_station() { Err(None) } else { Ok(true) }
+    }
+
+    fn in_scan_range(&self, i: &Ship, k: &Ship) -> bool {
+        if k.star != i.star || k.hyper || i.hyper {
+            return false;
+        }
+        // В общем ангаре координаты остались с момента посадки.
+        let here = i.planet.is_some() && i.planet == k.planet
+            || i.docked.is_some() && i.docked == k.docked;
+        here || (crate::targets::in_space(k) && (k.x - i.x).hypot(k.y - i.y) <= self.radar_reach(i))
     }
 
     /// Сила годного сканера при годном радаре.
@@ -154,17 +160,14 @@ impl World {
             .gear
             .equipment
             .iter()
-            .any(|x| x.kind == crate::ai::view::RADAR && x.installed && !x.broken);
+            .find(|x| x.kind == crate::ai::view::RADAR && x.installed && !x.broken)
+            .is_some_and(|x| self.usable_by_tech(i, x));
         self.scan_power(i).filter(|_| radar)
     }
 
     /// Дальность, сила сканера, «можно ли читать» — общие для обеих кнопок.
     fn scan_reach(&self, i: &Ship, k: &Ship, power: f64) -> Result<bool, Reject> {
-        // В одном ангаре дальность ни при чём: место в космосе у стоящих на планете прежнее.
-        let here = i.planet.is_some() && i.planet == k.planet
-            || i.docked.is_some() && i.docked == k.docked;
-        let far = !here && (k.x - i.x).hypot(k.y - i.y) > View::new(self).radar_range(i);
-        if k.star != i.star || k.hyper || i.hyper || far {
+        if !self.in_scan_range(i, k) {
             return Err(Reject::ScanOutRange);
         }
         if k.look.label == LABEL_TRANCLUCATOR {

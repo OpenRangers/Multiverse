@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Опись скачанных файлов в папке модов: размер, время, sha256, путь.
@@ -16,7 +16,7 @@ const PART: &str = ".mvpart";
 const CONNECT: Duration = Duration::from_secs(5);
 const LIST_WAIT: Duration = Duration::from_secs(180);
 const CHUNK_WAIT: Duration = Duration::from_secs(60);
-/// Попыток раздачи подряд, в которых не пришло ни байта.
+/// Попыток раздачи подряд без продвижения сохранённой части файла.
 const TRIES: u32 = 5;
 /// Все места раздачи сервера заняты: это не неудача, а очередь — ждём, сколько нужно, спрашивая раз в [`BUSY_WAIT`].
 const BUSY: &str = "раздаёт моды другим";
@@ -60,10 +60,16 @@ pub enum State {
 static STATE: Mutex<State> = Mutex::new(State::Off);
 /// Папка игры и папка модов клиента.
 static WHERE: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
-/// Адрес сервера модов.
-static ADDR: Mutex<Option<String>> = Mutex::new(None);
+struct Remote {
+    addr: Option<String>,
+    request: u64,
+}
+static REMOTE: Mutex<Remote> = Mutex::new(Remote {
+    addr: None,
+    request: 0,
+});
 /// Что есть у сервера.
-static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+static OFFER: Mutex<Option<Arc<Offer>>> = Mutex::new(None);
 
 /// Моды сервера для окна «Модификации»: набор, размеры, описания.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,6 +90,11 @@ impl Offer {
 }
 
 pub fn offer() -> Option<Offer> {
+    offer_snapshot().as_deref().cloned()
+}
+
+/// Экран модов сравнивает снимок на каждом кадре без копирования описаний.
+pub fn offer_snapshot() -> Option<Arc<Offer>> {
     OFFER.lock().ok().and_then(|g| g.clone())
 }
 /// Набор, применённый из папки модов (`None` — папка не в ходу: моды установки и свой выбор окна «Моды»).
@@ -198,11 +209,30 @@ pub fn start(game: &Path, cache: &Path, addr: String) {
 }
 
 pub fn follow(server: Option<String>, retry: bool) -> bool {
-    let (Some(addr), Some((game, cache))) = (server, WHERE.lock().ok().and_then(|w| w.clone()))
-    else {
+    let Some(addr) = server.filter(|s| !s.trim().is_empty()) else {
+        if let Ok(mut remote) = REMOTE.lock()
+            && remote.addr.take().is_some()
+        {
+            remote.request = remote.request.wrapping_add(1);
+            if let Ok(mut offer) = OFFER.lock() {
+                *offer = None;
+            }
+            // Уже начатая запись файлов завершается сама. Не пускаем вторую загрузку параллельно.
+            if let Ok(mut state) = STATE.lock()
+                && let Ok(mut going) = GOING.lock()
+            {
+                *going = None;
+                if !matches!(*state, State::Busy { .. }) {
+                    *state = State::Off;
+                }
+            }
+        }
         return false;
     };
-    let same = ADDR.lock().is_ok_and(|a| a.as_ref() == Some(&addr));
+    let Some((game, cache)) = WHERE.lock().ok().and_then(|w| w.clone()) else {
+        return false;
+    };
+    let same = REMOTE.lock().is_ok_and(|r| r.addr.as_ref() == Some(&addr));
     if !verify_again(&state(), same, retry) {
         return false;
     }
@@ -225,27 +255,32 @@ fn verify_again(s: &State, same: bool, retry: bool) -> bool {
 }
 
 fn verify(cache: &Path, addr: String) {
-    if let Ok(mut a) = ADDR.lock() {
-        // О модах судили по списку прежнего сервера.
-        if a.as_ref() != Some(&addr)
-            && let Ok(mut o) = OFFER.lock()
-        {
-            *o = None;
-        }
-        *a = Some(addr.clone());
-    }
-    set_state(State::Checking);
+    let Some(request) = begin_check(&addr) else {
+        return;
+    };
     let cache = cache.to_path_buf();
     std::thread::spawn(move || {
         let r = check(&addr, &cache);
-        // Пока ждали ответа, сервер в настройках сменили — этот уже ни при чём.
-        if ADDR.lock().is_ok_and(|a| a.as_ref() == Some(&addr)) {
-            verified(&cache, r);
-        }
+        complete_check(request, &cache, r);
     });
 }
 
-fn verified(cache: &Path, r: Result<Offer, String>) {
+fn begin_check(addr: &str) -> Option<u64> {
+    let mut remote = REMOTE.lock().ok()?;
+    if remote.addr.as_deref() != Some(addr) {
+        *OFFER.lock().ok()? = None;
+    }
+    remote.addr = Some(addr.to_owned());
+    remote.request = remote.request.wrapping_add(1);
+    set_state(State::Checking);
+    Some(remote.request)
+}
+
+fn complete_check(request: u64, cache: &Path, r: Result<Offer, String>) {
+    let Ok(remote) = REMOTE.lock() else { return };
+    if remote.request != request || remote.addr.is_none() {
+        return;
+    }
     match r {
         Ok(o) => {
             let need = o.need();
@@ -262,7 +297,7 @@ fn verified(cache: &Path, r: Result<Offer, String>) {
             );
             let mods = o.mods.clone();
             if let Ok(mut g) = OFFER.lock() {
-                *g = Some(o);
+                *g = Some(Arc::new(o));
             }
             if need > 0 {
                 set_state(State::Offered { need });
@@ -294,7 +329,38 @@ pub fn have(game: &Path, mods: &[String]) -> Have {
     have_of(&mv_data::install::mods_dir(game), offer().as_ref(), mods)
 }
 
+// Незавершённый файл в пустой папке не превращает исчезнувший из выдачи
+// мод в собственную установку игрока. Старые части рядом с целым модом допустимы.
+fn only_download_parts(dir: &Path) -> bool {
+    let mut todo = vec![dir.to_owned()];
+    let mut part = false;
+    while let Some(path) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                todo.push(entry.path());
+            } else if kind.is_file() {
+                if !entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mvpart"))
+                {
+                    return false;
+                }
+                part = true;
+            }
+        }
+    }
+    part
+}
+
 fn have_of(dir: &Path, offer: Option<&Offer>, mods: &[String]) -> Have {
+    let lang_file = crate::screens::mods::language_file();
     let mut need = 0;
     let mut lacks = vec![];
     for m in mods {
@@ -305,10 +371,11 @@ fn have_of(dir: &Path, offer: Option<&Offer>, mods: &[String]) -> Have {
                 .map(|(_, s)| s.1)
         });
         match left {
-            Some(n) => need += n,
-            None if crate::screens::mods::mod_dir(dir, m).is_some_and(|d| d.is_dir())
-                && crate::screens::mods::lacks_package(dir, m).is_none() => {}
-            None => lacks.push(m.rsplit(['\\', '/']).next().unwrap_or(m).to_string()),
+            Some(n) if n > 0 => need += n,
+            _ if crate::screens::mods::mod_dir(dir, m)
+                .is_some_and(|d| d.is_dir() && (left.is_some() || !only_download_parts(&d)))
+                && crate::screens::mods::lacks_package(dir, m, lang_file.as_deref()).is_none() => {}
+            _ => lacks.push(m.rsplit(['\\', '/']).next().unwrap_or(m).to_string()),
         }
     }
     match (lacks.is_empty(), need) {
@@ -326,19 +393,20 @@ pub fn own_now() {
     PARTY.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn use_set(mods: &[String]) {
+pub fn use_set(mods: &[String]) -> Result<(), String> {
     // Сам ничего не выбирал — у него последний скачанный набор ([`library`]), а им стал бы набор партии: записать тот,
     // что был до неё.
     if active() && crate::screens::mods::own_line().is_none() {
         let mine = mv_data::install::current_choice().unwrap_or_default();
-        crate::screens::mods::save_choice(&mine);
+        crate::screens::mods::save_choice(&mine)?;
     }
-    crate::screens::mods::save_party(mods);
+    crate::screens::mods::save_party(mods)?;
     PARTY.store(true, std::sync::atomic::Ordering::Relaxed);
     match WHERE.lock().ok().and_then(|w| w.clone()) {
         Some((game, cache)) if active() => apply(&game, &cache, mods.to_vec()),
         _ => mv_data::install::set_mods(Some(mods.to_vec())),
     }
+    Ok(())
 }
 
 /// Партия кончилась или вход в неё отменён: снова свой выбор игрока. `true` — набор сменился, данные открыть заново.
@@ -363,25 +431,29 @@ pub fn own_set() -> bool {
 
 /// Сохранение `path` — партии, ради которой игрок уже включал её набор, и моды на диске: набор включается
 /// на время партии без вопроса.
-pub fn use_saved(path: &Path) -> bool {
+pub fn use_saved(path: &Path) -> Result<bool, String> {
+    let Some(want) = saved_choice(path) else {
+        return Ok(false);
+    };
+    eprintln!("моды: набор партии из сохранения — {}", show(&want));
+    use_set(&want)?;
+    Ok(true)
+}
+
+/// Проверка до выбора пилота не должна менять действующий набор.
+pub fn saved_choice(path: &Path) -> Option<Vec<String>> {
     let sorted = |set: &[String]| {
         let mut set: Vec<String> = set.iter().map(|m| key(m)).collect();
         set.sort();
         set
     };
-    let (Some(want), Some(party)) = (
-        mv_server::savegame::mods_of(path),
-        crate::screens::mods::party_line(),
-    ) else {
-        return false;
-    };
+    let want = mv_server::savegame::mods_of(path)?;
+    let party = crate::screens::mods::party_line()?;
     let game = WHERE.lock().ok().and_then(|w| w.clone()).map(|w| w.0);
     if sorted(&want) != sorted(&party) || game.is_none_or(|g| have(&g, &want) != Have::Ready) {
-        return false;
+        return None;
     }
-    eprintln!("моды: набор партии из сохранения — {}", show(&want));
-    use_set(&want);
-    true
+    Some(want)
 }
 
 /// «Скачать всё» окна «Модификации»: докачка недостающего в фоне. `false` — нечего или уже идёт.
@@ -442,15 +514,19 @@ pub fn download_set(mods: Vec<String>, room: (String, u32)) -> bool {
 }
 
 fn start_download(set: Option<(Vec<String>, (String, u32))>) -> bool {
+    let Ok(remote) = REMOTE.lock() else {
+        return false;
+    };
     if !matches!(state(), State::Offered { .. } | State::Failed(_)) {
         return false;
     }
     let (Some((_, cache)), Some(addr)) = (
         WHERE.lock().ok().and_then(|w| w.clone()),
-        ADDR.lock().ok().and_then(|a| a.clone()),
+        remote.addr.clone(),
     ) else {
         return false;
     };
+    let request = remote.request;
     let only = set.as_ref().map(|(mods, _)| mods.clone());
     if let Ok(mut g) = GOING.lock() {
         *g = set.map(|(mods, room)| Going {
@@ -462,16 +538,32 @@ fn start_download(set: Option<(Vec<String>, (String, u32))>) -> bool {
     QUEUED.store(false, std::sync::atomic::Ordering::Relaxed);
     set_state(State::Busy { got: 0, total: 0 });
     std::thread::spawn(move || {
-        let r = run_set(&addr, &cache, only.as_deref(), &|got, total| {
-            set_state(State::Busy { got, total })
-        });
+        let mut current = offer();
+        let r = run_set(
+            &addr,
+            &cache,
+            only.as_deref(),
+            &mut current,
+            &|got, total| set_state(State::Busy { got, total }),
+            Some(request),
+        );
+        let Ok(remote) = REMOTE.lock() else { return };
+        if remote.request != request {
+            QUEUED.store(false, std::sync::atomic::Ordering::Relaxed);
+            if remote.addr.is_none() {
+                set_state(State::Off);
+            }
+            return;
+        }
         if let Ok((mods, ..)) = &r
-            && let Ok(mut g) = OFFER.lock()
-            && let Some(o) = g.as_mut()
+            && let Some(o) = current.as_mut()
         {
             (o.size.iter_mut())
                 .filter(|(k, _)| mods.iter().any(|m| key(m) == key(k)))
                 .for_each(|(_, s)| s.1 = 0);
+        }
+        if let Ok(mut published) = OFFER.lock() {
+            *published = current.map(Arc::new);
         }
         finish(r);
     });
@@ -533,43 +625,36 @@ fn finish(r: Result<(Vec<String>, usize, bool), String>) {
 
 /// [`take_fresh`] для меню без открытых окон: набор партии, скачанный без её лобби, сам не включается — его включит вход
 /// в партию.
-pub fn take_idle() -> bool {
+pub fn take_idle() -> Result<bool, String> {
     if matches!(state(), State::Ready { fresh: true, .. }) && fetching().is_some() {
         shelve();
-        return false;
+        return Ok(false);
     }
     take_fresh()
 }
 
 /// Скачанный набор ещё не применён: применить (папка модов и набор процесса) — владелец меню перезапускает его.
-pub fn take_fresh() -> bool {
-    let mods = {
-        let Ok(mut g) = STATE.lock() else {
-            return false;
-        };
-        match &mut *g {
-            State::Ready { mods, fresh } if *fresh => {
-                *fresh = false;
-                mods.clone()
-            }
-            _ => return false,
-        }
+pub fn take_fresh() -> Result<bool, String> {
+    let State::Ready { mods, fresh: true } = state() else {
+        return Ok(false);
     };
     let Some((game, cache)) = WHERE.lock().ok().and_then(|w| w.clone()) else {
-        return false;
+        return Ok(false);
     };
-    // Скачан только набор партии — остальное по-прежнему можно скачать.
-    set_state(rest(mods.clone(), offer().map_or(0, |o| o.need())));
-    let party = GOING.lock().is_ok_and(|mut g| g.take().is_some());
+    let party = GOING.lock().is_ok_and(|g| g.is_some());
+    // До успешной записи сохраняем текущий выбор и готовый набор для повтора.
     if party {
-        use_set(&mods);
-        return true;
+        use_set(&mods)?;
+    } else {
+        crate::screens::mods::save_choice(&mods)?;
+        own_now();
+        apply(&game, &cache, mods.clone());
     }
-    // Скачанное «Скачать всё» включается и остаётся выбором игрока (лишнее он выключит в окне).
-    crate::screens::mods::save_choice(&mods);
-    own_now();
-    apply(&game, &cache, mods);
-    true
+    if let Ok(mut going) = GOING.lock() {
+        *going = None;
+    }
+    set_state(rest(mods, offer().map_or(0, |o| o.need())));
+    Ok(true)
 }
 
 /// Игрок сам выбрал набор в окне «Модификации»: скачанное его не заменит — и то, что ещё качается: новые моды лягут на диск, а включит их он сам.
@@ -755,9 +840,7 @@ fn saved_set(cache: &Path) -> Option<Vec<String>> {
             .then(|| v.to_string())
     })?;
     let set = mv_data::install::split_mods(&line);
-    set.iter()
-        .all(|m| mv_proto::mod_path_parts(m).is_some_and(|p| local(cache, &p).is_dir()))
-        .then_some(set)
+    (have_of(cache, None, &set) == Have::Ready).then_some(set)
 }
 
 /// `ModCFG.txt` папки модов — UTF-16LE с меткой (как карточки модов).
@@ -923,23 +1006,54 @@ impl Index {
 /// Ход докачки: байт докачано, из скольких.
 pub type Report<'a> = &'a dyn Fn(u64, u64);
 
+// Отключение сервера не прерывает запись начатого файла, но отменяет очередь
+// и дальнейшие запросы к прежнему адресу, даже если его вернули в настройках.
+fn still_wanted(request: Option<u64>) -> Result<(), String> {
+    if request.is_some_and(|id| {
+        !REMOTE
+            .lock()
+            .is_ok_and(|r| r.addr.is_some() && r.request == id)
+    }) {
+        Err("Загрузка отменена при смене сервера".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// То же, но только моды набора `only` (`None` — всё, что раздаёт сервер): он же в итоге.
 fn run_set(
     addr: &str,
     cache: &Path,
     only: Option<&[String]>,
+    current: &mut Option<Offer>,
     report: Report,
+    request: Option<u64>,
 ) -> Result<(Vec<String>, usize, bool), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
+        still_wanted(request)?;
         let list = fetch_list(addr).await?;
+        still_wanted(request)?;
         check_list(&list)?;
         std::fs::create_dir_all(cache)
             .map_err(|e| format!("папка модов {}: {e}", cache.display()))?;
         let mut index = Index::load(cache);
+        if let Some(set) = only {
+            // В партии бывают и свои моды, которых сервер никогда не раздавал. Их достаточно на диске.
+            for m in set {
+                if list.mods.iter().any(|name| key(name) == key(m)) {
+                    continue;
+                }
+                let one = std::slice::from_ref(m);
+                if have_of(cache, current.as_ref(), one) != Have::Ready {
+                    *current = Some(inventory(cache, &list, &mut index).0);
+                    return Err(format!("мод партии «{m}» больше не раздаётся сервером"));
+                }
+            }
+        }
         let need: Vec<HubModFile> = list
             .files
             .iter()
@@ -957,18 +1071,24 @@ fn run_set(
                 list.files.len()
             );
         }
-        let (mut done, mut base, mut fails) = (0usize, 0u64, 0u32);
+        let (mut done, mut base, mut fails, mut high) = (0usize, 0u64, 0u32, 0u64);
         while done < need.len() {
+            still_wanted(request)?;
             let left = request_part(&need[done..]);
             let came = |got, total| {
                 QUEUED.store(false, std::sync::atomic::Ordering::Relaxed);
                 report(got, total)
             };
-            let (n, bytes, fresh, err) =
-                download(addr, cache, left, &mut index, (base, total), &came).await;
+            let (n, bytes, err) =
+                download(addr, cache, left, &mut index, (base, total), &came, request).await?;
+            if n > 0 {
+                high = 0;
+                fails = 0;
+            }
             done += n;
             base += bytes;
             let _ = index.save(cache);
+            still_wanted(request)?;
             let Some(e) = err else {
                 continue;
             };
@@ -980,12 +1100,13 @@ fn run_set(
                 tokio::time::sleep(BUSY_WAIT).await;
                 continue;
             }
-            // Пришло хоть что-то — докачка идёт. Испорченный файл качается с начала, и без конца он крутиться не должен.
-            fails = if fresh && !e.contains(SPOILED) {
-                1
-            } else {
-                fails + 1
-            };
+            // Повтор одного и того же куска не продвигает докачку.
+            let saved = got_before(cache, &need[done]);
+            if saved > high {
+                fails = 0;
+                high = saved;
+            }
+            fails += 1;
             if fails >= TRIES {
                 return Err(e);
             }
@@ -993,8 +1114,18 @@ fn run_set(
             tokio::time::sleep(Duration::from_secs(RETRY)).await;
         }
         index.save(cache).map_err(|e| format!("опись модов: {e}"))?;
+        still_wanted(request)?;
         let set = match only {
-            Some(o) => o.to_vec(),
+            Some(o) => {
+                if let Have::Lacks(missing) = have_of(cache, None, o) {
+                    *current = Some(inventory(cache, &list, &mut index).0);
+                    return Err(format!(
+                        "не хватает файлов модов партии: {}",
+                        show(&missing)
+                    ));
+                }
+                o.to_vec()
+            }
             None => {
                 save_set(cache, &list.mods).map_err(|e| format!("набор модов: {e}"))?;
                 list.mods
@@ -1009,6 +1140,46 @@ fn mod_of<'a>(path: &str, mods: &'a [String]) -> Option<&'a String> {
     mods.iter().find(|m| k.starts_with(&format!("{}/", key(m))))
 }
 
+/// Сверить опись с диском. Карточки, которых на диске нет, можно запросить отдельно.
+fn inventory(
+    cache: &Path,
+    list: &HubModList,
+    index: &mut Index,
+) -> (Offer, Vec<(String, HubModFile)>) {
+    let mut o = Offer {
+        mods: list.mods.clone(),
+        ..Offer::default()
+    };
+    for m in &list.mods {
+        o.size.insert(m.clone(), (0, 0));
+    }
+    let mut cards = vec![];
+    for f in &list.files {
+        let Some(m) = mod_of(&f.path, &list.mods) else {
+            continue;
+        };
+        let ok = index.verify(cache, f);
+        let e = o.size.entry(m.clone()).or_default();
+        e.0 += f.size;
+        if !ok {
+            e.1 += f.size;
+        }
+        if key(&f.path) == format!("{}/moduleinfo.txt", key(m)) {
+            let own = ok
+                .then(|| file_path(cache, &f.path))
+                .flatten()
+                .and_then(|p| std::fs::read(p).ok());
+            match own {
+                Some(d) => {
+                    o.info.insert(m.clone(), mv_data::modinfo::read_text(&d));
+                }
+                None => cards.push((m.clone(), f.clone())),
+            }
+        }
+    }
+    (o, cards)
+}
+
 pub fn check(addr: &str, cache: &Path) -> Result<Offer, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1018,37 +1189,7 @@ pub fn check(addr: &str, cache: &Path) -> Result<Offer, String> {
         let list = fetch_list(addr).await?;
         check_list(&list)?;
         let mut index = Index::load(cache);
-        let mut o = Offer {
-            mods: list.mods.clone(),
-            ..Offer::default()
-        };
-        for m in &list.mods {
-            o.size.insert(m.clone(), (0, 0));
-        }
-        let mut cards = vec![];
-        for f in &list.files {
-            let Some(m) = mod_of(&f.path, &list.mods) else {
-                continue;
-            };
-            let ok = index.verify(cache, f);
-            let e = o.size.entry(m.clone()).or_default();
-            e.0 += f.size;
-            if !ok {
-                e.1 += f.size;
-            }
-            if key(&f.path) == format!("{}/moduleinfo.txt", key(m)) {
-                let own = ok
-                    .then(|| file_path(cache, &f.path))
-                    .flatten()
-                    .and_then(|p| std::fs::read(p).ok());
-                match own {
-                    Some(d) => {
-                        o.info.insert(m.clone(), mv_data::modinfo::read_text(&d));
-                    }
-                    None => cards.push((m.clone(), f.clone())),
-                }
-            }
-        }
+        let (mut o, cards) = inventory(cache, &list, &mut index);
         if cache.is_dir() {
             let _ = index.save(cache);
         }
@@ -1158,8 +1299,7 @@ async fn fetch_list(addr: &str) -> Result<HubModList, String> {
     }
 }
 
-/// Одна раздача файлов `files` по порядку, начатых — с места обрыва: (докачано файлов, их байт, пришло ли хоть что-то,
-/// ошибка, если раздача оборвалась).
+/// Раздача с места обрыва: докачанные файлы, их размер и причина обрыва. Ошибка установки завершает загрузку.
 async fn download(
     addr: &str,
     cache: &Path,
@@ -1167,10 +1307,11 @@ async fn download(
     index: &mut Index,
     (base, total): (u64, u64),
     report: Report<'_>,
-) -> (usize, u64, bool, Option<String>) {
+    request: Option<u64>,
+) -> Result<(usize, u64, Option<String>), String> {
     let mut s = match connect(addr).await {
         Ok(s) => s,
-        Err(e) => return (0, 0, false, Some(e)),
+        Err(e) => return Ok((0, 0, Some(e))),
     };
     let from: Vec<u64> = files.iter().map(|f| got_before(cache, f)).collect();
     let ask = files.iter().map(|f| f.path.clone()).zip(from.clone());
@@ -1183,37 +1324,33 @@ async fn download(
     )
     .await
     {
-        return (0, 0, false, Some(e.to_string()));
+        return Ok((0, 0, Some(e.to_string())));
     }
     let (mut n, mut bytes) = (0usize, 0u64);
-    let fresh = std::cell::Cell::new(false);
     for (i, (f, from)) in files.iter().zip(from).enumerate() {
-        let at = |got: u64| {
-            fresh.set(fresh.get() || got > from);
-            report(base + bytes + got, total);
-        };
-        match receive(&mut s, cache, (i as u32, f, from), &at).await {
-            Ok(md) => {
-                if let Some(md) = md {
-                    index.put(f, &md);
-                }
-                n += 1;
-                bytes += f.size;
-            }
-            Err(e) => return (n, bytes, fresh.get(), Some(e)),
+        if let Err(e) = still_wanted(request) {
+            return Ok((n, bytes, Some(e)));
         }
+        let at = |got| report(base + bytes + got, total);
+        let (part, dst) = match receive(&mut s, cache, (i as u32, f, from), &at).await {
+            Ok(paths) => paths,
+            Err(e) => return Ok((n, bytes, Some(e))),
+        };
+        if let Some(md) = install_part(cache, f, &part, &dst)? {
+            index.put(f, &md);
+        }
+        n += 1;
+        bytes += f.size;
     }
-    (n, bytes, fresh.get(), None)
+    Ok((n, bytes, None))
 }
 
-/// Файл `f` (номер `i` в раздаче) с байта `from` — во временный `*.mvpart` со sha256, затем на место; старый файл занят
-/// (отображён загруженными данными) — замена отложена до следующего запуска (`None`). `at` — сколько байт файла есть.
 async fn receive(
     s: &mut tokio::net::TcpStream,
     cache: &Path,
     (i, f, from): (u32, &HubModFile, u64),
     at: &dyn Fn(u64),
-) -> Result<Option<std::fs::Metadata>, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     let dst = file_path(cache, &f.path).ok_or_else(|| format!("негодный путь «{}»", f.path))?;
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1267,11 +1404,20 @@ async fn receive(
         let _ = std::fs::remove_file(&part);
         return Err(format!("файл мода «{}» {SPOILED}", f.path));
     }
-    drop_old_parts(&dst, &part);
-    if let Err(e) = std::fs::rename(&part, &dst) {
+    Ok((part, dst))
+}
+
+/// Занятый пакет Windows заменится при следующем запуске. Остальные ошибки — сразу игроку.
+fn install_part(
+    cache: &Path,
+    f: &HubModFile,
+    part: &Path,
+    dst: &Path,
+) -> Result<Option<std::fs::Metadata>, String> {
+    drop_old_parts(dst, part);
+    if let Err(e) = std::fs::rename(part, dst) {
         if !dst.is_file() {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("{}: {e}", dst.display()));
+            return Err(format!("не удалось установить {}: {e}", dst.display()));
         }
         pending_add(cache, f).map_err(|e| format!("{PENDING}: {e}"))?;
         eprintln!(
@@ -1280,5 +1426,5 @@ async fn receive(
         );
         return Ok(None);
     }
-    std::fs::metadata(&dst).map(Some).map_err(|e| e.to_string())
+    std::fs::metadata(dst).map(Some).map_err(|e| e.to_string())
 }

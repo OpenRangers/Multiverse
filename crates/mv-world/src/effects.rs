@@ -185,6 +185,7 @@ impl World {
         decay_with_artifacts(cfg, s, droid_ok, hull, droid);
     }
 
+    /// Спад у кораблей звезды, не прошедших решений; у игроков он в их сутках ([`World::player_day`]).
     pub(crate) fn other_ship_effects(
         &mut self,
         star: StarId,
@@ -194,6 +195,7 @@ impl World {
             .ships
             .in_star(star)
             .filter(|s| !s.ai.effects.is_empty() && !handled.contains(&s.id))
+            .filter(|s| !self.has_player_day(s.id))
             .map(|s| {
                 let mut ship = s.clone();
                 self.decay_ship_effects(&mut ship);

@@ -28,7 +28,7 @@ impl crate::model::World {
     pub fn planet_relation_to(&self, planet: PlanetId, ship: ShipId) -> Option<i32> {
         let p = self.planets.get(&planet)?;
         let s = self.ships.get(&ship)?;
-        Some(planet_relation(&View::new(self), p, s))
+        Some(planet_relation_any(&View::new(self), p, s))
     }
 
     /// Отношения всех обитаемых планет к кораблю `ship` (0…100) одним видом мира — для карты галактики сервера:
@@ -41,9 +41,16 @@ impl crate::model::World {
         self.planets
             .values()
             .filter(|p| p.has_market())
-            .map(|p| (p.id, planet_relation(&v, p, s)))
+            .map(|p| (p.id, planet_relation_any(&v, p, s)))
             .collect()
     }
+}
+
+fn faction_relation(w: &World, st: &Star, s: &Ship) -> i32 {
+    let own = !s.human
+        && s.player.is_none()
+        && w.script_state_text(s.id) == Some(st.ai.faction_name.as_str());
+    if own { 100 } else { 0 }
 }
 
 /// Видимое отношение планеты к рейнджеру, первое сработавшее: игрок с пиратским званием 7 в созвездии 20 у пиратской планеты,
@@ -68,8 +75,7 @@ pub(crate) fn planet_relation(v: &View, p: &Planet, s: &Ship) -> i32 {
         return 100;
     }
     if let Some(st) = star.filter(|st| st.ai.faction) {
-        let own = !player && v.w.script_state_text(s.id) == Some(st.ai.faction_name.as_str());
-        return if own { 100 } else { 0 };
+        return faction_relation(v.w, st, s);
     }
     if p.owner == OWNER_DOMINATORS {
         return 0;
@@ -91,8 +97,8 @@ pub(crate) fn planet_relation(v: &View, p: &Planet, s: &Ship) -> i32 {
         return rates.neutral;
     }
     v.ranger_index(s.id)
-        .and_then(|i| src.ai.relations.get(i))
-        .map_or(rates.neutral, |r| i32::from(*r))
+        .and_then(|i| v.planet_attitude(src, i))
+        .map_or(rates.neutral, i32::from)
 }
 
 /// Положение входит в маску положений стороны звезды `FactionStandingMasks`:
@@ -139,8 +145,8 @@ pub(crate) fn planet_relation_any(v: &View, p: &Planet, s: &Ship) -> i32 {
         return 100;
     }
     let star = v.w.stars.get(&p.star);
-    if star.is_some_and(|st| st.ai.faction) {
-        return 0;
+    if let Some(st) = star.filter(|st| st.ai.faction) {
+        return faction_relation(v.w, st, s);
     }
     if p.owner == OWNER_DOMINATORS {
         return if s.look.label == LABEL_DOMINATOR {
@@ -766,11 +772,9 @@ fn blazer_in<'a>(v: &'a View, st: StarId) -> Option<&'a Ship> {
 /// рейнджеру не враждебным, союзников ≤ 20, рейнджеров ≤ 9.
 fn waypoint_ok(v: &View, s: &Ship, st: StarId, best: f64) -> bool {
     let rates = &v.w.rules.balance.ranger;
-    let i = v.ranger_index(s.id);
     let planet = v.planets_of(st).into_iter().any(|p| {
         (coalition(p.owner) || p.owner == OWNER_PIRATES)
-            && i.and_then(|i| p.ai.relations.get(i))
-                .is_none_or(|r| *r >= rates.route_relation)
+            && planet_relation(v, p, s) >= i32::from(rates.route_relation)
     });
     if !planet {
         return false;
@@ -1100,7 +1104,7 @@ pub(super) fn quit_landed(v: &View, s: &Ship, rng: &mut ShipRng, tree: &mut Tree
 }
 
 /// Объект-цель приказа: корабль (0), планета (1), звезда (2), дыра (3); у «нет» и «полёта» — нет.
-fn order_object(o: &Order) -> Option<(u8, u32)> {
+pub(crate) fn order_object(o: &Order) -> Option<(u8, u32)> {
     match o.kind {
         OrderKind::Follow => Some((0, o.obj)),
         OrderKind::Land if o.obj & OBJ_SHIP_BIT != 0 => Some((0, o.obj & !OBJ_SHIP_BIT)),

@@ -44,6 +44,7 @@ pub enum Kind {
 }
 
 /// Файл, который ждут: куда, размер, sha256, что это.
+#[derive(Clone)]
 pub(super) struct Want {
     pub local: PathBuf,
     pub bytes: i64,
@@ -85,8 +86,10 @@ pub struct ModLib {
     rx_mods: Vec<ModEntry>,
     goals: Vec<Goal>,
     pub(super) want: BTreeMap<String, Want>,
+    /// Ответы на заменённые запросы могут прийти уже после обновления каталога.
+    obsolete: BTreeSet<(String, String)>,
     rx: Option<Rx>,
-    ours: Option<BTreeSet<String>>,
+    ours: Option<BTreeMap<String, String>>,
     pub(super) shown_mb: i64,
     /// Строки серверу или хозяину (`LIBMODLS`, `LIBGET`), вести и конец загрузок — забирает лобби.
     pub out: Vec<String>,
@@ -181,7 +184,36 @@ fn line_sha(t: &[&str]) -> String {
 fn list_line_ok(t: &[String], wire: &str) -> bool {
     t.len() >= 5
         && t[1] == wire
-        && ((t[0] == "LIBMODF" && t.len() == 5) || (t[0] == "LIBMODP" && t.len() == 6))
+        && mod_local(Path::new(""), &t[2], &format!("Mods/{wire}/")).is_some()
+        && ((t[0] == "LIBMODF"
+            && t.len() == 5
+            && t[3]
+                .parse::<i64>()
+                .is_ok_and(|b| (1..=FILE_MAX).contains(&b)))
+            || (t[0] == "LIBMODP" && t.len() == 6 && !t[3].is_empty()))
+        && t.last()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn list_valid(header: &[&str], files: &[Vec<String>]) -> bool {
+    let mut seen = BTreeSet::new();
+    if header.len() < 10
+        || header[0] != "LIBMOD"
+        || !modrules::name_safe(header[1])
+        || files.is_empty()
+        || files.len() > modrules::MAX_FILES
+        || header[4].parse::<usize>().ok() != Some(files.len())
+        || !files
+            .iter()
+            .all(|t| list_line_ok(t, header[1]) && seen.insert(t[2].to_ascii_lowercase()))
+    {
+        return false;
+    }
+    if header.get(10).is_none_or(|s| s.is_empty()) {
+        return true;
+    }
+    let lines: Vec<_> = files.iter().map(|t| t.join("|")).collect();
+    modrules::list_sha(&lines) == line_sha(header)
 }
 
 fn list_dir(root: &Path) -> PathBuf {
@@ -197,9 +229,9 @@ fn load_mark(root: &Path, name: &str) -> PathBuf {
     list_path(root, name).with_extension("load")
 }
 
-fn mark_put(root: &Path, name: &str) {
-    let _ = std::fs::create_dir_all(list_dir(root));
-    let _ = std::fs::write(load_mark(root, name), b"");
+fn mark_put(root: &Path, name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(list_dir(root))?;
+    std::fs::write(load_mark(root, name), b"")
 }
 
 fn mark_off(root: &Path, name: &str) {
@@ -255,7 +287,6 @@ pub fn list_kept(root: &Path, name: &str) -> Option<ModList> {
     if k.sha.is_empty() || all.len() - 1 > modrules::MAX_FILES {
         return None;
     }
-    let mut lines = vec![];
     for l in &all[1..] {
         let t: Vec<String> = l.split('|').map(str::to_string).collect();
         if !list_line_ok(&t, h[1]) {
@@ -264,33 +295,18 @@ pub fn list_kept(root: &Path, name: &str) -> Option<ModList> {
         if t[0] == "LIBMODF" {
             k.bytes += t[3].parse::<i64>().unwrap_or(0);
         }
-        lines.push(l.to_string());
         k.files.push(t);
     }
-    (modrules::list_sha(&lines) == k.sha).then_some(k)
+    list_valid(&h, &k.files).then_some(k)
 }
 
 /// Сохранить список, который дала библиотека, если он тот, что назвал `LIBMOD` (`ModListKeep`).
 pub fn list_keep(root: &Path, lib_line: &str, files: &[Vec<String>]) -> bool {
     let h: Vec<&str> = lib_line.split('|').collect();
-    let sha = line_sha(&h);
-    if sha.is_empty()
-        || h.len() < 2
-        || !modrules::name_safe(h[1])
-        || files.len() > modrules::MAX_FILES
-    {
+    if line_sha(&h).is_empty() || !list_valid(&h, files) {
         return false;
     }
-    let mut lines = vec![];
-    for t in files {
-        if !list_line_ok(t, h[1]) {
-            return false;
-        }
-        lines.push(t.join("|"));
-    }
-    if modrules::list_sha(&lines) != sha {
-        return false;
-    }
+    let lines: Vec<_> = files.iter().map(|t| t.join("|")).collect();
     let p = list_path(root, &modrules::local(h[1]));
     let part = p.with_extension("lst.part");
     std::fs::create_dir_all(list_dir(root)).is_ok()
@@ -331,32 +347,43 @@ impl ModLib {
         };
     }
 
-    pub(super) fn ours_has(&mut self, root: &Path, path: &str) -> bool {
-        let ours = self.ours.get_or_insert_with(|| {
+    fn installed(&mut self, root: &Path) -> &mut BTreeMap<String, String> {
+        self.ours.get_or_insert_with(|| {
             std::fs::read_to_string(root.join("FightsLab").join("cloud.txt"))
                 .unwrap_or_default()
                 .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| l.split('|').next().unwrap_or("").to_ascii_lowercase())
+                .filter_map(|line| line.split_once('|'))
+                .map(|(path, sha)| (path.to_ascii_lowercase(), sha.to_string()))
                 .collect()
-        });
-        ours.contains(&path.to_ascii_lowercase())
+        })
+    }
+
+    pub(super) fn ours_has(&mut self, root: &Path, path: &str, local: &Path) -> bool {
+        self.installed(root)
+            .get(&path.to_ascii_lowercase())
+            .is_some_and(|sha| std::fs::read(local).is_ok_and(|d| mapfile::sha256_hex(&d) == *sha))
     }
 
     fn ours_add(&mut self, root: &Path, path: &str, sha: &str) {
-        if self.ours_has(root, path) {
+        use std::io::Write;
+        let key = path.to_ascii_lowercase();
+        if self.installed(root).get(&key).is_some_and(|old| old == sha) {
             return;
         }
-        if let Some(o) = self.ours.as_mut() {
-            o.insert(path.to_ascii_lowercase());
-        }
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join("FightsLab").join("cloud.txt"))
-        {
-            let _ = write!(f, "{path}|{sha}\r\n");
+        let dir = root.join("FightsLab");
+        let saved = std::fs::create_dir_all(&dir)
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("cloud.txt"))
+            })
+            .and_then(|mut f| write!(f, "{path}|{sha}\r\n"));
+        if let Err(e) = saved {
+            self.notes
+                .push(format!("Не удалось запомнить версию {path}: {e}"));
+        } else {
+            self.installed(root).insert(key, sha.to_string());
         }
     }
 
@@ -449,11 +476,18 @@ impl ModLib {
             }
             "LIBMODEND" => {
                 let wire = t.get(1).copied().unwrap_or("").to_string();
-                if self.goal(&wire).is_some_and(|g| !g.listed) {
-                    self.listed_goal(mods, &wire);
+                if let Some(g) = self.goal(&wire).filter(|g| !g.listed) {
+                    if t.get(2)
+                        .is_some_and(|n| n.parse::<usize>().ok() != Some(g.files.len()))
+                    {
+                        g.failed = Some("Неполный список файлов мода".into());
+                        self.check(mods);
+                    } else {
+                        self.listed_goal(mods, &wire);
+                    }
                 }
             }
-            "LIBFILE" if t.len() >= 5 => self.file_begin(&root, t[1], t[2], t[3], t[4]),
+            "LIBFILE" if t.len() >= 5 => self.file_begin(mods, t[1], t[2], t[3], t[4]),
             "LIBCHUNK" if t.len() >= 4 => self.chunk(mods, t[1], t[2], t[3]),
             "LIBDONE" if t.len() >= 2 => self.file_end(mods, t[1]),
             "LIBNO" if t.len() >= 2 => {
@@ -527,11 +561,14 @@ impl ModLib {
         };
         self.goals[i].listed = true;
         let (name, lan) = (self.goals[i].name.clone(), self.goals[i].lan);
-        if !lan
-            && let Some(e) = mods.entry(&name)
-            && !e.lib_line.is_empty()
-        {
-            list_keep(&root, &e.lib_line, &self.goals[i].files);
+        if !lan {
+            let line = mods.entry(&name).map_or("", |e| e.lib_line.as_str());
+            if !list_valid(&line.split('|').collect::<Vec<_>>(), &self.goals[i].files) {
+                self.goals[i].failed = Some("Список файлов мода не совпадает с каталогом".into());
+                self.check(mods);
+                return;
+            }
+            list_keep(&root, line, &self.goals[i].files);
         }
         if self.goals[i].list_only {
             self.goals.remove(i);
@@ -561,7 +598,7 @@ impl ModLib {
                     if std::fs::read(&local).is_ok_and(|d| mapfile::sha256_hex(&d) == sha) {
                         continue;
                     }
-                    if !self.ours_has(&root, &path) {
+                    if !self.ours_has(&root, &path, &local) {
                         failed = Some(format!(
                             "у вас другая версия мода {name} ({path}), её этот клиент не трогает"
                         ));
@@ -575,7 +612,7 @@ impl ModLib {
                     if std::fs::read(&local).is_ok_and(|d| mapfile::sha256_hex(&d) == sha) {
                         continue;
                     }
-                    if !self.ours_has(&root, &path) {
+                    if !self.ours_has(&root, &path, &local) {
                         failed = Some(format!("у вас другая версия мода {name} ({path})"));
                         break;
                     }
@@ -589,6 +626,7 @@ impl ModLib {
         let pkg = (!packed.is_empty())
             .then(|| mv_data::pkg::Pkg::open(root.join("DATA").join("robots.pkg")).ok())
             .flatten();
+        let mut marked = false;
         for (path, local, t, sha) in packed {
             let want = t[3]
                 .replace('\\', "/")
@@ -604,12 +642,18 @@ impl ModLib {
             let d = d.map(|d| if t[4] == "wrap" { pak_unwrap(d) } else { d });
             match d {
                 Some(d) if mapfile::sha256_hex(&d) == sha => {
-                    mark_put(&root, &name);
-                    let ok = local
-                        .parent()
-                        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
-                        && std::fs::write(&local, &d).is_ok();
-                    if !ok {
+                    if !marked {
+                        if let Err(e) = mark_put(&root, &name) {
+                            failed = Some(format!("Не удалось отметить загрузку мода {name}: {e}"));
+                            break;
+                        }
+                        marked = true;
+                    }
+                    if local.exists() && !self.ours_has(&root, &path, &local) {
+                        failed = Some(format!("у вас другая версия файла {path}"));
+                        break;
+                    }
+                    if super::kit::replace(&local, &d).is_err() {
                         failed = Some(format!("файл игры не записан: {}", local.display()));
                         break;
                     }
@@ -621,8 +665,12 @@ impl ModLib {
                 }
             }
         }
-        if failed.is_none() && !need.is_empty() {
-            mark_put(&root, &name);
+        if failed.is_none()
+            && !marked
+            && !need.is_empty()
+            && let Err(e) = mark_put(&root, &name)
+        {
+            failed = Some(format!("Не удалось отметить загрузку мода {name}: {e}"));
         }
         let g = &mut self.goals[i];
         g.failed = failed;
@@ -647,11 +695,27 @@ impl ModLib {
         self.check(mods);
     }
 
-    fn file_begin(&mut self, root: &Path, path: &str, bytes: &str, sha: &str, n: &str) {
-        let _ = root;
+    pub(super) fn replace_map_request(&mut self, path: &str, sha: &str) {
+        self.map_goals
+            .retain(|g| g.map.path != path || g.map.sha == sha);
+        if let Some(old) = self.want.get(path)
+            && old.kind == Kind::Map
+            && old.sha != sha
+        {
+            if self.rx.take_if(|r| r.path == path).is_none() {
+                self.obsolete.insert((path.into(), old.sha.clone()));
+            }
+            self.want.remove(path);
+        }
+    }
+
+    fn file_begin(&mut self, mods: &mut Mods, path: &str, bytes: &str, sha: &str, n: &str) {
         let Some(w) = self.want.get(path) else {
             return;
         };
+        if sha != w.sha && self.obsolete.remove(&(path.into(), sha.into())) {
+            return;
+        }
         let bytes: i64 = bytes.parse().unwrap_or(-1);
         let n: usize = n.parse().unwrap_or(0);
         let max = match w.kind {
@@ -666,8 +730,7 @@ impl ModLib {
             || bytes > max
             || n != (bytes as usize).div_ceil(CHUNK)
         {
-            self.rx = None;
-            self.pending_fail(path, "файл не тот, что в списке сервера");
+            self.fail(mods, path, "файл не тот, что в списке сервера");
             return;
         }
         self.rx = Some(Rx {
@@ -678,7 +741,7 @@ impl ModLib {
         });
     }
 
-    /// Отказ, разобранный позже в `check` (у `file_begin` нет каталога): файл снимается, мод — с причиной.
+    /// Файл снимается с ожидания, мод получает причину отказа.
     fn pending_fail(&mut self, path: &str, why: &str) {
         self.want.remove(path);
         for g in self.goals.iter_mut().filter(|g| g.need.contains(path)) {
@@ -759,7 +822,7 @@ impl ModLib {
         let Some(rx) = self.rx.take_if(|r| r.path == path) else {
             return;
         };
-        let Some(w) = self.want.get(path) else {
+        let Some(w) = self.want.get(path).cloned() else {
             return;
         };
         let ext = w.local.extension().map_or(String::new(), |e| {
@@ -771,16 +834,13 @@ impl ModLib {
             Some("sha256 не сходится".to_string())
         } else if let Some(p) = maplib::content_problem(w.kind, &ext, &rx.data) {
             Some(p.to_string())
+        } else if w.kind != Kind::Thumb && w.local.exists() && !self.ours_has(&root, path, &w.local)
+        {
+            Some(format!("у вас другая версия файла {path}"))
         } else {
-            let part = w.local.with_extension("part");
-            let ok = w
-                .local
-                .parent()
-                .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
-                && std::fs::write(&part, &rx.data).is_ok()
-                && (!w.local.exists() || std::fs::remove_file(&w.local).is_ok())
-                && std::fs::rename(&part, &w.local).is_ok();
-            (!ok).then(|| format!("не записан: {}", w.local.display()))
+            super::kit::replace(&w.local, &rx.data)
+                .err()
+                .map(|e| format!("не записан {}: {e}", w.local.display()))
         };
         if let Some(why) = why {
             self.fail(mods, path, &why);

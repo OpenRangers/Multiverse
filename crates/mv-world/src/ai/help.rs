@@ -363,6 +363,20 @@ pub fn ask(
     out
 }
 
+/// Союзник согласился, а просящий — корабль игрока, которого ведёт `ShipFreeFlight`: вместо абсолютного следования — «атака с преследованием» [`super::Patch::pursuit`], а приказ
+/// снимает вызвавший (`Some(true)`). Стоящему — ни того ни другого (`Some(false)`). `None` — корабль ИИ.
+pub(super) fn hero_joins(v: &View, s: &Ship, t: ShipId, patch: &mut super::Patch) -> Option<bool> {
+    // На время вызова метка игрока с корабля снята, игроков знает мир.
+    if !v.w.players.values().any(|p| p.ship == s.id) {
+        return None;
+    }
+    let moves = s.speed > 0.0;
+    if moves {
+        patch.pursuit = Some(t);
+    }
+    Some(moves)
+}
+
 /// Записать согласие в корабль: враг — цель, следование за ней «абсолютно». Возвращает выданный приказ.
 pub fn accept(x: &mut Ship, target: ShipId) -> Option<Order> {
     x.ai.enemy = target;

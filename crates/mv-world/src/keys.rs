@@ -31,7 +31,7 @@ const FORSAGE_WEAR: [(i64, i64); 8] = [
 /// Мест в комплектации: оборудование (5 орудий + 7 прочих) и артефакты; комплектаций.
 const CONF_EQ: usize = 12;
 const CONF_ART: usize = 32;
-const CONFIGS: usize = 10;
+pub(crate) const CONFIGS: usize = 10;
 /// Заметки игрока: байт в одной, сколько их и байт во всех.
 const NOTE_MAX: usize = 16 << 10;
 const NOTES: usize = 1000;
@@ -110,8 +110,8 @@ impl World {
     /// Износ двигателя от форсажа в начале движения звезды: у кораблей
     /// `ids` с признаком форсажа, годным надетым двигателем и местом форсажа. `W = мин + (N mod (макс − мин +
     /// 1))` по владельцу двигателя и номеру суток `N` (ГПСЧ не тянется), за `n` работающих артефактов «форсаж» —
-    /// `Round(W · kArtForsage^n)`; дальше общее правило износа: делить на `1 + 0,2 · техника` (навык > 0 и техника
-    /// предмета доступна), умножить на хрупкость владельца; ниже 0 — сломан. Первый
+    /// `Round(W · kArtForsage^n)`; дальше общее правило износа (сложность, здоровье,
+    /// техника, хрупкость предмета). Ниже 0 — сломан. Первый
     /// в списке надетый артефакт «форсаж» теряет 3 по тому же правилу, прочие целы.
     pub(crate) fn afterburner_wear(&mut self, ids: &[ShipId]) {
         let n = i64::from(self.day);
@@ -133,14 +133,6 @@ impl World {
             if !crate::shopdata::forsage_slot(self, s) {
                 continue;
             }
-            let tech = crate::ai::buy::skill_of(self, s, 2);
-            let k = |it: &GearItem| {
-                let mut f = self.item_fragility(it);
-                if tech > 0 && self.usable_by_tech(s, it) {
-                    f /= 1.0 + 0.2 * f64::from(tech);
-                }
-                f
-            };
             // Надетые артефакты «форсаж» (и свои артефакты мода с общим действием, `SharedEffect`).
             let al = &s.gear.artifacts;
             let arts: Vec<usize> = (0..al.len())
@@ -166,9 +158,16 @@ impl World {
                 }
                 w = w.round_ties_even();
             }
-            let mut loss = vec![(false, ei, eq[ei].id, w * k(&eq[ei]))];
+            let Some(d) = self.battle_wear_x(s, false, ei, w) else {
+                continue;
+            };
+            let mut loss = vec![(false, ei, eq[ei].id, d)];
             // Сам изнашивается только первый в списке, даже сломанный.
-            loss.extend((arts.first()).map(|&i| (true, i, al[i].id, ART_FORSAGE_WEAR * k(&al[i]))));
+            if let Some(&i) = arts.first()
+                && let Some(d) = self.battle_wear_x(s, true, i, ART_FORSAGE_WEAR)
+            {
+                loss.push((true, i, al[i].id, d));
+            }
             for (art, i, item, d) in loss {
                 // Событие скрипта `OnReduceEqForsage`; код мог убрать предмет.
                 let d = self
@@ -372,9 +371,10 @@ impl World {
 
     /// Записки цен: имя места и текст; `obj` — планета или станция с битом корабля, `None` — всё в радаре.
     fn prices_notes(&self, s: &Ship, obj: Option<u32>) -> Vec<(String, String)> {
-        let v = View::new(self);
-        let r = v.radar_range(s);
-        let near = |x: f64, y: f64| (x - s.x).hypot(y - s.y) <= r;
+        let r = self.radar_reach(s);
+        let near = |x: f64, y: f64| {
+            s.planet.is_none() && s.docked.is_none() && !s.hyper && (x - s.x).hypot(y - s.y) <= r
+        };
         let mut out: Vec<(String, String)> = Vec::new();
         let faction = self.stars.get(&s.star).is_some_and(|st| st.ai.faction);
         for p in self.planets.values().filter(|p| p.star == s.star) {
@@ -382,7 +382,7 @@ impl World {
             let (x, y) = p.pos_at(0.0);
             let pick = match obj {
                 None => near(x, y),
-                Some(o) => o == p.id && !faction,
+                Some(o) => o == p.id && (s.planet == Some(p.id) || (!faction && near(x, y))),
             };
             if owner_ok && pick && p.has_market() {
                 let title = self.lines("FormGS.PlanetInfo").replace(
@@ -406,7 +406,10 @@ impl World {
             };
             let pick = match obj {
                 None => near(st.x, st.y),
-                Some(o) => o == (OBJ_SHIP_BIT | st.id) || o == st.id,
+                Some(o) => {
+                    (o == (OBJ_SHIP_BIT | st.id) || o == st.id)
+                        && (s.docked == Some(st.id) || near(st.x, st.y))
+                }
             };
             if pick && !st.ai.no_talk {
                 // У станции — полное имя жёлтым; товар у станции всегда законен.
@@ -564,7 +567,9 @@ impl World {
             let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
             s.ai.configs
                 .resize(CONFIGS, (vec![0; CONF_EQ], vec![0; CONF_ART]));
-            s.ai.configs[prev] = now;
+            if let Some(slot) = s.ai.configs.get_mut(prev) {
+                *slot = now;
+            }
             s.ai.config_sel = k as u8;
         }
         let picked = |w: &mut World| {
@@ -603,78 +608,96 @@ impl World {
         let s = self.ships.get(&sid).ok_or(Reject::NoPlayer)?;
         let (eq, art) = s.ai.configs[k].clone();
         let codes = self.wear_codes();
-        let gear = &self.ships[&sid].gear;
-        let off: Vec<crate::model::GearItem> = (gear.equipment.iter())
-            .filter(|i| (42..=68).contains(&i.kind))
-            .chain(&gear.artifacts)
-            .filter(|_| codes)
-            .cloned()
+        // Сначала весь трюм и артефакты получают 45. Номер и исходная позиция
+        // нужны потому, что скрипт вправе переместить или удалить следующую вещь.
+        let gear = &s.gear;
+        let held: Vec<_> = [&gear.equipment, &gear.artifacts]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(a, list)| {
+                list.iter()
+                    .enumerate()
+                    .map(move |(i, it)| (a == 1, i, it.id))
+            })
             .collect();
-        // Со склада места — в трюм (без проверки массы).
-        let want: Vec<u32> = eq
-            .iter()
-            .chain(art.iter())
-            .copied()
-            .filter(|i| *i != 0)
-            .collect();
-        let taken = self.storage_take(sid, &want);
-        let stored: Vec<u32> = taken.iter().map(|i| i.id).collect();
-        if let Some(s) = self.ships.get_mut(&sid) {
-            for it in taken {
-                if crate::shipcmd::ARTIFACTS.contains(&it.kind) {
-                    s.gear.artifacts.push(it);
-                } else {
-                    s.gear.equipment.push(it);
+        for &(artifact, i, id) in &held {
+            let g = &mut self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?.gear;
+            let list = if artifact {
+                &mut g.artifacts
+            } else {
+                &mut g.equipment
+            };
+            if let Some(it) = crate::wear::item_at(list, i, id)
+                && (artifact || (42..=68).contains(&it.kind))
+            {
+                // Собственный корпус остаётся первым, флаг у него тоже снимается.
+                it.installed = false;
+                if !artifact {
+                    it.target = (0, 0);
+                }
+                if codes {
+                    let event = it.clone();
+                    self.equip_event(&event, false);
                 }
             }
         }
-        let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
-        for it in s
-            .gear
-            .equipment
-            .iter_mut()
-            .filter(|i| i.kind != crate::speed::HULL)
-        {
-            it.installed = false;
-            it.target = (0, 0);
-        }
-        for it in &mut s.gear.artifacts {
-            it.installed = false;
-        }
-        for (p, id) in eq.iter().enumerate().filter(|(_, id)| **id != 0) {
-            if let Some(it) = s.gear.equipment.iter_mut().find(|i| i.id == *id) {
+
+        // Событие 44 сразу за установкой, до нормализации мест.
+        let equip = |w: &mut World, artifact: bool, i: usize, id: u32| -> Result<(), Reject> {
+            let set = if artifact { &art } else { &eq };
+            let Some(p) = set.iter().position(|&n| n == id && id != 0) else {
+                return Ok(());
+            };
+            let g = &mut w.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?.gear;
+            let list = if artifact {
+                &mut g.artifacts
+            } else {
+                &mut g.equipment
+            };
+            if let Some(it) = crate::wear::item_at(list, i, id)
+                && it.kind != crate::speed::HULL
+            {
                 it.installed = true;
-                if p < 5 {
+                if artifact || p < 5 {
                     it.cell = (it.cell & 0x80) | p as u8;
                 }
+                if codes {
+                    let event = it.clone();
+                    w.equip_event(&event, true);
+                }
             }
-        }
-        for (p, id) in art.iter().enumerate().filter(|(_, id)| **id != 0) {
-            if let Some(it) = s.gear.artifacts.iter_mut().find(|i| i.id == *id) {
-                it.installed = true;
-                it.cell = (it.cell & 0x80) | p as u8;
-            }
-        }
-        // Надеваемое — до нормализации мест: снятое ею событий не даёт.
-        let gear = &self.ships[&sid].gear;
-        let worn = || {
-            (gear.equipment.iter())
-                .filter(|i| i.kind != crate::speed::HULL)
-                .chain(&gear.artifacts)
-                .filter(|i| codes && i.installed)
+            Ok(())
         };
-        let from_store = stored
+        for (artifact, i, id) in held {
+            equip(self, artifact, i, id)?;
+        }
+        let want: Vec<u32> = eq
             .iter()
-            .filter_map(|id| worn().find(|i| i.id == *id).cloned());
-        let on: Vec<crate::model::GearItem> = worn()
-            .filter(|i| !stored.contains(&i.id))
-            .cloned()
-            .chain(from_store)
+            .chain(&art)
+            .copied()
+            .filter(|&id| id != 0)
             .collect();
+        let mut stored = false;
+        for id in self.storage_for_set(sid, &want) {
+            let Some(it) = self.storage_take(sid, id) else {
+                continue;
+            };
+            let artifact = crate::shipcmd::ARTIFACTS.contains(&it.kind);
+            let g = &mut self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?.gear;
+            let list = if artifact {
+                &mut g.artifacts
+            } else {
+                &mut g.equipment
+            };
+            let i = list.len();
+            list.push(it);
+            stored = true;
+            equip(self, artifact, i, id)?;
+        }
         if places {
             self.normalize_places(sid);
         } else {
-            let c = self.slot_counts(&self.ships[&sid]);
+            let c = self.slot_counts(self.ships.get(&sid).ok_or(Reject::NoPlayer)?);
             let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
             for it in s.gear.equipment.iter_mut().filter(|i| i.installed) {
                 let gear = it.kind.checked_sub(43).map(usize::from);
@@ -689,13 +712,7 @@ impl World {
                     .for_each(|a| a.installed = false);
             }
         }
-        for it in &off {
-            self.equip_event(it, false);
-        }
-        for it in &on {
-            self.equip_event(it, true);
-        }
-        if !stored.is_empty() {
+        if stored {
             self.refresh_storage_pages(sid);
         }
         Ok(())

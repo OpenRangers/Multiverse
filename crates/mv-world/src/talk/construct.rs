@@ -232,14 +232,15 @@ impl World {
         }
     }
 
-    /// Номера предметов, к которым привязаны предметы скриптов.
+    /// Номера предметов с именованной привязкой к скрипту: безымянная в детали идти не мешает.
     fn script_items(&self) -> Vec<u32> {
         self.ai
             .scripts
             .scripts
             .iter()
-            .flat_map(|r| r.items.iter().map(|i| i.id))
-            .filter(|&id| id != 0)
+            .flat_map(|r| &r.items)
+            .filter(|i| i.id != 0 && !i.name.is_empty())
+            .map(|i| i.id)
             .collect()
     }
 
@@ -251,13 +252,13 @@ impl World {
     /// Свободное место: вместимость корпуса − размеры всех выбранных деталей и орудий.
     fn build_free(&self, sid: ShipId, st: ShipId, b: &Build) -> i32 {
         let hull = self.build_hull(sid, st, b).map_or(0, |h| h.size);
-        let used: i32 = b
+        let used: i64 = b
             .parts()
             .filter(|p| Some(*p) != b.slots[0])
             .filter_map(|p| self.part_item(sid, st, p))
-            .map(|i| i.size)
+            .map(|i| i64::from(i.size))
             .sum();
-        hull - used
+        (i64::from(hull) - used).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     /// Цена выбранного из магазина.
@@ -334,7 +335,7 @@ impl World {
                     && (pick != Pick::Hull || self.hull_fits(it))
             })
             .map(|(p, it)| {
-                let room = pick == Pick::Hull || free - it.size >= 0;
+                let room = pick == Pick::Hull || free >= it.size;
                 let cash = p.src != Src::Shop || spent + i64::from(it.price) <= money;
                 (p, it.clone(), room && cash)
             })
@@ -620,13 +621,41 @@ impl World {
         }
     }
 
+    /// Между выбором и согласием скрипт мог изменить деталь или закрепить её за собой.
+    fn build_valid(&self, sid: ShipId, st: ShipId, b: &Build) -> bool {
+        let bound = self.script_items();
+        let mut used = Vec::new();
+        if next_pick(b).is_some() || self.build_free(sid, st, b) < 0 {
+            return false;
+        }
+        for (slot, part) in b.slots.iter().chain(&b.weapons).enumerate() {
+            let Some(part) = part else { continue };
+            let Some(item) = self.part_item(sid, st, *part) else {
+                return false;
+            };
+            if bound.contains(&item.id) || used.contains(&item.id) {
+                return false;
+            }
+            used.push(item.id);
+            let fits = if slot < b.slots.len() {
+                item.kind == HULL + slot as u8
+                    && (slot != 0 || (part.src != Src::Hold && self.hull_fits(item)))
+            } else {
+                is_weapon(item.kind)
+            };
+            if !fits {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Сборка: деньги − цена из магазина (не ниже 0); детали уходят из трюма, со склада, из магазина
     /// станции на новый корабль; новый пират клана у базы; напарник игрока, если `Д` > числа пиратов-напарников
     /// (месяцы `м(С)` по сумме цен деталей и богатству пирата, отношение 100); отношение пирата к игроку +100.
     fn assemble(&mut self, sid: ShipId, st: ShipId, b: &Build) -> StationTalk {
         let parts: Vec<Part> = b.parts().collect();
-        let complete =
-            next_pick(b).is_none() && parts.iter().all(|p| self.part_item(sid, st, *p).is_some());
+        let complete = self.build_valid(sid, st, b);
         let Some(star) = self.ships.get(&st).map(|x| x.star) else {
             return self.station_build(sid, st, None);
         };

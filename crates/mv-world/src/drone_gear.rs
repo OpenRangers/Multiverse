@@ -165,7 +165,9 @@ impl World {
                     continue;
                 }
                 let e = o(it, &eq);
-                if !(e >= 0.0 || matches!(kind, TANK | ENGINE) || guarded(it)) {
+                // Годен и привязанный к скрипту без имени.
+                let bound = guarded(it) || crate::ai::buy::script_link(self, it).is_some();
+                if !(e >= 0.0 || matches!(kind, TANK | ENGINE) || bound) {
                     continue;
                 }
                 let better = match best {
@@ -186,13 +188,14 @@ impl World {
         }
         // Артефакты: общая раскладка, оценка дрона в режиме 3.
         let trade = skill_of(self, &s, 3);
-        let arts = crate::ai::buy::drone_arrange_artifacts(&v, &s, &eq, &slots, trade);
+        let arts = crate::ai::buy::drone_arrange_artifacts(&v, &s, &eq, trade);
         let changed = eq != s.gear.equipment || arts != s.gear.artifacts;
         // «Снять» и «надеть» раскладки — и вхолостую.
         let log = if self.wear_codes() {
             crate::act_places::wear_actions((&s.gear.equipment, &eq), (&s.gear.artifacts, &arts))
+                .into()
         } else {
-            Vec::new()
+            crate::act_places::WearLog::new()
         };
         if changed && let Some(x) = self.ships.get_mut(&id) {
             x.gear.equipment = eq;
@@ -205,7 +208,8 @@ impl World {
     /// Сброс лишнего при перегрузе: пока свободное место < 0 — шаг; в обычном космосе — выброс, как у любого
     /// корабля, иначе — продажа. `true` — перегруз снят.
     pub(crate) fn drone_overload(&mut self, id: ShipId) -> bool {
-        for _ in 0..64 {
+        let mut previous = None;
+        loop {
             let Some(s) = self.ships.get(&id) else {
                 return true;
             };
@@ -213,6 +217,13 @@ impl World {
             if lack <= 0 {
                 return true;
             }
+            // Число продаж не ограничено. Если сделка не состоялась (например, нет рынка),
+            // не повторяем её с тем же перегрузом и тем же числом вещей.
+            let items = s.gear.equipment.len() + s.gear.artifacts.len();
+            if previous.is_some_and(|(l, n)| lack >= l && items >= n) {
+                return false;
+            }
+            previous = Some((lack, items));
             let space = s.planet.is_none() && s.docked.is_none() && !s.hyper;
             // «Запрет выброса» корабля (`NoDropToShip`) — в космосе ничего не делается, как у всех кораблей.
             if space && s.ai.no_drop {
@@ -240,7 +251,6 @@ impl World {
             }
             self.refresh(id);
         }
-        false
     }
 
     /// Шаг сброса у любого корабля: товар, артефакт, наименее ценный предмет — первое подходящее; потом
@@ -396,7 +406,9 @@ impl World {
             s.gear
                 .equipment
                 .get(i)
-                .filter(|it| !art && crate::countables::is_stack(it.kind) && it.size - lack > 0)
+                .filter(|it| {
+                    space && !art && crate::countables::is_stack(it.kind) && it.size > lack
+                })
                 .cloned()
         };
         let part = part.map(|mut whole| {
@@ -439,10 +451,9 @@ impl World {
             return;
         };
         let c = &mut s.ai.cargo[g];
-        let (n, have) = (n.min(c.count), c.count.max(1));
-        let price = crate::econ::rd(f64::from(c.cost) / f64::from(have) * f64::from(n));
-        c.cost = c.cost.wrapping_sub(price);
-        c.count -= n;
+        let n = n.min(c.count);
+        let price = crate::death::drop_price(c, n);
+        crate::death::take_cargo(c, n);
         s.gear.cargo = s.gear.cargo.saturating_sub(n);
         let item = crate::aidata::AiItem {
             id: number,
@@ -487,9 +498,8 @@ impl World {
             return;
         }
         let keep = f64::from(c.count - n) / f64::from(c.count);
-        c.cost = (f64::from(c.cost) * keep).round_ties_even() as i32;
         c.paid = (f64::from(c.paid) * keep).round_ties_even() as u32;
-        c.count -= n;
+        crate::death::take_cargo(c, n);
         s.gear.cargo = s.gear.cargo.saturating_sub(n);
         s.ai.money =
             s.ai.money

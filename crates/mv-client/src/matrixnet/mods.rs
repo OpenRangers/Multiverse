@@ -210,7 +210,7 @@ impl Mods {
             let found: Vec<String> = self
                 .cat
                 .values()
-                .filter(|e| (e.local || e.lib) && modrules::same_mod(&e.name, dep))
+                .filter(|e| (e.local || e.lib || e.partial) && modrules::same_mod(&e.name, dep))
                 .map(|e| e.name.clone())
                 .collect();
             for n in found {
@@ -325,41 +325,33 @@ impl Mods {
     /// Включить мод с тем, что ему нужно (и выключить соперников по `Conflict=`), или выключить с теми, кому он
     /// нужен (`ModsToggle`).
     pub fn toggle(&self, edit: &mut Vec<String>, name: &str, on: bool) {
+        let mut add = vec![];
         if on {
-            let mut add = vec![];
             self.with_deps(name, &mut add);
-            for a in add {
-                if !has(edit, &a) {
-                    edit.push(a);
-                }
-            }
-            let c = self.card_of(name);
-            edit.retain(|x| {
-                let mine = c
-                    .as_ref()
-                    .is_some_and(|c| c.conflicts.iter().any(|k| modrules::same_mod(x, k)));
-                let theirs = self
-                    .card_of(x)
-                    .is_some_and(|xc| xc.conflicts.iter().any(|k| modrules::same_mod(name, k)));
-                !(mine || theirs)
-            });
-        } else {
-            edit.retain(|x| !x.eq_ignore_ascii_case(name));
-            loop {
-                let drop = edit.iter().position(|x| {
-                    self.card_of(x).is_some_and(|xc| {
-                        xc.deps.iter().any(|dep| {
-                            modrules::same_mod(name, dep)
-                                && !edit.iter().any(|y| modrules::same_mod(y, dep))
-                        })
-                    })
-                });
-                match drop {
-                    Some(i) => {
-                        edit.remove(i);
-                    }
-                    None => break,
-                }
+        }
+        let conflicts = |a: &str, b: &str| {
+            self.entry(a)
+                .is_some_and(|e| e.card.conflicts.iter().any(|k| modrules::same_mod(b, k)))
+        };
+        // Внутренний конфликт набора неразрешим: прежний выбор сохраняется.
+        if add.iter().any(|a| add.iter().any(|b| conflicts(a, b))) {
+            return;
+        }
+        // Настройки могут называть только верхний мод. Проверить всю цепочку,
+        // которую battle() восстановит при запуске, включая неявные зависимости.
+        edit.retain(|x| {
+            let mut group = vec![];
+            self.with_deps(x, &mut group);
+            !group.iter().any(|old| {
+                (!on && old.eq_ignore_ascii_case(name))
+                    || add
+                        .iter()
+                        .any(|new| conflicts(old, new) || conflicts(new, old))
+            })
+        });
+        for a in add {
+            if !has(edit, &a) {
+                edit.push(a);
             }
         }
     }

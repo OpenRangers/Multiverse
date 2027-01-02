@@ -29,10 +29,33 @@ pub struct PlanetTemplate {
     pub quest: bool,
 }
 
+/// Дерево конфига для мира.
+pub fn cfg_tree(b: &mv_data::cfg::BlockPar) -> mv_world::cfgtree::CfgTree {
+    use mv_data::cfg::Value;
+    use mv_world::cfgtree::{CfgNode, CfgTree};
+    // Порядок добавления, если он другой, — последней записью ([`CfgNode::Added`]).
+    let added = Some(b.added()).filter(|v| !v.is_empty());
+    CfgTree {
+        items: b
+            .items
+            .iter()
+            .map(|it| {
+                let v = match &it.value {
+                    Value::Param(s) => CfgNode::Param(s.clone()),
+                    Value::Block(sub) => CfgNode::Block(cfg_tree(sub)),
+                };
+                (it.name.clone(), v)
+            })
+            .chain(added.map(|v| (String::new(), CfgNode::Added(v))))
+            .collect(),
+    }
+}
+
 /// Всё, что генератор берёт из установки.
 #[derive(Clone, Debug, Default)]
 pub struct Data {
     pub generation: mv_world::balance::Generation,
+    pub treasures: mv_world::loot::TreasurePool,
     pub economy: mv_world::balance::Economy,
     /// Имена звёзд `Star` (`Lang.dat`) по порядку, часть до первой запятой.
     pub star_names: Vec<String>,
@@ -65,6 +88,12 @@ fn real(b: &BlockPar, key: &str) -> i32 {
     b.get(key).map_or(0, |v| mv_data::sav::by_digits(v) as i32)
 }
 
+fn unsigned_digits(s: &str) -> i32 {
+    s.bytes().filter(u8::is_ascii_digit).fold(0i32, |n, d| {
+        n.wrapping_mul(10).wrapping_add(i32::from(d - b'0'))
+    })
+}
+
 fn num(b: &BlockPar, key: &str) -> i32 {
     b.get(key)
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -72,9 +101,10 @@ fn num(b: &BlockPar, key: &str) -> i32 {
 }
 
 fn ints(s: &str) -> Vec<i32> {
-    s.split(',')
-        .filter_map(|x| x.trim().parse::<f64>().ok().map(|v| v as i32))
-        .collect()
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split(',').map(unsigned_digits).collect()
 }
 
 impl Data {
@@ -98,7 +128,7 @@ impl Data {
                 blocks(b)
                     .map(|(name, k)| StarKind {
                         name: name.to_string(),
-                        priority: num(k, "Priority"),
+                        priority: k.get("Priority").map_or(0, unsigned_digits),
                         radius: num(k, "Radius"),
                         safe_radius: real(k, "SafeRadius"),
                         damage_radius: real(k, "DamageRadius"),
@@ -177,6 +207,7 @@ impl Data {
             .unwrap_or_default();
         Self {
             generation: Default::default(),
+            treasures: mv_world::loot::TreasurePool::from_cfg(&cfg_tree(lang)),
             economy: Default::default(),
             star_names,
             terron_name,

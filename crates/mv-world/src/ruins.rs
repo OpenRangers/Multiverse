@@ -227,7 +227,16 @@ impl World {
             let star = c.stars[g.int(0, c.stars.len() as i32 - 1) as usize];
             self.ai.rng = g.0;
             if self.star_fits(star, kind, &players) {
-                return Some(self.create_station(kind, star, &players));
+                let id = self.create_station(kind, star, &players);
+                if self.ai.boss_turns.get(13).copied().unwrap_or(0) == 0 {
+                    self.station_news(id, star, self.ai.seed);
+                }
+                self.script_log.push(format!(
+                    "Г6: станция {} «{}» ({id}) в звезде {star}",
+                    self.station_kind(id),
+                    self.ships[&id].name
+                ));
+                return Some(id);
             }
         }
         None
@@ -290,9 +299,7 @@ impl World {
     /// зонда: тип — первая тяга генератора станции, владелец и копия-генератор — по
     /// состоянию после неё, номер предмета — следующий.
     fn create_station(&mut self, kind: u8, star: StarId, players: &[StarId]) -> ShipId {
-        let id = self.build_station(kind, star, players, false, None);
-        self.station_news(id, star);
-        id
+        self.build_station(kind, star, players, false, None)
     }
 
     /// Станция `BuildRuins` вида 6…13: те же шаги и тяги, но без новости 41 шага Г6. Вид 13 — по
@@ -437,7 +444,7 @@ impl World {
         self.ships.insert(id, s);
         self.set_probe_offer(id, probe_type, probe_seed, probe_id);
         if !service {
-            // Событие галактики `RuinsCreated`: вид, номер корабля, звезда; имя — текстом.
+            // Событие галактики `RuinsCreated`: вид, номер корабля, звезда; два текста — имя и ключ вида.
             self.ai.events.push(crate::aidata::GalaxyEvent {
                 kind: "RuinsCreated".to_string(),
                 day: self.day as i32,
@@ -450,15 +457,21 @@ impl World {
                     id as i32,
                     star as i32,
                 ],
-                texts: match &custom {
-                    Some((key, _)) if !key.is_empty() => vec![name.clone(), key.clone()],
-                    _ => vec![name.clone()],
-                },
+                texts: vec![
+                    name.clone(),
+                    custom
+                        .as_ref()
+                        .map(|(key, _)| key.clone())
+                        .unwrap_or_default(),
+                ],
             });
-            if let Some(tact) = self.station_tact(id, &mut c) {
-                self.ai.rng = tact.galaxy;
-                self.ai.next_item_id = tact.next_id;
-                self.ships.get_mut(&id).expect("новая станция").shop = tact.shop;
+        }
+        if let Some(tact) = self.station_tact(id, &mut c) {
+            self.ai.rng = tact.galaxy;
+            self.ai.next_item_id = tact.next_id;
+            self.ships.get_mut(&id).expect("новая станция").shop = tact.shop;
+            for it in &tact.gone {
+                self.destroyed_gear(it);
             }
         }
         let market = self.initial_station_market(kind);
@@ -521,16 +534,24 @@ impl World {
             equipment.push(hook);
         }
         let used = equipment[1..].iter().map(|item| item.size).sum::<i32>();
-        let hull = &mut equipment[0];
-        hull.size = hull.size.max(used);
-        hull.hp = hull.size;
+        // Перегруз поднимает только вес: прочность и цена — от веса при создании.
         let size = equipment[0].size;
         self.value_station_hull(&mut equipment[0], size);
+        equipment[0].size = size.max(used);
         let station = self.ships.get_mut(&id).expect("новая станция");
         station.market = Some(market);
         station.gear.equipment = equipment;
         Self::sync_hull_look(station);
         station.ai.rng = c.0;
+        if !service {
+            // Рождение кончается полным пересчётом: приказ скрипта сразу после
+            // постройки смотрит на эту скорость.
+            let station = &self.ships[&id];
+            let (speed, measures) = (self.formula_speed(station), self.measure_ship(station));
+            let station = self.ships.get_mut(&id).expect("новая станция");
+            (station.speed, station.ai.measures) = (speed, Some(measures));
+        }
+        let station = self.ships.get_mut(&id).expect("новая станция");
         if let Some((key, standing)) = custom {
             station.ship_type = 13;
             station.look.label = 13;
@@ -551,27 +572,18 @@ impl World {
     }
 
     /// Новость 41 о станции `id` звезды `star`.
-    fn station_news(&mut self, id: ShipId, star: StarId) {
+    pub(crate) fn station_news(&mut self, id: ShipId, star: StarId, seed: i32) {
         let Some(name) = self.ships.get(&id).map(|s| s.name.clone()) else {
             return;
         };
-        if self.ai.boss_turns.get(13).copied().unwrap_or(0) == 0 {
-            let key = format!("GalaxyNews.CreateNewObject.{}", self.station_kind(id));
-            let off = self
-                .ai
-                .seed
-                .wrapping_mul(self.day as i32 / self.rules.balance.voyage.station);
-            let subs = [
-                ("Name", name.clone()),
-                ("Star", self.star_name(star)),
-                ("Sector", self.sector_name(star)),
-            ];
-            self.galaxy_news(NEWS_NEW_OBJECT, &key, off, &subs, true);
-        }
-        self.script_log.push(format!(
-            "Г6: станция {} «{name}» ({id}) в звезде {star}",
-            self.station_kind(id)
-        ));
+        let key = format!("GalaxyNews.CreateNewObject.{}", self.station_kind(id));
+        let off = seed.wrapping_mul(self.day as i32 / self.rules.balance.voyage.station);
+        let subs = [
+            ("Name", name),
+            ("Star", self.star_name(star)),
+            ("Sector", self.sector_name(star)),
+        ];
+        self.galaxy_news(NEWS_NEW_OBJECT, &key, off, &subs, true);
     }
 
     fn station_gear(&mut self, kind: u8, level: i32, owner: u8, c: &mut ShipRng) -> GearItem {

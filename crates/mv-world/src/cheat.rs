@@ -175,6 +175,9 @@ impl World {
     fn cheat_mode(&mut self, i: usize) -> Did {
         let m = &mut self.ai.cheat_modes[i];
         *m = u8::from(*m == 0);
+        if i == STASIS {
+            self.ai.stopped_by_autobot = (*m != 0).then_some(false);
+        }
         Did::Done
     }
 

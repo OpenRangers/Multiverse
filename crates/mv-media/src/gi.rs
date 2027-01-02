@@ -44,6 +44,44 @@ pub fn repeat_bits(im: &mut Rgba) {
     }
 }
 
+/// Доли `f(k)` упаковки полупрозрачных точек: `k` сложений `1/63` подряд — с их же ошибкой.
+fn pack_steps() -> [f64; 64] {
+    let mut sum = 0.0;
+    std::array::from_fn(|k| {
+        if k > 0 {
+            sum += 1.0 / 63.0;
+        }
+        sum
+    })
+}
+
+/// Перестроенная под экран картинка с прозрачностью пакуется заново в вид 2: канал — до 5 (6) бит, затем на `k = A div 4`; `A ≥ 252` — точка
+/// непрозрачна, `A < 4` — её нет. Точки `im` — с прямой альфой; картинку без прозрачности не меняет.
+pub fn repack(im: &mut Rgba) {
+    let points = im.px.as_chunks_mut::<4>().0;
+    if points.iter().all(|p| p[3] == 255) {
+        return;
+    }
+    let f = pack_steps();
+    for p in points {
+        let a = p[3];
+        if a < 4 {
+            *p = [0; 4];
+            continue;
+        }
+        let k = a / 4;
+        for (c, drop) in p.iter_mut().zip([3u8, 2, 3]) {
+            *c = if k == 63 {
+                *c >> drop << drop
+            } else {
+                let v = (f64::from(*c >> drop) * f[usize::from(k)]) as u8;
+                unpremul(v << drop, 4 * k)
+            };
+        }
+        p[3] = if k == 63 { 255 } else { 4 * k };
+    }
+}
+
 /// Картинка вида 0 без альфы: точки 565 подряд — на экране с повтором старших бит.
 pub fn plain565(d: &[u8]) -> bool {
     kind(d).is_some_and(|k| k.0 == 0) && u32_at(d, 36) == Some(0)

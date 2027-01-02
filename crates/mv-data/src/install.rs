@@ -171,7 +171,7 @@ pub fn mod_line(dir: &Path) -> String {
     }
     read(&crate::ci_path(dir, "Mods\\ModCFG.txt"))
         .ok()
-        .and_then(|t| values(&t, "CurrentMod").next().map(str::to_string))
+        .and_then(|t| values(&t, "CurrentMod").next())
         .unwrap_or_default()
 }
 
@@ -181,7 +181,7 @@ pub fn mods_from_cfg(dir: &Path) -> Vec<String> {
     };
     values(&text, "CurrentMod")
         .next()
-        .map(split_mods)
+        .map(|line| split_mods(&line))
         .unwrap_or_default()
 }
 
@@ -201,14 +201,27 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Значения ключа `key` по строкам `key=value` (ключ без учёта регистра).
-fn values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a str> + 'a {
-    let key = key.to_ascii_lowercase();
-    text.lines().filter_map(move |l| {
-        let l = l.trim();
-        let (k, v) = l.split_once('=')?;
-        (k.trim().to_ascii_lowercase() == key).then(|| v.trim())
-    })
+/// Пакеты читаются из блока Packages, а в старых плоских списках — из корня.
+/// Lang и CurrentMod — параметры корня. Комментарии снимает общий разборщик.
+fn values(text: &str, key: &str) -> std::vec::IntoIter<String> {
+    let root = crate::cfg::parse_text(text, &|_| None);
+    let mut parts = vec![];
+    if key.eq_ignore_ascii_case("Package") {
+        parts
+            .extend(root.blocks().filter_map(|(name, block)| {
+                name.eq_ignore_ascii_case("Packages").then_some(block)
+            }));
+    }
+    if parts.is_empty() {
+        parts.push(&root);
+    }
+    parts
+        .into_iter()
+        .flat_map(|b| b.params())
+        .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.trim().to_owned())
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -257,7 +270,7 @@ impl Install {
                 }
                 let text = read(&p)?;
                 Ok(values(&text, "Package")
-                    .map(|v| pkg_path(&inst.dir, v))
+                    .map(|v| pkg_path(&inst.dir, &v))
                     .collect())
             };
             let common = list(crate::ci_path(&mdir, "INSTALL.TXT"))?;
@@ -295,7 +308,7 @@ impl Install {
         let dir = dir.as_ref().to_path_buf();
         let main = read(&crate::ci_path(&dir, "INSTALL.TXT"))?;
         let common: Vec<PathBuf> = values(&main, "Package")
-            .map(|v| pkg_path(&dir, v))
+            .map(|v| pkg_path(&dir, &v))
             .collect();
         let mut lang_pkgs = vec![];
         let mut found = None;
@@ -321,7 +334,7 @@ impl Install {
         let mut langs = vec![];
         for f in lang_files {
             let text = read(&f)?;
-            let l = values(&text, "Lang").next().map(str::to_string);
+            let l = values(&text, "Lang").next();
             langs.push((f, l, text));
         }
         let mut lang_note = None;
@@ -351,7 +364,7 @@ impl Install {
             });
         if let Some(k) = pick {
             let (f, l, text) = &langs[k];
-            lang_pkgs.extend(values(text, "Package").map(|v| pkg_path(&dir, v)));
+            lang_pkgs.extend(values(text, "Package").map(|v| pkg_path(&dir, &v)));
             found = l.clone();
             lang_file = f.file_name().and_then(|n| n.to_str()).map(str::to_string);
         }
@@ -394,9 +407,6 @@ fn vanilla_lang() -> Option<String> {
     }
     dirs.iter().find_map(|d| {
         let text = read(&d.join("SpaceRangersHD").join("Lang.txt")).ok()?;
-        values(&text, "Lang")
-            .next()
-            .map(str::to_string)
-            .filter(|v| !v.is_empty())
+        values(&text, "Lang").next().filter(|v| !v.is_empty())
     })
 }

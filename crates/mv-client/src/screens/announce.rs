@@ -197,6 +197,11 @@ fn strip_text(n: &Notice, now: Instant) -> &'static str {
 }
 
 impl Layer {
+    /// Картинки прежнего экрана освобождены. Выбор свёртки живёт отдельно в FOLD.
+    pub fn screen_changed(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn draw(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>, place: Place) {
         self.at = None;
         let now = Instant::now();

@@ -273,6 +273,20 @@ fn read_loop(
     }
 }
 
+fn send_first(
+    first: &[String],
+    stop: &AtomicBool,
+    mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for line in first {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        write(format!("{line}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
 impl Link {
     /// Подключиться к `host:port` в своём потоке; первые строки (`HELLO`, `JOIN`) уходят сразу после соединения.
     pub fn connect(host: &str, port: u16, first: Vec<String>) -> Link {
@@ -302,13 +316,10 @@ impl Link {
                 let _ = tx.send(LinkEv::Closed("сокет не клонируется".into()));
                 return;
             };
-            {
-                let mut s = &s;
-                for l in &first {
-                    if s.write_all(format!("{l}\n").as_bytes()).is_err() {
-                        break;
-                    }
-                }
+            if let Err(e) = send_first(&first, &stop, |bytes| (&s).write_all(bytes)) {
+                let _ = s.shutdown(Shutdown::Both);
+                let _ = tx.send(LinkEv::Closed(e.to_string()));
+                return;
             }
             if stop.load(Ordering::Relaxed) {
                 let _ = s.shutdown(Shutdown::Both);
@@ -345,7 +356,7 @@ impl Link {
 
     /// Закрыть: последние строки (`LEAVE|`) ещё уходят, файл — нет.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
         self.out.close();
     }
 }
@@ -568,6 +579,20 @@ pub fn local_ips() -> Vec<String> {
     v
 }
 
+#[cfg(any(windows, test))]
+fn adapter_buffer(mut read: impl FnMut(&mut [u64], &mut u32) -> u32) -> Option<Vec<u64>> {
+    let mut size = 32 * 1024;
+    for _ in 0..3 {
+        let mut buf = vec![0; (size as usize).div_ceil(8)];
+        match read(&mut buf, &mut size) {
+            0 => return Some(buf),
+            111 => continue, // ERROR_BUFFER_OVERFLOW: size — сколько нужно
+            _ => break,
+        }
+    }
+    None
+}
+
 /// Адреса IPv4 работающих адаптеров (кроме петли и туннелей): шлюз, проводной ли.
 #[cfg(windows)]
 fn adapters() -> Vec<Seen> {
@@ -594,26 +619,20 @@ fn adapters() -> Vec<Seen> {
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 32 * 1024;
-    let mut buf: Vec<u64> = vec![];
-    for _ in 0..3 {
-        buf = vec![0u64; (size as usize).div_ceil(8)];
+    let Some(buf) = adapter_buffer(|buf, size| {
         // SAFETY: буфер выровнен на 8 и не меньше `size` байт; система пишет в него список адаптеров.
-        let r = unsafe {
+        unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_INET.0),
                 flags,
                 None,
                 Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
-                &mut size,
+                size,
             )
-        };
-        match r {
-            0 => break,
-            111 => continue, // ERROR_BUFFER_OVERFLOW: `size` — сколько нужно
-            _ => return vec![],
         }
-    }
+    }) else {
+        return vec![];
+    };
     let mut out = vec![];
     let mut p = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     // SAFETY: обход связных списков, которые система построила внутри `buf`; `buf` жив до конца функции.

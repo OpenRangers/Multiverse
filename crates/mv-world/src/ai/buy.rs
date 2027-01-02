@@ -290,23 +290,40 @@ pub fn skill(v: &View, s: &Ship, i: usize) -> i32 {
     skill_of(v.w, s, i)
 }
 
+/// Навык торговли, с которым продаётся предмет `it` корабля `s`: к продаже он уже снят и своего бонуса не даёт; корпус — надет всегда.
+fn sale_skill(v: &View, s: &Ship, it: &GearItem) -> i32 {
+    let own = if it.kind == HULL {
+        0
+    } else {
+        v.w.gear_share(s, it, SKILL_BONUS[3])
+    };
+    skill_without(v.w, s, 3, own)
+}
+
+/// Виды бонусов навыков по порядку.
+const SKILL_BONUS: [&str; 6] = [
+    "bonSkill1",
+    "bonSkill2",
+    "bonSkill3",
+    "bonSkill4",
+    "bonSkill5",
+    "bonSkill6",
+];
+
 /// То же по миру.
 pub(crate) fn skill_of(w: &World, s: &Ship, i: usize) -> i32 {
-    let mut x = i32::from(s.ai.skills[i]);
+    skill_without(w, s, i, 0)
+}
+
+/// [`skill_of`] без бонуса `less` снятого предмета.
+fn skill_without(w: &World, s: &Ship, i: usize, less: i32) -> i32 {
+    let mut x = i32::from(s.ai.skills[i]) - less;
     for &(n, d) in &w.rules.balance.ship_trade.health_skills {
         if s.gear.full_effect(n) {
             x += d[i];
         }
     }
-    const SKILLS: [&str; 6] = [
-        "bonSkill1",
-        "bonSkill2",
-        "bonSkill3",
-        "bonSkill4",
-        "bonSkill5",
-        "bonSkill6",
-    ];
-    x += w.ship_bonus(s, SKILLS[i]);
+    x += w.ship_bonus(s, SKILL_BONUS[i]);
     // Программа «Шоккер-5300» на доминаторе — навыки точности, манёвренности и техники −4.
     if i < 3 && crate::dom_program::program_on(s) == Some(9) {
         x -= 4;
@@ -1143,7 +1160,7 @@ impl<'a, 'w> Judge<'a, 'w> {
     fn scan_bonus(&self, eq: &[GearItem], skip: Option<usize>) -> f64 {
         let off = skip
             .and_then(|n| eq.get(n))
-            .filter(|o| o.installed)
+            .filter(|o| o.installed && !o.broken)
             .map_or(0, |o| self.v.w.worn_bonus(self.s, o, "bonScan"));
         f64::from(self.v.w.ship_bonus(self.s, "bonScan") - off)
     }
@@ -1844,14 +1861,16 @@ impl<'a, 'w> Judge<'a, 'w> {
     }
 
     /// Дальность орудия для оценки `Дал`: с суммой бонуса дальности корабля; у ракетных — не дальше
-    /// радара (правило партии «ракеты на полную дальность», байт 29, поднимает её до дальности ракеты); в конце у любого
-    /// — не меньше 100, поэтому ракетное без годного радара — 100.
+    /// радара (правило партии «ракеты на полную дальность», байт 29, поднимает её до дальности ракеты), а у станции и босса
+    /// — наибольшая из дальности орудия и ракеты, без радара, как в бою; в конце
+    /// у любого — не меньше 100, поэтому ракетное без годного радара — 100.
     fn reach(&self, it: &GearItem) -> f64 {
         let w = self.v.w;
         let extra = w.extra_module_bonus(it, "bonWRadius");
         let mut dal = f64::from(i32::from(it.range) + self.range_bonus + extra);
         if weapon_of(w, it).is_some_and(|x| x.0.missile()) {
-            if w.rule_on(29) {
+            let far = self.s.is_station() || w.ai.bosses.contains(&self.s.id);
+            if far || w.rule_on(29) {
                 dal = dal.max(crate::combat::gun_param(
                     w,
                     it.kind,
@@ -1859,7 +1878,9 @@ impl<'a, 'w> Judge<'a, 'w> {
                     "MissileRadius",
                 ));
             }
-            dal = dal.min(self.radar_dist);
+            if !far {
+                dal = dal.min(self.radar_dist);
+            }
         }
         dal.max(f64::from(w.rules.balance.judgement.range_min))
     }
@@ -2660,14 +2681,14 @@ pub(crate) fn better_than_worn(v: &View, s: &Ship, it: &GearItem, free: i32) -> 
 
 /// Защищённый предмет: запрет выброса или именованная привязка к скрипту.
 pub(crate) fn protected(w: &World, it: &GearItem) -> bool {
-    it.no_drop
-        || (it.id != 0
-            && w.ai.scripts.scripts.iter().any(|script| {
-                script
-                    .items
-                    .iter()
-                    .any(|link| link.id == it.id && !link.name.is_empty())
-            }))
+    it.no_drop || script_link(w, it) == Some(true)
+}
+
+/// Привязка предмета к скрипту: именованная — `true`, безымянная — `false`, нет — `None`. Перегруженный корабль оставляет надетым и безымянно привязанный, защищённым ([`protected`]) предмет делает только имя.
+pub(crate) fn script_link(w: &World, it: &GearItem) -> Option<bool> {
+    let mut items = w.ai.scripts.scripts.iter().flat_map(|r| &r.items);
+    let link = items.find(|l| it.id != 0 && l.id == it.id)?;
+    Some(!link.name.is_empty())
 }
 
 /// Раскладка «надеть лучшее» корабля ИИ, снаряжение:
@@ -2684,7 +2705,8 @@ pub(crate) fn arrange(v: &View, s: &mut Ship) -> bool {
     let Some((eq, arts, log)) = arranged_gear(v, s) else {
         return false;
     };
-    s.ai.wear_log.extend(log);
+    let mut log = log;
+    s.ai.wear_log.append(&mut log);
     let changed = eq != s.gear.equipment || arts != s.gear.artifacts;
     s.gear.equipment = eq;
     s.gear.artifacts = arts;
@@ -2699,12 +2721,11 @@ fn arranged_gear(v: &View, s: &Ship) -> Option<(Vec<GearItem>, Vec<GearItem>, We
     Some((eq, arts, log))
 }
 
-/// Действия раскладки по порядку: номер предмета, надет ли (`ShipAi::wear_log`).
-pub(crate) type WearLog = Vec<(u32, bool)>;
+pub(crate) use crate::act_places::WearLog;
 
 /// Меняются только признаки установки. До первого изменения оба среза —
 /// копии снаряжения s. Оценки читают исходный корабль, как при покупке. Итог — действия «снять» и «надеть», пусто, если кодов этих событий нет.
-pub(super) fn arrange_in(
+pub(crate) fn arrange_in(
     v: &View,
     s: &Ship,
     eq: &mut [GearItem],
@@ -2746,7 +2767,7 @@ pub(super) fn arrange_in(
     let hull_w = f64::from(hull.size);
     let logged = v.w.wear_codes();
     let mut log = if logged {
-        crate::act_places::strip_actions(eq)
+        crate::act_places::strip_actions(eq).into()
     } else {
         WearLog::new()
     };
@@ -2836,6 +2857,7 @@ pub(super) fn arrange_in(
                 || matches!(kind, TANK | ENGINE)
                 || (kind == HOOK && hook_must)
                 || guarded(it)
+                || script_link(v.w, it).is_some()
                 || (free >= 0 && mode != 0 && o(it, eq, 0) >= 0.0);
             if !fit {
                 continue;
@@ -2857,7 +2879,7 @@ pub(super) fn arrange_in(
             note(eq[i].id, true);
         }
     }
-    arrange_artifacts(v, &j, base, eq, &slots, trade, arts, &mut note);
+    arrange_artifacts(v, &j, base, eq, trade, arts, &mut note);
     Some(log)
 }
 
@@ -2867,13 +2889,14 @@ pub(super) fn arrange_in(
 /// строго больше, при равенстве — раньше в списке), кроме группы, уже надетой (без правила `DuplicateArts`). Свой
 /// артефакт мода (8, 9) идёт строкой вида «считается за вид», группа — [`World::art_group`].
 /// Модули не меняют класс урона орудия. `note` — каждое «снять» и «надеть».
-#[allow(clippy::too_many_arguments)]
+///
+/// Места орудий, генератора и форсажа в условиях строк — живые, с артефактами, уже надетыми этой раскладкой; число мест
+/// артефактов берётся один раз, сразу после снятия всех.
 fn arrange_artifacts(
     v: &View,
     j: &Judge,
     base: &Ship,
     eq: &[GearItem],
-    slots: &crate::shipcmd::SlotCounts,
     trade: i32,
     arts: &mut [GearItem],
     note: &mut dyn FnMut(u32, bool),
@@ -2883,20 +2906,31 @@ fn arrange_artifacts(
         a.installed = false;
         note(a.id, false);
     }
-    let places = usize::from(slots.artifacts);
+    if arts.is_empty() {
+        return;
+    }
+    // Корабль, каким он стал к этому месту раскладки: по нему — полный счёт мест.
+    let mut live = base.clone();
+    live.gear.equipment = eq.to_vec();
+    live.gear.artifacts = arts.to_vec();
+    let places = usize::from(v.w.slot_counts(&live).artifacts);
     if places == 0 {
         return;
     }
     let mut used = 0usize;
-    for art in arts.iter_mut() {
+    for (i, art) in arts.iter_mut().enumerate() {
         if used >= places {
             break;
         }
         if protected(v.w, art) && matches!(art.kind, 8..=22 | 26..=34 | 36..=41) {
             art.installed = true;
+            live.gear.artifacts[i].installed = true;
             note(art.id, true);
             used += 1;
         }
+    }
+    if used >= places {
+        return;
     }
     let on = |k: u8| eq.iter().any(|i| i.installed && i.kind == k);
     let weapons: Vec<(Shot, u8, u8)> = eq
@@ -2909,7 +2943,7 @@ fn arrange_artifacts(
     let missile = weapons.iter().any(|w| w.0.missile());
     let label = base.look.label;
     let not_024 = !matches!(label, LABEL_DOMINATOR | LABEL_TRANSPORT | LABEL_MILITARY);
-    let def_slot = slots.gear[usize::from(DEFENSE - TANK)] > 0;
+    // От артефактов слот форсажа не зависит.
     let forsage = forsage_slot(v.w, base);
     let short_jump = eq.iter().any(|i| {
         i.installed
@@ -2938,12 +2972,10 @@ fn arrange_artifacts(
         (15, true),
         (11, true),
         (39, true),
-        (36, slots.weapons < v.w.rules.balance.conduct.art_one),
-        (
-            37,
-            def_slot && slots.weapons < v.w.rules.balance.conduct.art_two,
-        ),
-        (33, usize::from(slots.weapons) > weapons.len()),
+        // Места орудий и генератора — на этот момент, в самом круге.
+        (36, true),
+        (37, true),
+        (33, true),
         (
             32,
             forsage && matches!(label, LABEL_RANGER | LABEL_PIRATE | LABEL_MILITARY),
@@ -2961,8 +2993,20 @@ fn arrange_artifacts(
     };
     for _ in 0..v.w.rules.balance.conduct.art_tries {
         for &(kind, cond) in &rows {
-            if !cond {
+            if !cond || used >= places {
                 continue;
+            }
+            if matches!(kind, 33 | 36 | 37) {
+                let c = v.w.slot_counts(&live);
+                let conduct = &v.w.rules.balance.conduct;
+                let ok = match kind {
+                    33 => usize::from(c.weapons) > weapons.len(),
+                    36 => c.weapons < conduct.art_one,
+                    _ => c.gear[usize::from(DEFENSE - TANK)] > 0 && c.weapons < conduct.art_two,
+                };
+                if !ok {
+                    continue;
+                }
             }
             while used < places {
                 let mut best: Option<(usize, f64)> = None;
@@ -2983,6 +3027,7 @@ fn arrange_artifacts(
                     break;
                 };
                 arts[i].installed = true;
+                live.gear.artifacts[i].installed = true;
                 note(arts[i].id, true);
                 used += 1;
             }
@@ -3100,6 +3145,13 @@ pub(crate) fn train_skills(v: &View, s: &mut Ship) -> bool {
     changed
 }
 
+/// Корабль `s` только что продал `it`, деньги уже в нём: запись для события 40.
+pub(crate) fn note_sale(v: &View, s: &mut Ship, it: &GearItem) {
+    let mut log = std::mem::take(&mut s.ai.wear_log);
+    log.sold(v.w, s, i64::from(s.ai.money), it);
+    s.ai.wear_log = log;
+}
+
 pub(crate) fn shed_excess(v: &View, s: &mut Ship) -> Vec<u32> {
     let mut sold = Vec::new();
     let per_weight = |i: &GearItem| f64::from(i.price) / f64::from(i.size.max(1));
@@ -3168,6 +3220,7 @@ pub(crate) fn shed_excess(v: &View, s: &mut Ship) -> Vec<u32> {
         s.ai.money = (i64::from(s.ai.money) + residual_with(&v.w.rules.balance.factors, &it, trade))
             .clamp(0, i64::from(u32::MAX)) as u32;
         sold.push(it.id);
+        note_sale(v, s, &it);
         arrange(v, s);
     }
     for _ in 0..32 {
@@ -3214,6 +3267,7 @@ pub(crate) fn shed_excess(v: &View, s: &mut Ship) -> Vec<u32> {
         s.ai.money = (i64::from(s.ai.money) + residual_with(&v.w.rules.balance.factors, &it, trade))
             .clamp(0, i64::from(u32::MAX)) as u32;
         sold.push(it.id);
+        note_sale(v, s, &it);
         arrange(v, s);
     }
     sold
@@ -3249,12 +3303,11 @@ pub(crate) fn drone_arrange_artifacts(
     v: &View,
     s: &Ship,
     eq: &[GearItem],
-    slots: &crate::shipcmd::SlotCounts,
     trade: i32,
 ) -> Vec<GearItem> {
     let mut arts = s.gear.artifacts.clone();
     if let Some(j) = Judge::new(v, s, &drone_smooth(&v.w.rules.balance.purchase)) {
-        arrange_artifacts(v, &j, s, eq, slots, trade, &mut arts, &mut |_, _| ());
+        arrange_artifacts(v, &j, s, eq, trade, &mut arts, &mut |_, _| ());
     }
     arts
 }
@@ -3480,7 +3533,6 @@ fn call(
 ) -> Option<usize> {
     let shop_rates = &v.w.rules.balance.purchase;
     let sold_before = log.sold.len();
-    let trade = skill(v, ship, 3);
     let hull = v.hull(ship).cloned()?;
     // 1. Гладкие показатели.
     smooth_update(v, ship, *money, smooth, stored);
@@ -3504,9 +3556,11 @@ fn call(
             }
             let e = j.eff(it, eq, is_weapon(it.kind).then_some(n));
             if j.score(it, 2, e, 0) <= 0.0 {
+                let trade = sale_skill(v, ship, it);
                 *money += residual_with(&v.w.rules.balance.factors, it, trade);
+                let it = ship.gear.equipment.remove(n);
                 log.sold.push(it.id);
-                ship.gear.equipment.remove(n);
+                log.wear_log.sold(v.w, ship, *money, &it);
                 continue 'sell;
             }
         }
@@ -3514,7 +3568,8 @@ fn call(
     }
     let j = Judge::new(v, ship, smooth)?;
     let eq = &ship.gear.equipment;
-    // 3. Заменяемое орудие.
+    // 3. Заменяемое орудие: навык торговли — со всеми надетыми.
+    let trade = skill(v, ship, 3);
     let worn_weapons: Vec<usize> = (0..eq.len())
         .filter(|&n| eq[n].installed && is_weapon(eq[n].kind))
         .collect();
@@ -3609,6 +3664,7 @@ fn call(
                 if protected(v.w, old_it) {
                     continue;
                 }
+                let trade = sale_skill(v, ship, old_it);
                 let res = residual_with(&v.w.rules.balance.factors, old_it, trade);
                 // У корпуса знак обратный: новый корпус прибавляет место, старый его уносит.
                 let room = if new.kind == HULL {
@@ -3674,9 +3730,11 @@ fn call(
     };
     let new = items[k].clone()?;
     if let Some(o) = old {
+        let trade = sale_skill(v, ship, &ship.gear.equipment[o]);
         let it = ship.gear.equipment.remove(o);
         *money += residual_with(&v.w.rules.balance.factors, &it, trade);
         log.sold.push(it.id);
+        log.wear_log.sold(v.w, ship, *money, &it);
     }
     *money -= i64::from(new.price);
     log.bought.push(new.id);
@@ -3807,6 +3865,9 @@ fn shop_purchase(v: &View, s: &Ship, seller: Seller, mut stored: Option<i32>) ->
         })
         .collect();
     let mut ship = s.clone();
+    // Прежние дела корабля остаются в его записи: в итоге покупки — только её действия и продажи, иначе событие 40
+    // проданному приходило дважды.
+    ship.ai.wear_log = Default::default();
     let mut money = i64::from(s.ai.money);
     let mut smooth = Smooth {
         eff: s.ai.smooth[0],
@@ -3826,7 +3887,7 @@ fn shop_purchase(v: &View, s: &Ship, seller: Seller, mut stored: Option<i32>) ->
         bought: Vec::new(),
         sold: Vec::new(),
         taken: Vec::new(),
-        wear_log: Vec::new(),
+        wear_log: Default::default(),
     };
     for _ in 0..v.w.rules.balance.purchase.attempts {
         let before = money;
@@ -3864,7 +3925,15 @@ fn shop_purchase(v: &View, s: &Ship, seller: Seller, mut stored: Option<i32>) ->
 /// торговли товарами. Возвращает наборы предложений по порядку (тяги генераторов) и итог; без покупок и продаж итог —
 /// только новые гладкие показатели.
 pub fn purchase(v: &View, s: &Ship, seller: Seller, kit: bool) -> (Vec<OfferSet>, Option<Bought>) {
-    purchase_impl(v, s, seller, true, kit, garrison_wealth(s, seller))
+    purchase_impl(
+        v,
+        s,
+        seller,
+        true,
+        kit,
+        garrison_wealth(s, seller),
+        (v.next_item_id(), seller.draws(v)),
+    )
 }
 
 /// [`purchase`] на стоянке: `stored` — богатство последнего пересчёта, если после него корабль платил —
@@ -3874,9 +3943,11 @@ pub(super) fn purchase_stored(
     s: &Ship,
     seller: Seller,
     stored: Option<i32>,
+    first_id: u32,
+    draws: shop::Draws,
 ) -> (Vec<OfferSet>, Option<Bought>) {
     let stored = stored.or_else(|| garrison_wealth(s, seller));
-    purchase_impl(v, s, seller, true, true, stored)
+    purchase_impl(v, s, seller, true, true, stored, (first_id, draws))
 }
 
 /// «Необходимый комплект» в отдельном действии, без предварительной обычной покупки.
@@ -3884,7 +3955,15 @@ pub(super) fn purchase_kit(v: &View, s: &Ship, seller: Seller) -> (Vec<OfferSet>
     if !kit_needed(v, s) {
         return (Vec::new(), None);
     }
-    purchase_impl(v, s, seller, false, true, garrison_wealth(s, seller))
+    purchase_impl(
+        v,
+        s,
+        seller,
+        false,
+        true,
+        garrison_wealth(s, seller),
+        (v.next_item_id(), seller.draws(v)),
+    )
 }
 
 fn purchase_impl(
@@ -3894,17 +3973,22 @@ fn purchase_impl(
     regular: bool,
     kit: bool,
     mut stored: Option<i32>,
+    (first_id, mut draws): (u32, shop::Draws),
 ) -> (Vec<OfferSet>, Option<Bought>) {
     let shop_rates = &v.w.rules.balance.purchase;
     // Без таблиц предметов (слепок снят без папки игры) значений предложений нет — только тяги набора.
     if v.w.rules.shop.item_levels.is_empty() {
-        let set = seller.offer_set(v, s, &seller.draws(v), v.next_item_id());
+        let set = seller.offer_set(v, s, &draws, first_id);
         return (set.into_iter().collect(), None);
     }
     // «ИИ покупает в магазинах» (байт 32): из настоящего магазина; флагман военных — из набора всегда.
-    let flagship = v.hull(s).is_some_and(|h| h.hull_kind == 10) && s.look.label == LABEL_MILITARY;
+    // Флагман — по подвиду военного, а не по типу корпуса: с особым модулем тот 9.
+    let flagship = s.is_military_flagship();
     let mut sets = Vec::new();
     let mut ship = s.clone();
+    // Прежние дела корабля остаются в его записи: в итоге покупки — только её действия и продажи, иначе событие 40
+    // проданному приходило дважды.
+    ship.ai.wear_log = Default::default();
     let mut money = i64::from(s.ai.money);
     let mut smooth = Smooth {
         eff: s.ai.smooth[0],
@@ -3924,14 +4008,13 @@ fn purchase_impl(
         bought: Vec::new(),
         sold: Vec::new(),
         taken: Vec::new(),
-        wear_log: Vec::new(),
+        wear_log: Default::default(),
     };
-    let mut draws = seller.draws(v);
     let mut next_id = v
         .buy_bind
         .get(&(s.id, v.day()))
         .copied()
-        .unwrap_or(v.next_item_id());
+        .unwrap_or(first_id);
     let from_shop = regular && v.w.rule_on(32) && !flagship;
     if from_shop {
         let Some(b) = shop_purchase(v, s, seller, stored.take()) else {
@@ -4083,7 +4166,7 @@ pub(crate) fn newborn_from(
         bought: Vec::new(),
         sold: Vec::new(),
         taken: Vec::new(),
-        wear_log: Vec::new(),
+        wear_log: Default::default(),
     };
     for _ in 0..calls {
         // Повтор внутри вызова: пока к концу вызова денег больше, чем в его начале, — новый набор и

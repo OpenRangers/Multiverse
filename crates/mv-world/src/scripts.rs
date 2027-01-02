@@ -29,6 +29,13 @@ mod api387_ship;
 mod api_count;
 mod api_more;
 mod api_more2;
+
+/// В строке и общей массе должен поместиться один и тот же прирост.
+fn cargo_delta(ship: &Ship, k: usize, change: i64) -> i64 {
+    let row = ship.ai.cargo[k].count;
+    let room = (u32::MAX - ship.gear.cargo).min((i32::MAX as u32).saturating_sub(row));
+    change.clamp(-i64::from(row), i64::from(room))
+}
 mod api_more3;
 mod api_more4;
 mod api_more5;
@@ -59,8 +66,33 @@ mod sru;
 pub use requests::VideoWait;
 mod hand;
 mod tutorial;
+
+/// Не записывать в мир числа, которые при сохранении в JSON превратятся в null.
+fn finite_number(value: &Value) -> Option<f64> {
+    let n = value.as_f64();
+    n.is_finite().then_some(n)
+}
+
+fn finite_single(value: &Value) -> Option<f32> {
+    let n = value.as_f64() as f32;
+    n.is_finite().then_some(n)
+}
+
+/// Номер в скрипте с нуля, в снаряжении с единицы. Отрицательный снимает модуль.
+fn script_module(slot: &mut Option<ModRef>, number: Option<i64>, hash: u32) -> i32 {
+    let old = slot.filter(|m| m.index > 0).map_or(-1, |m| m.index - 1);
+    if let Some(n) = number {
+        if n < 0 {
+            *slot = None;
+        } else if let Some(index) = i32::try_from(n).ok().and_then(|i| i.checked_add(1)) {
+            *slot = Some(ModRef { index, hash });
+        }
+    }
+    old
+}
 pub(crate) mod uicode;
 
+pub(crate) use api17::PIRATE_TOP;
 pub use dialog::{DialogBuf, DialogChoice};
 
 /// Вид ссылки в старших битах dword.
@@ -85,6 +117,8 @@ pub struct Compiled {
     pub entry: Vec<String>,
     /// Счётчики ответов (`talk/view.rs`).
     pub counters: std::collections::BTreeSet<String>,
+    /// Что из переменных страниц переживает сутки; считается при первой надобности (`talk/view.rs`).
+    pub(crate) pages: std::sync::OnceLock<crate::talk::view::PageVars>,
     pub enter: Vec<Vec<Stmt>>,
     pub day: Vec<Vec<Stmt>>,
     /// Код диалогов и реплик; у ответов — код текста (`DAnswer`) и код выбора.
@@ -137,6 +171,7 @@ pub fn compile_file(file: ScrFile) -> Compiled {
         third: c(&file.third),
         entry: Vec::new(),
         counters: Default::default(),
+        pages: Default::default(),
         enter: file.states.iter().map(|s| c(&s.enter)).collect(),
         day: file.states.iter().map(|s| c(&s.day)).collect(),
         dialogs: file.dialogs.iter().map(|d| c(&d.code)).collect(),
@@ -373,19 +408,11 @@ pub(crate) fn default_script_player(w: &World) -> Option<ShipId> {
 }
 
 impl World {
-    /// IdToShip. Нулевой корпус сам по себе не исключает корабль.
+    /// IdToShip. Нулевой корпус сам по себе не исключает корабль; рейнджер, спасённый при гибели и ещё не
+    /// перенесённый, — тоже есть.
     fn script_ship_present(&self, id: ShipId) -> bool {
-        if let Some(s) = self.ships.get(&id) {
-            // rescue_ranger уже записал планету назначения и оставил приказ без вида с
-            // номером звезды. До transfer_hyper корабль ещё не перенесён к этой планете.
-            let in_transit = s.order.kind == OrderKind::None
-                && s.order.obj != s.star
-                && s.planet
-                    .and_then(|p| self.planets.get(&p))
-                    .is_some_and(|p| p.star == s.order.obj);
-            return !in_transit;
-        }
-        self.garrison.values().flatten().any(|s| s.id == id)
+        self.ships.contains_key(&id)
+            || self.garrison.values().flatten().any(|s| s.id == id)
             || self.packed_script_drone(id).is_some()
     }
 
@@ -599,8 +626,7 @@ impl Host<'_> {
             return;
         };
         if let (Some((star, frame)), crate::modal::ScriptUi::Effect { name, x, y, scale }) =
-            (self.w.film_step, &e)
-            && self.w.ships.get(&sid).is_some_and(|s| s.star == star)
+            (self.player_film(), &e)
         {
             self.w.film_fx.push((
                 star,
@@ -614,6 +640,18 @@ impl Host<'_> {
                 },
             ));
             return;
+        }
+        // Вспышки кода дня Г5 идут поверх начатой плёнки: в партии их видят все игроки этой звезды.
+        use crate::modal::ScriptUi::{Effect, Shot};
+        if let Some((star, mv_film::TAIL_START)) = self.w.film_step
+            && matches!(e, Effect { .. } | Shot(_))
+        {
+            let others: Vec<ShipId> = (self.w.players.values().map(|p| p.ship))
+                .filter(|&id| id != sid && self.w.ships.get(&id).is_some_and(|s| s.star == star))
+                .collect();
+            for id in others {
+                self.w.script_ui.push((id, e.clone()));
+            }
         }
         self.w.script_ui.push((sid, e));
     }
@@ -666,24 +704,60 @@ impl ScriptHost for Host<'_> {
     }
 
     fn state_number(&self, name: &str) -> i32 {
-        let states = &self.code.file.states;
-        states
+        self.code
+            .file
+            .states
             .iter()
             .position(|s| s.name == name)
-            .unwrap_or(states.len()) as i32
+            .map_or(-1, |i| i as i32)
+    }
+
+    fn try_change_state(&mut self, ship: u32, target: &Value) -> Result<(), String> {
+        let state = match target {
+            Value::Str(name) => {
+                let i = self.state_number(name);
+                if i < 0 {
+                    return Err(format!("Error.Script ChangeState {name}"));
+                }
+                i
+            }
+            _ => target.as_i64() as i32,
+        };
+        if ship & !REF_MASK == 0 || !self.w.ships.contains_key(&(ship & !REF_MASK)) {
+            return Err("Error.Script ChangeState: нет корабля".into());
+        }
+        self.change_state(ship, state);
+        Ok(())
     }
 
     fn change_state(&mut self, ship: u32, state: i32) {
-        // Корабль приходит ссылкой (`CurShip`) или числом id.
         let ship = ship & !REF_MASK;
-        let script = self.script;
-        if let Some(rec) = self.w.ai.scripts.scripts.get_mut(script)
+        // У NPC только одна привязка. Код входа и дня остаётся кодом вызывающего скрипта.
+        let player = self
+            .w
+            .ships
+            .get(&ship)
+            .is_some_and(|s| s.human || s.player.is_some() || self.w.is_player_ship(s));
+        let scripts = &mut self.w.ai.scripts.scripts;
+        let record = if player {
+            scripts.get_mut(self.script)
+        } else {
+            scripts
+                .iter_mut()
+                .find(|r| r.ships.iter().any(|s| s.ship == ship))
+        };
+        if let Some(rec) = record
             && let Some(s) = rec.ships.iter_mut().find(|s| s.ship == ship)
         {
             s.state = state;
             self.pending.push((ship, state));
-            // Рабочий список мира (его читает ИИ, `ai::ranger::scripted`) — то же состояние.
-            if let Some(b) = self.w.ai.script_ships.iter_mut().find(|b| b.ship == ship) {
+            if let Some(b) = self
+                .w
+                .ai
+                .script_ships
+                .iter_mut()
+                .find(|b| b.ship == ship && b.script == rec.file)
+            {
                 b.state = state;
             }
         }
@@ -695,6 +769,29 @@ impl ScriptHost for Host<'_> {
 
     fn arg_names(&mut self, names: Vec<String>) {
         self.w.script_names = names;
+    }
+
+    fn operator_kinds(&mut self, key: Option<usize>, code: &[Stmt]) -> Option<&mut Vec<u8>> {
+        let all = &mut self.w.ai.scripts;
+        if let Some(k) = key
+            && k & DATA_VARS != 0
+        {
+            if !all.data_vars.contains_key(&k) {
+                all.data_kinds.remove(&k);
+            }
+            return Some(all.data_kinds.entry(k).or_default());
+        }
+        if key.is_none() && !std::ptr::eq(code, self.code.turn.as_slice()) {
+            return None;
+        }
+        let kinds = &mut all.scripts.get_mut(self.script)?.operator_kinds;
+        if let Some(k) = key
+            && k & LINK_VARS != 0
+        {
+            let link = k >> LINK_SHIFT;
+            kinds.retain(|&old, _| old.is_none_or(|v| v == k || v >> LINK_SHIFT != link));
+        }
+        Some(kinds.entry(key).or_default())
     }
 
     fn load_vars(&mut self, key: usize) -> Vec<Var> {
@@ -734,8 +831,9 @@ impl ScriptHost for Host<'_> {
             let Ok(i) = usize::try_from(state) else {
                 continue;
             };
+            // `CurShip`, текущий корабль и `EndState` кода входа — ещё вызвавшего кода.
             if let Some(c) = code.enter.get(i) {
-                out.push((ship_ref(ship), c.clone()));
+                out.push((Value::Empty, c.clone()));
             }
             out.push((
                 ship_ref(ship),
@@ -824,7 +922,32 @@ impl ScriptHost for Host<'_> {
         }
         let owner = self.script;
         self.script = self.w.current_script.unwrap_or(owner);
-        let r = self.call(name, args);
+        let previous_code = self.code.clone();
+        if self.script != owner
+            && let Some(code) = self.rec().and_then(|r| self.w.script_code.get(&r.file))
+        {
+            self.code = code.clone();
+        }
+        let r = if self.script == usize::MAX
+            && owner != usize::MAX
+            && matches!(
+                name,
+                "ShipOut"
+                    | "ShipJoin"
+                    | "GroupToShip"
+                    | "ChangeState"
+                    | "StateIs"
+                    | "LinkItemToScript"
+            ) {
+            self.log(format!(
+                "ошибка {name}: после ScriptRun нет текущего скрипта"
+            ));
+            self.w.script_flow.stop = true;
+            Some(Value::Empty)
+        } else {
+            self.call(name, args)
+        };
+        self.code = previous_code;
         self.script = owner;
         *globals = std::mem::take(&mut self.w.ai.scripts.globals);
         if own && let Some(rec) = self.w.ai.scripts.scripts.get_mut(self.script) {
@@ -1001,8 +1124,11 @@ fn takes_binding(name: &str, i: usize) -> bool {
         "UselessItemCreate" | "LinkItemToScript" => i == 1,
         "GoodsDrop" => i == 3,
         "DropItem" => i >= 2,
-        // Эти две берут только прямую ссылку на предмет.
-        "ItemCharge" => i == 0,
+        // Только прямые ссылки на предмет.
+        "ItemCharge" | "FindItemInStorage" | "SetName" => i == 0,
+        // В списке корабля, магазина и звезды запись не находится, на корабль её не положить.
+        "GetItemFromShip" | "GetArtFromShip" | "GetItemFromShop" | "GetItemFromStar"
+        | "AddItemToShip" => i == 1,
         "WeaponHit" => i == 2,
         "CanSellItem"
         | "ItemOnActCode"
@@ -1070,7 +1196,7 @@ impl Host<'_> {
     fn write_world(&mut self, name: &str, a: &[Value]) {
         let day = self.w.day;
         match (name, a) {
-            ("PlanetOwner" | "PlanetEco" | "PlanetRace", [p, v]) => {
+            ("PlanetOwner" | "PlanetEco" | "PlanetRace", [p, v, ..]) => {
                 let v = v.as_i64() as i32;
                 let Some(p) = Self::obj(p, REF_PLANET).and_then(|id| self.w.planets.get_mut(&id))
                 else {
@@ -1082,7 +1208,7 @@ impl Host<'_> {
                     _ => p.econ.economy = v as u8,
                 }
             }
-            ("CoalitionDefeated", [v]) => {
+            ("CoalitionDefeated", [v, ..]) => {
                 if let Some(d) = self.w.ai.boss_turns.get_mut(13) {
                     *d = if v.as_i64() == 1 { day as _ } else { 0 };
                 }
@@ -1179,19 +1305,55 @@ impl Host<'_> {
         if alive { Value::Dword(raw) } else { v.clone() }
     }
 
+    /// Ошибка вызова — в журнал, с именем скрипта и кораблём: без них её не найти.
+    fn log_error(&mut self, what: &str) {
+        let file = self.rec().map_or("—", |r| r.file.as_str());
+        self.log(format!(
+            "ОШИБКА Error.Script {what} — {file}, CurShip={}",
+            self.cur
+        ));
+    }
+
+    /// На границе try_call_vars сигнал прерывает именно исполняемый блок.
+    fn object_error(&mut self, name: &str) -> Value {
+        self.log_error(name);
+        self.w.script_flow.stop = true;
+        Value::Empty
+    }
+
     fn call_api_with(&mut self, name: &str, args: &[Value]) -> Option<Value> {
+        let ship = || args.first().and_then(|v| Self::obj(v, REF_SHIP));
+        let bad = match name {
+            "ShipStar" | "GetShipPlanet" => ship().is_none_or(|id| {
+                !self.w.ships.contains_key(&id)
+                    && !(name == "GetShipPlanet"
+                        && self
+                            .w
+                            .bridges
+                            .values()
+                            .any(|b| b.mode > 0 && b.station.id == id && id != 0))
+            }),
+            "PlanetToStar" => args
+                .first()
+                .and_then(|v| Self::obj(v, REF_PLANET))
+                .is_none_or(|id| !self.w.planets.contains_key(&id)),
+            "ShipStatus" => !ship()
+                .and_then(|id| self.w.ships.get(&id))
+                .is_some_and(|s| self.w.is_ranger_ship(s)),
+            _ => false,
+        };
+        if bad {
+            return Some(self.object_error(name));
+        }
         if (name == "EtherState" && args.is_empty())
             || (name == "Ether" && args.len() < 3)
             || (name == "RelationToRanger" && args.len() < 2)
         {
-            self.log(format!("ОШИБКА Error.Script {name}"));
+            self.log_error(name);
             return None;
         }
         if let Some(n) = exact_args(name).filter(|&n| n != args.len()) {
-            self.log(format!(
-                "ОШИБКА Error.Script {name}: ровно {n} арг., а их {}",
-                args.len()
-            ));
+            self.log_error(&format!("{name}: ровно {n} арг., а их {}", args.len()));
             return None;
         }
         if name == STATE_ORDERS {
@@ -1203,6 +1365,7 @@ impl Host<'_> {
                     .is_some_and(|s| !s.human && s.player.is_none())
             {
                 self.w.apply_state_order(ship);
+                self.w.state_guns(ship);
                 // Затем проверка выполнения и подбора.
                 self.w.state_pickup(ship);
             }
@@ -1324,8 +1487,9 @@ impl Host<'_> {
                 .map_or(Value::Dword(0), |s| Value::Dword(REF_STAR | s)),
             "StarPlanets" => {
                 let st = a.first().and_then(|v| Self::obj(v, REF_STAR));
-                let list = st.and_then(|s| w.stars.get(&s)).map(|s| s.planets.clone());
-                let list = list.unwrap_or_default();
+                let Some(list) = st.and_then(|s| w.stars.get(&s)).map(|s| &s.planets) else {
+                    return Some(Value::Empty);
+                };
                 match a.get(1) {
                     None => Value::Int(list.len() as i32),
                     Some(i) => usize::try_from(i.as_i64())
@@ -1336,12 +1500,14 @@ impl Host<'_> {
             }
             "PlanetOwner" | "PlanetEco" | "PlanetRace" => {
                 let p = a.first().and_then(|v| Self::obj(v, REF_PLANET));
-                let p = p.and_then(|p| w.planets.get(&p));
-                Value::Int(p.map_or(0, |p| match name {
+                let Some(p) = p.and_then(|p| w.planets.get(&p)) else {
+                    return Some(Value::Empty);
+                };
+                Value::Int(match name {
                     "PlanetOwner" => p.owner,
                     "PlanetRace" => p.race,
                     _ => i32::from(p.econ.economy),
-                }))
+                })
             }
             "GetShipPlanet" => {
                 // Мостик: планета игрока — у станции-двойника, у самого игрока — 0.
@@ -1465,7 +1631,7 @@ impl Host<'_> {
         }
     }
 
-    /// Места и пути: `ItemIn`, `Dist`, `IdToPlanet`, `PlanetToStar`, `ShipCanJump`,
+    /// Места и пути: `ItemIn`, `Dist`, `IdToPlanet`, `PlanetToStar`,
     /// `StarOwner`, `PlanetPirateClan`, `RelationToRanger`.
     fn places(&mut self, name: &str, a: &[Value]) -> Option<Value> {
         let zero = |v: Option<&Value>| v.is_none_or(|v| v.as_i64() == 0);
@@ -1479,13 +1645,7 @@ impl Host<'_> {
                     (Some((x, y)), Some((u, v))) => {
                         Value::Int((x - u).hypot(y - v).round_ties_even() as i32)
                     }
-                    _ => {
-                        self.log(format!(
-                            "Dist: неизвестный объект {:?}",
-                            (a.first(), a.get(1))
-                        ));
-                        Value::Int(0)
-                    }
+                    _ => self.object_error("Dist"),
                 }
             }
             "IdToPlanet" => {
@@ -1496,21 +1656,10 @@ impl Host<'_> {
                     Value::Dword(0)
                 }
             }
-            "PlanetToStar" => match a.first().and_then(|v| Self::obj(v, REF_PLANET)) {
-                Some(p) => self
-                    .w
-                    .planets
-                    .get(&p)
-                    .map_or(Value::Dword(0), |p| Value::Dword(REF_STAR | p.star)),
-                None => {
-                    let file = self.rec().map_or("—", |r| r.file.as_str());
-                    self.log(format!(
-                        "ОШИБКА PlanetToStar(0) — {file}, CurShip={}",
-                        self.cur
-                    ));
-                    Value::Dword(0)
-                }
-            },
+            "PlanetToStar" => {
+                let p = Self::obj(&a[0], REF_PLANET)?;
+                Value::Dword(REF_STAR | self.w.planets.get(&p)?.star)
+            }
             "StarOwner" => self.star_owner(a),
             "PlanetPirateClan" => {
                 // Главная пиратская планета галактики; нет — 0. Владелец любой: `PC_final` открывает
@@ -1518,7 +1667,6 @@ impl Host<'_> {
                 let p = self.w.planets.values().find(|p| p.ai.main_pirate);
                 p.map_or(Value::Dword(0), |p| Value::Dword(REF_PLANET | p.id))
             }
-            "ShipCanJump" => Value::Int(i32::from(self.can_jump(a))),
             "RelationToRanger" => self.relation_to_ranger(a),
             _ => return None,
         })
@@ -1527,7 +1675,7 @@ impl Host<'_> {
     /// `RelationToRanger(объект, рейнджер [, v])`: отношение планеты или корабля к
     /// рейнджеру по его месту в списке рейнджеров галактики; с `v` — записать `v` (0…100), итог — старое. Объект или
     /// рейнджер 0 — итог 0. Корабль без своей таблицы — вычисленное отношение корабля к кораблю, без записи. Рейнджер
-    /// не из списка у планеты и корабля со своей таблицей — ошибка кода: журнал и 0.
+    /// не из списка у планеты и корабля со своей таблицей — ошибка кода: прервать блок.
     fn relation_to_ranger(&mut self, a: &[Value]) -> Value {
         let ranger = a
             .get(1)
@@ -1563,12 +1711,9 @@ impl Host<'_> {
                 }
                 Value::Int(i32::from(old))
             }
-            None => {
-                self.log(format!(
-                    "ОШИБКА RelationToRanger: {ranger} не в списке рейнджеров ({obj:?})"
-                ));
-                Value::Int(0)
-            }
+            None => self.object_error(&format!(
+                "RelationToRanger: {ranger} не в списке рейнджеров ({obj:?})"
+            )),
         }
     }
 
@@ -1597,19 +1742,21 @@ impl Host<'_> {
         Value::Int(i32::from(old))
     }
 
-    /// `ItemIn(предмет, где)`: группа скрипта (число < 65 536, кроме корпуса), звезда, корабль, магазин планеты.
+    /// `ItemIn(предмет, где)`: группа скрипта (число < 65 536, кроме первого места каждого списка), звезда, корабль, магазин планеты.
     fn item_in(&self, a: &[Value]) -> bool {
         let Some(item) = self.item_or_record(a.first()) else {
             return false;
         };
         let w = &*self.w;
-        let in_ship = |sid: u32, no_hull: bool| {
+        let in_ship = |sid: u32, group: bool| {
+            let skip = usize::from(group);
             w.ships.get(&sid).is_some_and(|s| {
                 s.gear
                     .equipment
                     .iter()
-                    .chain(&s.gear.artifacts)
-                    .any(|i| i.id == item && !(no_hull && i.kind == 42))
+                    .skip(skip)
+                    .chain(s.gear.artifacts.iter().skip(skip))
+                    .any(|i| i.id == item)
             })
         };
         match a.get(1) {
@@ -1634,36 +1781,42 @@ impl Host<'_> {
         }
     }
 
-    /// `ShipCanJump(s, звёзды… [, 1])`: нет бака или двигателя — 0; иначе каждый шаг пути не дальше дальности
-    /// прыжка (с флагом 1 — и топлива хватает по шагам). Расстояние — округлённое, как у прыжков ИИ: рейнджерша мода
-    /// EvoFemRangers с дальностью 21 в игре SRU летит за 21,1.
-    fn can_jump(&self, a: &[Value]) -> bool {
+    /// `ShipCanJump(s, звезда1, звезда2[, …][, 1])`: нет бака или двигателя — 0; иначе каждый
+    /// отрезок между соседними звёздами списка не длиннее дальности прыжка; звезда самого корабля не участвует. С флагом 1
+    /// дальность перед отрезком — не больше остатка топлива, и остаток убывает на его длину. Расстояние — округлённое, как
+    /// у прыжков ИИ: рейнджерша мода EvoFemRangers с дальностью 21 в игре SRU летит за 21,1. Корабль или звезда
+    /// 0 — ошибка кода.
+    pub(crate) fn can_jump(&self, a: &[Value]) -> Result<bool, String> {
+        if a.len() < 3 {
+            return Err("Error.Script CanJump".into());
+        }
         let w = &*self.w;
-        let Some(s) = a
-            .first()
-            .and_then(|v| Self::obj(v, REF_SHIP))
-            .and_then(|id| w.ships.get(&id))
-        else {
-            return false;
+        let empty = |what: &str| format!("Error.Script CanJump: {what} нет");
+        let s = Self::obj(&a[0], REF_SHIP).and_then(|id| w.ships.get(&id));
+        let s = s.ok_or_else(|| empty("корабля"))?;
+        let part = |k: u8| s.gear.equipment.iter().find(|i| i.kind == k && i.installed);
+        let (Some(tank), Some(_)) = (part(crate::speed::TANK), part(crate::speed::ENGINE)) else {
+            return Ok(false);
         };
-        let has = |k: u8| s.gear.equipment.iter().any(|i| i.kind == k && i.installed);
-        if !has(43) || !has(44) {
-            return false;
-        }
-        let fuel = matches!(a.last(), Some(Value::Int(1)));
-        let range = w.jump_range(s);
-        let mut at = s.star;
-        for v in &a[1..] {
-            let Some(next) = Self::obj(v, REF_STAR) else {
-                continue;
-            };
-            let d = (w.star_dist(at, next)).map_or(f64::MAX, f64::round_ties_even);
-            if d > range || (fuel && !w.fuel_enough(s, d)) {
-                return false;
+        let flag = matches!(a.last(), Some(Value::Int(1)));
+        let stars = &a[1..a.len() - usize::from(flag)];
+        let stars: Option<Vec<StarId>> = (stars.iter())
+            .map(|v| Self::obj(v, REF_STAR).filter(|z| w.stars.contains_key(z)))
+            .collect();
+        let stars = stars.ok_or_else(|| empty("звезды"))?;
+        let mut range = w.jump_range(s);
+        let mut fuel = f64::from(tank.fuel);
+        for pair in stars.windows(2) {
+            let d = (w.star_dist(pair[0], pair[1])).map_or(f64::MAX, f64::round_ties_even);
+            if flag {
+                range = range.min(fuel);
+                fuel -= d;
             }
-            at = next;
+            if d > range {
+                return Ok(false);
+            }
         }
-        true
+        Ok(true)
     }
 
     /// Порождение и группа: `BuyRanger`, `ShipJoin`; предметы корабля `ShipItems`, `ItemType`.
@@ -1700,6 +1853,8 @@ impl Host<'_> {
                         self.w.rerun_ship_day(ship);
                         self.w.ai.free_flight.pop();
                     }
+                    // У станции — со сдвигом её генератора.
+                    1 if self.w.ships[&ship].is_station() => self.w.station_aims_now(ship),
                     1 => self
                         .w
                         .assign_targets_where(star, false, |_, s| s.id == ship),
@@ -1736,13 +1891,13 @@ impl Host<'_> {
                 Value::Empty
             }
             "ShipItems" => {
-                // Ссылка 0 или нет корабля — 0.
+                // Ссылка 0 или нет корабля — пусто.
                 let Some(s) = a
                     .first()
                     .and_then(|v| Self::obj(v, REF_SHIP))
                     .and_then(|sid| self.w.ships.get(&sid))
                 else {
-                    return Some(Value::Int(0));
+                    return Some(Value::Empty);
                 };
                 let list = ship_item_ids(s);
                 match a.get(1) {
@@ -1859,6 +2014,9 @@ impl Host<'_> {
         if name == "SetName"
             && let (Some(x), Some(Value::Str(n))) = (a.first(), a.get(1))
         {
+            if Self::obj(x, tutorial::REF_SITEM).is_some() {
+                return Some(Value::Empty);
+            }
             if let Some(p) = Self::obj(x, REF_PLANET) {
                 if let Some(p) = self.w.planets.get_mut(&p) {
                     p.name = n.clone();
@@ -1984,7 +2142,8 @@ impl World {
     pub fn attach_scripts_with_mods(&mut self, files: BTreeMap<String, ScrFile>, extra: &[String]) {
         self.script_code = files
             .into_iter()
-            .map(|(k, f)| {
+            .map(|(k, mut f)| {
+                party_rules::repair(&k, &mut f);
                 let mut code = compile_file(f);
                 code.from_mod = extra.contains(&k);
                 // Своё у каждого игрока возвращает `own.rs`, а не сведения разговора.
@@ -2057,13 +2216,20 @@ impl World {
             .map(|r| r.file.clone())?;
         let compiled = self.script_code.get(&file).cloned()?;
         let previous = self.current_script.replace(script);
+        // Запуск за одного игрока: кто бы ни вызвал его код, `Player()` — он (`clan_story.rs`).
+        let owner = self.ai.scripts.scripts[script].owner;
+        let speaker = self.script_speaker;
+        if owner != 0 {
+            self.script_speaker = Some(owner);
+        }
         let own = self.own_enter(script);
         if std::ptr::eq(code, compiled.init.as_slice()) {
             self.own_start(&own);
         }
         let mut locals = std::mem::take(&mut self.ai.scripts.scripts[script].init_vars);
-        let shared = (!self.talk_views.is_empty() && self.script_flow.third_now.is_none())
-            .then(|| crate::talk::view::plain(&locals, &compiled.entry));
+        let seen = !self.talk_views.is_empty() && self.script_flow.third_now.is_none();
+        let shared =
+            (seen && owner == 0).then(|| crate::talk::view::plain(&locals, &compiled.entry));
         let note = self.step_before(code, &compiled, &locals);
         let mut globals = std::mem::take(&mut self.ai.scripts.globals);
         if let Some(v) = locals.iter_mut().find(|v| v.name == "CurShip") {
@@ -2138,6 +2304,9 @@ impl World {
             rec.init_vars = locals;
         }
         self.own_leave(own);
+        if owner != 0 {
+            self.script_speaker = speaker;
+        }
         if let Some(note) = note {
             let third = self.script_flow.third_now.is_some();
             self.step_note(&file, &compiled.counters, note, third);
@@ -2195,7 +2364,7 @@ impl World {
             } else {
                 players.any(|id| id == sid)
             };
-            if mine {
+            if mine && !self.story_silent(i) {
                 self.run_script_turn(i);
             }
         }
@@ -2215,8 +2384,10 @@ impl World {
                 i += 1;
                 continue;
             };
-            self.run_script_block(i, &c.turn, 0);
-            self.own_guest_days(i);
+            if !self.story_silent(i) {
+                self.run_script_block(i, &c.turn, 0);
+                self.own_guest_days(i);
+            }
             // Погибшие корабли уходят из скрипта; скрипт без кораблей удаляется.
             let ships = &self.ships;
             let rec = &mut self.ai.scripts.scripts[i];
@@ -2240,13 +2411,35 @@ impl World {
             return;
         }
         for sid in self.message_ships() {
+            if rec.owner != 0 && rec.owner != sid {
+                continue;
+            }
+            // Ключ у всех запусков файла один: задание другого запуска этого игрока остаётся.
+            let host = self.story_host() == Some(sid);
+            let kept: Vec<String> = (self.ai.scripts.scripts.iter())
+                .filter(|r| r.file == rec.file && r.owner != rec.owner)
+                .filter(|r| r.owner == sid || r.owner == 0 && host)
+                .flat_map(|r| r.ether.iter().map(|(k, _)| k.clone()))
+                .collect();
             let s = self.ships.get_mut(&sid).expect("корабль игрока");
             for m in &mut s.ai.messages {
-                if m.kind == 3 && rec.ether.iter().any(|(k, _)| *k == m.key) {
+                let ours = rec.ether.iter().any(|(k, _)| *k == m.key);
+                if m.kind == 3 && ours && !kept.contains(&m.key) {
                     m.set_kind_silent(5);
                 }
             }
         }
+    }
+
+    /// Снять скрипт номер `i` вместе с привязками его кораблей.
+    pub(crate) fn script_release(&mut self, i: usize) {
+        let rec = &self.ai.scripts.scripts[i];
+        let (file, ships) = (rec.file.clone(), rec.ships.clone());
+        for s in ships {
+            let player = (self.ships.get(&s.ship)).is_some_and(|x| self.is_player_ship(x));
+            (self.ai.script_ships).retain(|b| b.ship != s.ship || player && b.script != file);
+        }
+        self.remove_script(i);
     }
 
     /// Удалить скрипт номер `i`: сообщения его эфира вида 3 («текущее задание») — вид 5
@@ -2348,7 +2541,7 @@ impl World {
         {
             self.assign_targets_where(star, false, |_, s| s.id == id);
         }
-        self.script_day_aimed(i, id, aim && held);
+        self.script_day_aimed(i, id, aim);
     }
 
     /// Код дня состояний кораблей скриптов звезды `star` одним проходом после решений — без ИИ, который ведёт его в
@@ -2396,9 +2589,9 @@ impl World {
     }
 
     /// Код состояний у людей сейва, пока партия пуста;
-    /// у игроков партии он идёт в их сутках ([`World::player_day`]).
+    /// у игроков партии и у заведённого игрока в предпрогоне он идёт в их сутках ([`World::player_day`]).
     pub(crate) fn scripts_before_health(&mut self, include: impl Fn(StarId) -> bool) {
-        if !self.ai.scripts_on || !self.players.is_empty() {
+        if !self.ai.scripts_on || !self.players.is_empty() || self.ai.prerun {
             return;
         }
         let mut ids: Vec<_> = self
@@ -2441,6 +2634,7 @@ impl World {
             let code = self.script_code.get(file).cloned();
             if let Some(day) = code
                 .as_ref()
+                .filter(|_| !self.story_silent(i))
                 .and_then(|c| c.day.get(usize::try_from(state).ok()?))
             {
                 // Служебная переменная относится к текущему кораблю.
@@ -2468,7 +2662,6 @@ impl World {
         here.sort_by_key(|x| (x.list_pos, x.id));
         let todo: Vec<(usize, ShipId)> = here
             .iter()
-            .rev()
             .filter_map(|x| {
                 self.ai
                     .scripts
@@ -2479,7 +2672,7 @@ impl World {
             })
             .collect();
         for (i, ship) in todo {
-            self.script_day(i, ship);
+            self.script_day_aimed(i, ship, true);
         }
     }
 
@@ -2489,7 +2682,8 @@ impl World {
         self.script_day_aimed(i, ship, false);
     }
 
-    /// `aim` — с приказами состояния назначить цели орудий по звезде; у доминатора они только снимаются.
+    /// `aim` — с приказами состояния назначить цели орудий по звезде, если корабль и после кода под управлением скрипта
+    /// ([`Self::state_guns`]); без него действуют только группы-враги.
     fn script_day_aimed(&mut self, i: usize, ship: ShipId, aim: bool) {
         let Some(rec) = self.ai.scripts.scripts.get(i) else {
             return;
@@ -2509,14 +2703,28 @@ impl World {
             self.run_script_block(i, day, ship);
         }
         self.apply_state_order(ship);
-        if aim
-            && self.script_bound_to(ship)
+        if aim {
+            self.state_guns(ship);
+        } else {
+            self.state_targets(ship);
+        }
+    }
+
+    /// Орудия в приказах состояния — в конце суток скрипта и при каждой
+    /// смене состояния: у корабля под управлением скрипта, не доминатора, с надетым орудием — полное
+    /// назначение со своими тягами (у станции — та же проба «стреляет ли сегодня», что в своих сутках), затем группы-враги.
+    /// Код перевёл корабль в «обычный ИИ», и замка нет — только группы-враги.
+    pub(crate) fn state_guns(&mut self, ship: ShipId) {
+        let armed = |s: &Ship| {
+            (s.gear.equipment.iter()).any(|i| i.installed && crate::shipcmd::is_weapon(i.kind))
+        };
+        if self.script_holds(ship)
             && let Some(s) = self.ships.get(&ship)
             && s.look.label != crate::ai::view::LABEL_DOMINATOR
+            && armed(s)
         {
             if s.is_station() {
-                // Та же проба «стреляет ли сегодня», что в своих сутках станции, — с тягой её генератора.
-                self.station_script_aims(ship);
+                self.station_aims_now(ship);
             } else {
                 self.assign_targets_where(s.star, false, |_, s| s.id == ship);
             }
@@ -2807,6 +3015,9 @@ impl World {
         let Some(o) = self.script_state_order(ship) else {
             return;
         };
+        if ship == self.ai.bosses[0] && self.ships.get(&ship).is_some_and(|s| s.ai.absolute) {
+            return;
+        }
         // У доминатора при виде не 5 цели всех орудий снимаются; у босса их затем ставит своя
         // логика (конец решений звезды).
         if o != StateOrder::Ai
@@ -2822,7 +3033,6 @@ impl World {
         let Some(s) = self.ships.get(&ship) else {
             return;
         };
-        let blazer_absolute = ship == self.ai.bosses[0] && s.ai.absolute;
         // Приказы не ставятся в гипере и Блазеру с абсолютным приказом; транклюкаторам —
         // ставятся. Кораблю с замком приказа `OrderLock` (> 0) приказ состояния не ставится: замок отказывает всем
         // приказам, кроме прыжка в чёрную дыру; функции приказов скрипта снимают его на время вызова.
@@ -2831,7 +3041,6 @@ impl World {
             || s.hyper
             || s.ai.script_absolute != 0
             || self.is_player_ship(s)
-            || blazer_absolute
         {
             return;
         }
@@ -2858,6 +3067,10 @@ impl World {
                 Order::fly(x, y)
             }
             StateOrder::Land(Some(p)) | StateOrder::Place(Some(p)) => Order::land(p),
+            StateOrder::Jump(Some(z)) if z != s.star && s.speed <= 0.0 => {
+                self.give_order_unlocked(ship, order(OrderKind::Jump, z));
+                return;
+            }
             StateOrder::Jump(Some(z)) if z != s.star => order(OrderKind::Jump, z),
             StateOrder::Follow(g) => match self.group_leader(ship, g, s.star) {
                 Some(t) => order(OrderKind::Follow, t),
@@ -2867,11 +3080,18 @@ impl World {
         };
         if s.order.kind == want.kind
             && s.order.obj == want.obj
+            && (want.kind != OrderKind::Follow || (s.order.state == 0 && !s.ai.absolute))
             && (want.kind != OrderKind::Fly || (s.order.x == want.x && s.order.y == want.y))
         {
             return;
         }
-        self.give_order(ship, want);
+        let follow = want.kind == OrderKind::Follow;
+        if self.give_order(ship, want)
+            && follow
+            && let Some(s) = self.ships.get_mut(&ship)
+        {
+            s.ai.absolute = false;
+        }
     }
 
     /// Случайная точка места с центром `(x, y)` и радиусом `r` для корабля `s`:
@@ -2947,11 +3167,7 @@ impl World {
             list.push(id);
         }
         if st.pick_near {
-            for id in crate::ai::items::pickup_list(&v, s) {
-                if !list.contains(&id) {
-                    list.push(id);
-                }
-            }
+            crate::ai::items::add_near(&v, s, &mut list);
         }
         if let Some(s) = self.ships.get_mut(&ship) {
             s.ai.pickups = list;
@@ -2965,9 +3181,9 @@ impl World {
         match self.script_state_order(ship) {
             Some(StateOrder::Wait) => true,
             Some(StateOrder::Place(Some(p)) | StateOrder::Land(Some(p))) => s.planet == Some(p),
-            Some(StateOrder::Point(z, x, y, r, ..)) => {
-                s.star == z
-                    && !s.hyper
+            // Звезда места не проверяется.
+            Some(StateOrder::Point(_, x, y, r, ..)) => {
+                !s.hyper
                     && s.planet.is_none()
                     && s.docked.is_none()
                     && (s.x - x).powi(2) + (s.y - y).powi(2) <= r * r

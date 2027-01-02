@@ -270,10 +270,23 @@ impl Balance {
     /// Общая основа из Lang.dat, до явных настроек MVRules.
     pub fn read_item_tables(&mut self, shop: &crate::shopdata::ShopTables) {
         self.factors.read_hull_tables(shop);
+        // Базовый радиус торпеды берётся из её таблицы до наложения MVRules.
+        if let Some(&r) = shop
+            .item_levels
+            .get("Weapon.15.SecondaryDamageRadius")
+            .and_then(|v| v.first())
+            && (0.0..=10_000_000.0).contains(&r)
+        {
+            self.projectiles.splash = r;
+        }
         let number = |key: &str, lo: i32, hi: i32| {
             let x = *shop.item_levels.get(key)?.first()?;
             (x.fract() == 0. && (f64::from(lo)..=f64::from(hi)).contains(&x)).then_some(x as i32)
         };
+        if let Some(n) = number("GalaxyNews.MaxCntPlanetNews", 1, 100) {
+            self.bulletin.limit = n as usize;
+            self.economy.market.event_limit = n as usize;
+        }
         for (i, level) in self.economy.weapon_level.iter_mut().enumerate() {
             if let Some(x) = number(&format!("Weapon.{}.TechLevel", i + 1), 1, 9) {
                 *level = x as u8;
@@ -401,6 +414,20 @@ impl Balance {
         let pairs = &self.hull_price;
         f.ordered("Small", pairs.small, "Medium", pairs.medium)?;
         f.ordered("Medium", pairs.medium, "Large", pairs.large)?;
+        // Вычеты не должны делать множители цены отрицательными на нижнем пороге.
+        // Первое умножение округляется до f32, как в birth::hull_price.
+        f.ordered(
+            "SmallOffset",
+            pairs.small_offset,
+            "Small × SmallRate",
+            f64::from((pairs.small * pairs.small_rate) as f32),
+        )?;
+        f.ordered(
+            "MediumOffset",
+            pairs.medium_offset,
+            "Medium × MediumRate",
+            f64::from((pairs.medium * pairs.medium_rate) as f32),
+        )?;
 
         self.new_ship.visit(f)?;
         let pairs = &self.new_ship;

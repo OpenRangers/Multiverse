@@ -49,8 +49,10 @@ fn remove_script_module(w: &World, it: &mut GearItem) {
     let Some(link) = it.mm.take() else {
         return;
     };
-    if let Some(m) = usize::try_from(link.index - 1)
-        .ok()
+    if let Some(m) = link
+        .index
+        .checked_sub(1)
+        .and_then(|n| usize::try_from(n).ok())
         .and_then(|n| w.rules.shop.modules.get(n))
     {
         let undo = |n: f64, p: i32| rd((n / f64::from(p) * 100.0).max(1.0));
@@ -313,7 +315,7 @@ impl Host<'_> {
         let s = Self::obj(v, REF_SHIP)
             .and_then(|id| self.w.ships.get_mut(&id))
             .ok_or_else(|| format!("{name}: обращение к пустому"))?;
-        let take = a.get(1).map_or(0, Value::as_i64).max(0);
+        let take = a.get(1).map_or(0, Value::as_i64);
         let series = a.get(2).map_or(-1, Value::as_i64);
         let mut rest = take;
         let mut sum = 0i64;
@@ -330,7 +332,7 @@ impl Host<'_> {
                 rest -= n;
                 s.gear.equipment.remove(i);
             } else {
-                let left = n - rest;
+                let left = n.saturating_sub(rest).min(i64::from(i32::MAX));
                 it.size = left as i32;
                 it.price = (self.w.rules.balance.station_service.value * left)
                     .clamp(0, i64::from(i32::MAX)) as i32;
@@ -340,25 +342,19 @@ impl Host<'_> {
         Ok(Value::Int(if take > 0 { rest as i32 } else { sum as i32 }))
     }
 
-    /// `DropItemInSystem(звезда, предмет, x, y[, tx, ty])`: предмет вне корабля — в космос звезды в точку, итог —
-    /// номер в списке предметов звезды; с целью — «летящий» к точке цели (ложится в конце суток звезды), итог — номер в
-    /// списке летящих.
     fn drop_in_system(&mut self, a: &[Value]) -> Res {
         if a.len() < 4 {
             return Err(few("DropItemInSystem"));
         }
-        let (Some(star), Some(id)) = (
-            Self::obj(&a[0], super::REF_STAR),
-            Self::obj(&a[1], REF_ITEM),
-        ) else {
-            return Ok(Value::Empty);
-        };
-        if !self.w.stars.contains_key(&star) || !self.w.ai.script_items.contains_key(&id) {
-            return Ok(Value::Empty);
-        }
+        let from = (a[2].as_i64() as f64, a[3].as_i64() as f64);
         let (x, y, fly) = match (a.get(4), a.get(5)) {
             (Some(tx), Some(ty)) => (tx.as_f64(), ty.as_f64(), true),
-            _ => (a[2].as_f64(), a[3].as_f64(), false),
+            _ => (from.0, from.1, false),
+        };
+        let star = Self::obj(&a[0], super::REF_STAR).filter(|z| self.w.stars.contains_key(z));
+        let id = (self.item_ref(a.get(1))).filter(|i| self.w.ai.script_items.contains_key(i));
+        let (Some(star), Some(id)) = (star, id) else {
+            return Ok(if fly { Value::Int(0) } else { Value::Empty });
         };
         let mut item = self.w.ai.script_items.remove(&id).expect("проверено");
         item.installed = false;
@@ -403,8 +399,8 @@ impl Host<'_> {
                 .entry(star)
                 .or_default()
                 .push(crate::look::SpaceItem {
-                    x: a[2].as_f64(),
-                    y: a[3].as_f64(),
+                    x: from.0,
+                    y: from.1,
                     ..look
                 });
             n
@@ -492,99 +488,118 @@ impl Host<'_> {
         Ok(Value::Int(i32::from(old)))
     }
 
-    /// `ItemIsInUse(предмет[, корабль, надеть[, место]])`: надет — `место + 1`, нет — 0; с кораблём и флагом —
-    /// надеть или снять (у артефакта — флаг, у снаряжения — флаг и место `место − 1`), затем пересчёт корабля.
+    /// `ItemIsInUse(предмет[, корабль, надеть[, место]])`: надет — байт
+    /// ячейки + 1 (у орудия второй группы огня — от 129), нет — 0. С кораблём и флагом — надеть или снять; `место − 1`
+    /// пишется в ячейку целиком, без него ячейку даёт нормализация мест. Затем пересчёт корабля и событие 52.
     fn item_in_use(&mut self, a: &[Value]) -> Res {
         let v = a.first().ok_or_else(|| few("ItemIsInUse"))?;
         let Some(id) = Self::obj(v, REF_ITEM) else {
             return Ok(Value::Int(0));
         };
-        let ship = a.get(1).and_then(|v| Self::obj(v, REF_SHIP));
         let Some(it) = self.item_mut(id) else {
             return Ok(Value::Int(0));
         };
-        let kind = it.kind;
+        let gear = it.kind > 7;
+        let ship = (a.get(1).and_then(|v| Self::obj(v, REF_SHIP))).filter(|_| gear);
         let old = if it.installed {
-            i32::from(it.cell & 0x7F) + 1
+            i32::from(it.cell) + 1
         } else {
             0
         };
         if let (Some(sid), Some(on)) = (ship, a.get(2)) {
-            let place = a.get(3).map(|p| (p.as_i64() - 1).clamp(0, 0x7F) as u8);
-            let mut off: Vec<crate::model::GearItem> = Vec::new();
-            let in_ship = self.w.ships.get_mut(&sid).and_then(|s| {
-                let both = &mut *s.gear;
-                let gear = &mut both.equipment;
-                if let Some(index) = gear.iter().position(|i| i.id == id) {
-                    let weapon = crate::shipcmd::is_weapon(kind);
-                    // Стоящее в слоте снимается (45) и у того же предмета.
-                    if on.truthy() && gear[index].installed && (43..=49).contains(&kind) {
-                        off.push(gear[index].clone());
-                    }
-                    if on.truthy() && !gear[index].installed {
-                        if (43..=49).contains(&kind) {
-                            for other in gear.iter_mut().filter(|i| i.kind == kind) {
-                                if std::mem::replace(&mut other.installed, false) {
-                                    off.push(other.clone());
-                                }
-                            }
-                            gear[index].cell &= 0x80;
-                        } else if weapon {
-                            let mut mounted: Vec<_> = gear
-                                .iter_mut()
-                                .filter(|i| i.installed && crate::shipcmd::is_weapon(i.kind))
-                                .collect();
-                            mounted.sort_by_key(|i| i.cell & 0x7f);
-                            let slot = mounted.last().map_or(0, |i| ((i.cell & 0x7f) + 1).min(4));
-                            if let Some(last) = mounted.last_mut()
-                                && last.cell & 0x7f == slot
-                            {
-                                last.installed = false;
-                                off.push(last.clone());
-                            }
-                            gear[index].cell = (gear[index].cell & 0x80) | slot;
-                        }
-                    } else if !on.truthy() && gear[index].installed && weapon {
-                        let slot = gear[index].cell & 0x7f;
-                        for other in gear.iter_mut().filter(|i| {
-                            i.installed && crate::shipcmd::is_weapon(i.kind) && i.cell & 0x7f > slot
-                        }) {
-                            other.cell -= 1;
-                        }
-                    }
-                    Some(&mut gear[index])
-                } else {
-                    both.artifacts.iter_mut().find(|i| i.id == id)
-                }
-            });
-            if let Some(it) = in_ship {
-                let was = std::mem::replace(&mut it.installed, on.truthy());
-                if let (Some(p), false) = (place, (8..=41).contains(&it.kind)) {
-                    it.cell = (it.cell & 0x80) | p;
-                }
-                // Артефакт — событие всегда, снаряжение в слоте надевается заново.
-                let again = (8..=41).contains(&it.kind) || !off.is_empty();
-                let changed = (was != it.installed || again).then(|| it.clone());
-                // Нормализация мест снимает лишнее.
-                self.w.normalize_places(sid);
-                self.w.refresh(sid);
-                // Надел или снял (44, 45), затем 52 кораблю.
-                for it in &off {
-                    self.w.equip_event(it, false);
-                }
-                if let Some(it) = changed {
-                    self.w.equip_event(&it, it.installed);
-                }
-                let none = Value::Dword(0);
-                self.w.ship_note(
-                    sid,
-                    crate::scripts::events::ON_NON_STANDART_EQ_CHANGE,
-                    none.clone(),
-                    none,
-                    0,
-                );
+            // Место 0 пишет 255: старший бит — вторая группа огня.
+            let cell = a.get(3).map(|p| (p.as_i64() as u8).wrapping_sub(1));
+            let acts = self.wear_item(sid, id, on.truthy(), cell);
+            for (it, on) in &acts {
+                self.w.equip_event(it, *on);
             }
+            // Лишнее снимает нормализация мест, без событий.
+            self.w.normalize_places(sid);
+            self.w.refresh(sid);
+            let none = Value::Dword(0);
+            self.w.ship_note(
+                sid,
+                crate::scripts::events::ON_NON_STANDART_EQ_CHANGE,
+                none.clone(),
+                none,
+                0,
+            );
         }
         Ok(Value::Int(old))
+    }
+
+    /// Действие `ItemIsInUse`: надеть (`on`) или снять предмет `id` корабля `sid`; `cell` — его ячейка. Итог — события 45 и 44
+    /// по порядку; предмета у корабля нет — ничего.
+    fn wear_item(
+        &mut self,
+        sid: ShipId,
+        id: u32,
+        on: bool,
+        cell: Option<u8>,
+    ) -> Vec<(GearItem, bool)> {
+        use crate::shipcmd::is_weapon;
+        let mut acts = Vec::new();
+        let Some(s) = self.w.ships.get_mut(&sid) else {
+            return acts;
+        };
+        let gear = &mut *s.gear;
+        let art = gear.artifacts.iter().position(|i| i.id == id);
+        let (list, k) = match (art, gear.equipment.iter().position(|i| i.id == id)) {
+            (Some(k), _) => (&mut gear.artifacts, k),
+            (_, Some(k)) => (&mut gear.equipment, k),
+            _ => return acts,
+        };
+        let kind = list[k].kind;
+        let slot = (HULL..=DEFENSE).contains(&kind);
+        if on {
+            // Своё место освобождается, даже если стоит в нём сам предмет; у орудия при пяти надетых — последнее по
+            // списку снаряжения.
+            let off: Vec<usize> = if slot {
+                (0..list.len())
+                    .filter(|&n| list[n].kind == kind && list[n].installed)
+                    .collect()
+            } else if is_weapon(kind) {
+                let worn: Vec<usize> = (0..list.len())
+                    .filter(|&n| list[n].installed && is_weapon(list[n].kind))
+                    .collect();
+                worn.last()
+                    .filter(|_| worn.len() >= 5)
+                    .into_iter()
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for n in off {
+                list[n].installed = false;
+                acts.push((list[n].clone(), false));
+            }
+            list[k].installed = true;
+            if let Some(cell) = cell {
+                list[k].cell = cell;
+            }
+            acts.push((list[k].clone(), true));
+        } else if art.is_some() {
+            list[k].installed = false;
+            acts.push((list[k].clone(), false));
+        } else if slot {
+            // Снимается стоящее в месте этого вида, даже другой предмет.
+            for it in list.iter_mut().filter(|i| i.kind == kind && i.installed) {
+                it.installed = false;
+                acts.push((it.clone(), false));
+            }
+        } else if is_weapon(kind) && list[k].installed {
+            // Остальные орудия сдвигаются на его место.
+            let gap = list[k].cell & 0x7F;
+            for it in list.iter_mut() {
+                if it.installed && is_weapon(it.kind) && it.cell & 0x7F > gap {
+                    it.cell -= 1;
+                }
+            }
+            list[k].installed = false;
+            acts.push((list[k].clone(), false));
+        }
+        // Снять вещь без места (хлам, вещь задания, зонд) нельзя: признак остаётся.
+        acts
     }
 }

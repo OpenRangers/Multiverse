@@ -82,8 +82,11 @@ struct CommunityPick {
 /// Запуск боя: ключи лобби, зритель ли, карта.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
+    generation: u64,
     pub args: Vec<String>,
     pub spectate: bool,
+    /// Люди на стороне 1 в момент START. Поздний STATE уже может отражать уход игрока.
+    pub side_one_humans: Option<u8>,
 }
 
 /// Гость LAN-хозяина.
@@ -189,6 +192,7 @@ pub struct Lobby {
     /// Зрителем — по своему выбору (иначе бой зрителю предлагается кнопкой).
     choose_watch: bool,
     /// Бой ждёт запуска движка; бой зрителю предложен.
+    launch_generation: u64,
     pub launch: Option<Launch>,
     pub watch_offer: Option<Launch>,
     /// Движок открыт (ставит экран).
@@ -208,6 +212,9 @@ pub struct Lobby {
     pub modlib: ModLib,
     /// `MAPOFFER` карты библиотеки, которое ждёт её список (`cloudOfferWait`): имя, байт, sha256.
     lib_offer_wait: Option<(String, String, String)>,
+    /// Предложение, которое ждёт каталога, карты или её арта.
+    lib_target: Option<(String, String)>,
+    rx_failed: BTreeSet<String>,
     /// Миниатюры библиотеки, которые экран уже видел.
     thumbs_seen: u32,
     /// Выбор карты сообщества в пути и чем он кончился (забирает экран).
@@ -228,6 +235,8 @@ pub struct Lobby {
     pub gen_prog: mapgen::Progress,
     /// Файлы, которые мы просили (`MAPNEED`): имя → sha256; принимаемый файл; `START`, который ждёт файла.
     rx_want: BTreeMap<String, String>,
+    /// В LAN наборы новой карты могут быть предложены до самой карты и до STATE.
+    offered_sets: BTreeSet<String>,
     rx: Option<MapRx>,
     launch_after_map: Option<Launch>,
     /// Своя карта хозяина комнаты сервера: предложена серверу (`MAPPUT`), наборы моделей следом, ход выгрузки в
@@ -292,6 +301,7 @@ impl Lobby {
             pending_opts: Vec::new(),
             rejoining: false,
             choose_watch: false,
+            launch_generation: 0,
             launch: None,
             watch_offer: None,
             game_alive: false,
@@ -302,6 +312,8 @@ impl Lobby {
             mods_sent: None,
             mods_ask: None,
             modlib: ModLib::default(),
+            lib_target: None,
+            rx_failed: BTreeSet::new(),
             lib_offer_wait: None,
             thumbs_seen: 0,
             pick: None,
@@ -318,6 +330,7 @@ impl Lobby {
             host_state: None,
             gen_prog: mapgen::Progress::default(),
             rx_want: BTreeMap::new(),
+            offered_sets: BTreeSet::new(),
             rx: None,
             launch_after_map: None,
             cm_up_sent: String::new(),
@@ -787,8 +800,11 @@ impl Lobby {
                 if kit::seat_token_ok(at(1)) {
                     self.seat_token = at(1).to_string();
                     // Копия в папке пользователя: новый запуск клиента скажет жетон во `ENTER` (`TakeSeatToken`).
-                    if self.mode == Mode::Server {
-                        kit::keep_seat(&self.server_key(), self.room_id, &self.my_name, at(1));
+                    if self.mode == Mode::Server
+                        && let Err(e) =
+                            kit::keep_seat(&self.server_key(), self.room_id, &self.my_name, at(1))
+                    {
+                        self.notices.push(e);
                     }
                 }
             }
@@ -843,7 +859,7 @@ impl Lobby {
                 self.started = false;
                 self.battle_decided = false;
                 self.my_ready = false;
-                self.watch_offer = None;
+                self.reset_launch();
                 self.absent_mine = false;
                 self.absent_others.clear();
                 self.note(if self.spectator {
@@ -913,6 +929,27 @@ impl Lobby {
         let Some(s) = State::parse(t) else {
             return;
         };
+        if s.map_file != self.state.map_file {
+            if self
+                .lib_target
+                .as_ref()
+                .is_some_and(|(file, _)| *file != s.map_file)
+            {
+                self.lib_target = None;
+                self.lib_offer_wait = None;
+            }
+            // STATE снимает раздачу прежней карты. Хозяин больше не отвечает на её MAPNEED.
+            let keep = |file: &str| {
+                file == s.map_file
+                    || (mapfile::custom_map_name(&s.map_file) && self.offered_sets.contains(file))
+            };
+            self.rx_want.retain(|file, _| keep(file));
+            self.rx_failed.retain(|file| keep(file));
+            if self.rx.as_ref().is_some_and(|r| !keep(&r.file)) {
+                self.rx = None;
+            }
+            self.offered_sets.clear();
+        }
         // Новая генерация: полоса — с нуля, не со ста прошлой карты.
         if s.gen_busy && !self.state.gen_busy {
             self.gen_prog = mapgen::Progress {
@@ -940,6 +977,7 @@ impl Lobby {
             self.my_ready = s.slots[i].ready;
         }
         self.state = s;
+        self.resume_launch();
         if (self.map_absent || self.mods_waiting) && self.my_ready && self.my_slot.is_some() {
             self.set_ready(false);
         }
@@ -984,8 +1022,36 @@ impl Lobby {
             || maplib::mod_of_local_map(&self.mods, file).is_some()
     }
 
+    pub fn launch_current(&self, a: &Launch) -> bool {
+        self.started && self.gone.is_none() && self.launch_generation == a.generation
+    }
+
+    fn reset_launch(&mut self) {
+        self.launch_generation = self.launch_generation.wrapping_add(1);
+        self.launch = None;
+        self.watch_offer = None;
+        self.launch_after_map = None;
+    }
+
+    fn side_one_humans(&self) -> Option<u8> {
+        if self.mode != Mode::Server || self.rejoining || self.my_side != 1 {
+            return None;
+        }
+        let slots = &self.state.slots;
+        let mine = slots.get(self.my_slot?)?;
+        if mine.side != 1 || mine.kind != 'P' || mine.name != self.my_name {
+            return None;
+        }
+        let n = slots
+            .iter()
+            .filter(|s| s.side == 1 && s.kind == 'P')
+            .count();
+        (1..=wire::SEATS_PER_SIDE).contains(&n).then_some(n as u8)
+    }
+
     /// `START|сторона[|S]`: ключи боя; зритель не по выбору — бой предлагается кнопкой.
     fn start_line(&mut self, side: i32, spect: bool) {
+        self.reset_launch();
         self.started = true;
         self.battle_decided = false;
         self.verdict = None;
@@ -1011,21 +1077,37 @@ impl Lobby {
             fog: self.state.fog(),
         }
         .args();
-        let mut args = args;
-        args.extend(self.mods.engine_args(false));
         let l = Launch {
+            generation: self.launch_generation,
             args,
             spectate: spect,
+            side_one_humans: self.side_one_humans(),
         };
         if ask {
             self.watch_offer = Some(l);
             self.note("В этой комнате идёт бой. «СМОТРЕТЬ» — подключиться зрителем.");
-        } else if !self.rx_want.is_empty() {
-            // Файл карты комнаты ещё в пути (вернувшийся игрок и зритель получают `START` сразу за `MAPOFFER`): бой —
-            // когда файл ляжет (`MapRxDone`).
+        } else {
+            self.request_launch(l);
+        }
+        self.rejoining = false;
+    }
+
+    fn request_launch(&mut self, mut l: Launch) {
+        if !self.launch_current(&l) {
+            return;
+        }
+        if !self.rx_failed.is_empty() {
+            self.note("Игра не запущена: карта комнаты не принята.");
+        } else if self.lib_target.is_some()
+            || !self.rx_want.is_empty()
+            || self.mods_waiting
+            || self.room_fetch.is_some()
+        {
             self.launch_after_map = Some(l);
             self.note("Матч начался — бой запустится, когда карта комнаты скачается...");
         } else {
+            let spect = l.spectate;
+            l.args.extend(self.mods.engine_args(false));
             self.launch = Some(l);
             self.note(if spect {
                 "Подключаемся к бою зрителем..."
@@ -1035,7 +1117,12 @@ impl Lobby {
                 "Матч начался — запускаем бой..."
             });
         }
-        self.rejoining = false;
+    }
+
+    fn resume_launch(&mut self) {
+        if let Some(l) = self.launch_after_map.take() {
+            self.request_launch(l);
+        }
     }
 
     /// Движок закрылся: итог словами — в чат и строку состояния.
@@ -1359,6 +1446,13 @@ impl Lobby {
         for d in std::mem::take(&mut self.modlib.map_done) {
             match d.purpose {
                 Purpose::Offer(hash) => {
+                    if !self
+                        .lib_target
+                        .as_ref()
+                        .is_some_and(|(f, sha)| *f == d.map.name && *sha == hash)
+                    {
+                        continue;
+                    }
                     if d.ok {
                         self.up(format!("MAPOK|{}|{hash}", d.map.name));
                         self.note(format!("Карта комнаты «{}» есть.", d.map.title));
@@ -1391,7 +1485,11 @@ impl Lobby {
         if self.mode != Mode::Server || !self.modlib.server || !maplib::lib_name(file) {
             return false;
         }
+        self.lib_target = Some((file.into(), hash.into()));
         let known = self.modlib.lib_map(file).cloned();
+        if let Some(e) = &known {
+            self.modlib.replace_map_request(&e.path, hash);
+        }
         if !self.modlib.listed || (relist && known.as_ref().is_some_and(|e| e.sha != hash)) {
             if self.modlib.listed {
                 self.modlib.listed = false;
@@ -1401,6 +1499,7 @@ impl Lobby {
             return true;
         }
         let Some(e) = known else {
+            self.lib_target = None;
             return false;
         };
         if e.sha != hash {
@@ -1808,6 +1907,7 @@ impl Lobby {
         } else {
             "Моды комнаты включены на этот бой. Нажмите «ГОТОВ».".into()
         };
+        self.resume_launch();
         self.rev += 1;
     }
 
@@ -2143,7 +2243,7 @@ impl Lobby {
     pub fn watch(&mut self) {
         if let Some(l) = self.watch_offer.take() {
             self.choose_watch = true;
-            self.launch = Some(l);
+            self.request_launch(l);
         }
     }
 
@@ -2625,31 +2725,30 @@ impl Lobby {
         // Случайная или своя карта: не начинать, пока она генерируется или пока её нет у каждого сидящего гостя
         // (бой встал бы на штампе карты).
         if let Some(h) = self.host_state.as_ref()
-            && (h.gen_map || h.hand.as_ref().is_some_and(|x| x.cm))
+            && (h.gen_map
+                || mapfile::custom_map_name(&h.map.file)
+                || mapfile::gen_map_name(&h.map.file))
         {
-            if h.gen_map && (h.gen_busy || h.hand.is_none()) {
+            if h.gen_map && h.gen_busy {
                 self.note("Случайная карта ещё генерируется, подождите.");
                 return;
             }
-            let (file, sets): (String, Vec<String>) = h
+            let Some(hand) = h
                 .hand
                 .as_ref()
-                .map(|x| {
-                    let s = if x.cm {
-                        x.sets.iter().map(|s| s.0.clone()).collect()
-                    } else {
-                        vec![]
-                    };
-                    (x.file.clone(), s)
-                })
-                .unwrap_or_default();
+                .filter(|x| x.file == h.map.file && x.cm == mapfile::custom_map_name(&h.map.file))
+            else {
+                self.note("Бой не начать: выбранная карта не подготовлена для раздачи.");
+                return;
+            };
             let missing: Vec<(u32, String)> = h
                 .guests
                 .iter()
                 .filter(|(_, g)| {
                     g.joined
                         && g.slot.is_some()
-                        && (g.map_ok != file || sets.iter().any(|s| !g.sets_ok.contains(s)))
+                        && (g.map_ok != hand.file
+                            || hand.sets.iter().any(|(s, _, _)| !g.sets_ok.contains(s)))
                 })
                 .map(|(i, g)| (*i, g.name.clone()))
                 .collect();
@@ -2749,8 +2848,10 @@ impl Lobby {
         let mut args = args;
         args.extend(self.mods.engine_args(false));
         self.launch = Some(Launch {
+            generation: self.launch_generation,
             args,
             spectate: false,
+            side_one_humans: None,
         });
         self.note(format!(
             "Матч запущен ({humans} игрок(а) + ИИ). После боя можно сыграть «ЕЩЁ РАЗ»."
@@ -2763,6 +2864,7 @@ impl Lobby {
             return;
         }
         self.started = false;
+        self.reset_launch();
         self.state.seed = self.next_seed();
         for s in self.state.slots.iter_mut().filter(|s| s.kind == 'P') {
             s.ready = false;
@@ -2858,6 +2960,12 @@ impl Lobby {
         if self.kit_only {
             return;
         }
+        if mapfile::set_name(file) {
+            self.offered_sets.insert(file.into());
+        } else if self.state.map_file == file {
+            // Карта уже в STATE, её наборы не понадобятся при переходе к следующей карте.
+            self.offered_sets.clear();
+        }
         if !self.lib_offer(file, size, hash, true) {
             self.map_offer_plain(file, size, hash);
         }
@@ -2872,17 +2980,26 @@ impl Lobby {
         if (mapfile::custom_map_name(file) || set)
             && let Some(no) = self.cm_offer_problem(file, hash)
         {
+            self.map_rx_done(file, false, &no);
             self.note(format!("Карта комнаты не принята: {no}."));
             return;
         }
         let Some(dir) = self.map_dir() else {
             return;
         };
-        if std::fs::read(dir.join(file)).is_ok_and(|b| mapfile::sha256_hex(&b) == hash) {
+        if std::fs::read(dir.join(file)).is_ok_and(|b| {
+            mapfile::sha256_hex(&b) == hash
+                && if set {
+                    mapfile::set_sane(&b)
+                } else {
+                    mapfile::map_sane(&b)
+                }
+        }) {
             self.up(format!("MAPOK|{file}|{hash}"));
             if !set {
                 self.adopt_map();
             }
+            self.map_rx_done(file, true, "");
             return;
         }
         let kb = size.trim().parse::<i64>().unwrap_or(0) / 1024;
@@ -2957,7 +3074,7 @@ impl Lobby {
                 reason = "sha256 не сходится".into();
             } else if set && !mapfile::set_sane(&data) {
                 reason = "это не набор моделей".into();
-            } else if !set && !mapfile::sides_from(&data).is_some_and(|(s, _)| s.len() >= 2) {
+            } else if !set && !mapfile::map_sane(&data) {
                 reason = "это не карта на две стороны".into();
             } else if let Some(p) = (mapfile::custom_map_name(file) || set)
                 .then(|| self.cm_offer_problem(file, &sha))
@@ -3000,15 +3117,19 @@ impl Lobby {
 
     /// Файл, который мы просили, пришёл или не придёт: `START`, ждавший его, — дальше (`MapRxDone`).
     fn map_rx_done(&mut self, file: &str, ok: bool, why: &str) {
+        self.offered_sets.remove(file);
         self.rx_want.remove(file);
-        if self.launch_after_map.is_none() || (ok && !self.rx_want.is_empty()) {
-            return;
+        if self.lib_target.as_ref().is_some_and(|(f, _)| f == file) {
+            self.lib_target = None;
         }
-        let l = self.launch_after_map.take();
         if ok {
-            self.launch = l;
+            self.rx_failed.remove(file);
+            self.resume_launch();
         } else {
-            self.note(format!("Игра не запущена: карта не принята ({why})"));
+            self.rx_failed.insert(file.into());
+            if self.launch_after_map.take().is_some() {
+                self.note(format!("Игра не запущена: карта не принята ({why})"));
+            }
         }
     }
 
@@ -3391,11 +3512,9 @@ impl Lobby {
             h.gen_busy = false;
         }
         if let Some(e) = err {
-            if let Some(h) = self.host_state.as_mut() {
-                h.gen_map = false;
-            }
+            // Тем же путём, что при отмене: вернуть карту до генерации и её раздачу.
+            self.gen_off();
             self.announce(&format!("Не удалось сгенерировать карту: {e}"));
-            self.broadcast_state();
             return;
         }
         self.disk_rev += 1;

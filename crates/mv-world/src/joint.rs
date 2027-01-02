@@ -97,13 +97,19 @@ impl World {
                 continue;
             };
             let star = s.star;
-            let enemy_away = self
-                .ships
-                .get(&s.ai.enemy)
-                .is_some_and(|e| s.ai.enemy != 0 && (e.star != star || e.hyper));
+            // Упакованный дрон — враг в другой звезде.
+            let enemy_away = self.packed_drone(s.ai.enemy)
+                || (self.ships.get(&s.ai.enemy))
+                    .is_some_and(|e| s.ai.enemy != 0 && (e.star != star || e.hyper));
+            let on_packed =
+                in_space(s) && s.ai.script_absolute == 0 && self.order_on_packed(&s.order);
             let low_hull = hull_low(s, self.rules.balance.voyage.hull);
             if enemy_away && let Some(s) = self.ships.get_mut(&sid) {
                 s.ai.enemy = 0;
+            }
+            if on_packed && let Some(s) = self.ships.get_mut(&sid) {
+                s.order = Order::none().keeping_point(&s.order);
+                s.ai.absolute = false;
             }
             if low_hull && let Some(p) = self.players.values_mut().find(|p| p.ship == sid) {
                 p.auto = false;

@@ -1,13 +1,13 @@
 mod fire_weapon;
+mod moved;
 pub(crate) use fire_weapon::{FireFrame, Way};
+pub(crate) use moved::order_patches;
 
 use crate::ai::buy::{self, NO_DELTA, Shot};
 use crate::ai::power::{armor_of, defense_k_of, hull_susceptibility};
 use crate::ai::relation::relation;
 use crate::ai::rng::ShipRng;
-use crate::ai::view::{
-    LABEL_DOMINATOR, LABEL_MILITARY, LABEL_PIRATE, LABEL_RANGER, OWNER_DOMINATORS, View,
-};
+use crate::ai::view::{LABEL_MILITARY, LABEL_PIRATE, LABEL_RANGER, OWNER_DOMINATORS, View};
 use crate::asteroid::{Asteroid, DayEnv, PlanetCircle, RockDay};
 use crate::combat_events::{iref, mark, mref, none, sref, star_ref, weapon_marks};
 use crate::custom_weapons::gun_modules;
@@ -105,10 +105,11 @@ pub(crate) fn damage_bounds(w: &World, a: &Ship, it: &GearItem) -> (i32, i32) {
     (min, max)
 }
 
-/// Число атак орудия: `AttackCount` вида (у своего орудия — его запись) плюс `bonAttacks` модулей.
+/// Число атак орудия: `AttackCount` вида (у своего орудия — его запись) плюс `bonAttacks` особого,
+/// обычного и дополнительных модулей, как есть, без поправки акрина; не меньше 1.
 pub(crate) fn weapon_attacks(w: &World, it: &GearItem) -> i64 {
     let base = if it.kind == crate::custom_weapons::KIND {
-        w.custom_of(it).map_or(1, |cw| i64::from(cw.attacks.max(1)))
+        w.custom_of(it).map_or(1, |cw| i64::from(cw.attacks))
     } else {
         w.cfg_lang
             .get(&format!(
@@ -119,7 +120,7 @@ pub(crate) fn weapon_attacks(w: &World, it: &GearItem) -> i64 {
             .map_or(1, i64::from)
     };
     // Модули приходят и из присланного файла: без предела одно число заводило миллиарды выстрелов.
-    (base + i64::from(w.item_bonus(it, "bonAttacks"))).min(ATTACKS_MAX)
+    (base + w.modules_sum(it, "bonAttacks")).clamp(1, ATTACKS_MAX)
 }
 
 const ATTACKS_MAX: i64 = 255;
@@ -191,6 +192,8 @@ pub struct CombatDay {
     pub drops: Vec<Dropped>,
     /// Начало полёта предметов скрипта. Сами предметы уже в звезде.
     pub script_drops: Vec<(usize, mv_film::EventKind)>,
+    /// Вид и запись каждого из них.
+    pub(crate) thrown: Vec<(crate::look::SpaceItem, GearItem)>,
     /// Убийства — для отношений.
     pub kills: Vec<Kill>,
     /// Счётчик «следующий id предмета» после боя.
@@ -298,8 +301,8 @@ pub(crate) struct Gun {
     pub(crate) radius2: f64,
     /// Коэффициент добычи минералов `K`.
     pub(crate) mining: f64,
-    /// Рисунки выстрела, побочного попадания и «области».
-    pub(crate) looks: [ShotEffect; 3],
+    /// Рисунки выстрела и побочного попадания.
+    pub(crate) looks: [ShotEffect; 2],
 }
 
 impl Gun {
@@ -544,10 +547,15 @@ pub(crate) fn dom_series(s: &Ship) -> Option<u8> {
 /// Поля, которые меняет бой: прочность, мощность двигателя, состояние, поломка и цель предметов, трюм, генератор, «враг», отношения, давление набега. Списки предметов меняются
 /// только у погибших (выпадение), а их убирает конец суток.
 fn copy_fight(s: &mut Ship, c: &Ship) {
-    for (it, x) in s.gear.equipment.iter_mut().zip(&c.gear.equipment) {
-        if it.id != x.id || it.kind != x.kind {
+    for (i, it) in s.gear.equipment.iter_mut().enumerate() {
+        // Обычно предмет на своём месте; код боя мог поменять порядок. Без номера — только по месту.
+        let same = |x: &&GearItem| x.id == it.id && x.kind == it.kind;
+        let gear = &c.gear.equipment;
+        let Some(x) =
+            (gear.get(i).filter(same)).or_else(|| gear.iter().find(same).filter(|x| x.id != 0))
+        else {
             continue;
-        }
+        };
         it.hp = x.hp;
         it.out = x.out;
         it.condition = x.condition;
@@ -573,12 +581,14 @@ fn copy_fight(s: &mut Ship, c: &Ship) {
     }
     s.ai.rng = c.ai.rng;
     s.ai.cargo = c.ai.cargo;
+    s.ai.dropped.clone_from(&c.ai.dropped);
     s.gear.cargo = c.gear.cargo;
     // Деньги пиратской лицензии за убитых военных.
     let paid = crate::aidata::LICENSE_MONEY;
     s.ai.policies[paid] = c.ai.policies[paid];
     // Заходы перехватчиков и их источник.
     s.ai.swarm = c.ai.swarm;
+    s.ai.swarm_paid = c.ai.swarm_paid;
     s.ai.enemy = c.ai.enemy;
     s.ai.pressure = c.ai.pressure;
     s.ai.relations = c.ai.relations.clone();
@@ -797,7 +807,7 @@ impl World {
             }
             // Урон шока — на шаге `4 · ⌊шагов / 5⌋`.
             if c == 4 * (steps / 5) {
-                f.swarm_energy();
+                f.swarm_energy(k);
                 f.shock_step(k);
             }
             if !still {
@@ -1131,7 +1141,9 @@ pub(crate) struct Fight<'a> {
     pub(crate) w: &'a mut World,
     pub(crate) plans: std::borrow::Cow<'a, BTreeMap<ShipId, Plan>>,
     pub(crate) steps: usize,
-    hooks: crate::hook::HookRun,
+    /// Отдельный FireWeapon между сутками звезды игрока.
+    pub(crate) between_player_days: bool,
+    pub(crate) hooks: crate::hook::HookRun,
     /// Копии кораблей звезды в космосе.
     pub(crate) work: BTreeMap<ShipId, Ship>,
     /// Те же корабли в порядке списка звезды.
@@ -1183,6 +1195,11 @@ pub(crate) struct Fight<'a> {
     pub(crate) dropper: ShipId,
     /// Корабли, чья гибель сейчас исполняется: урон из кода выброса их не трогает — запись корабля вынута.
     pub(crate) falling: Vec<ShipId>,
+    /// Разбитые записью `HullHP` в идущих сутках с плёнкой: ссылки на них снимаются, как только код кончился
+    /// ([`World::forget_broken`]).
+    pub(crate) forgotten: Vec<ShipId>,
+    /// Кто к идущему шагу уже ушёл, сел, пришёл или долетел: поля движения, какими их видят коды ([`moved`]).
+    pub(crate) moved: BTreeMap<ShipId, moved::Moved>,
 }
 
 impl<'a> Fight<'a> {
@@ -1244,6 +1261,7 @@ impl<'a> Fight<'a> {
             w,
             plans: std::borrow::Cow::Borrowed(plans),
             steps,
+            between_player_days: false,
             work,
             order,
             dead: BTreeMap::new(),
@@ -1277,6 +1295,8 @@ impl<'a> Fight<'a> {
             next_missile,
             dropper: 0,
             falling: Vec::new(),
+            forgotten: Vec::new(),
+            moved: BTreeMap::new(),
         }
     }
 
@@ -1377,7 +1397,7 @@ fn space_film_events(events: &mut [Ev], targets: &BTreeMap<(ShipId, usize), (u8,
 
 impl Fight<'_> {
     /// Подбор в конце шага, после выстрелов и аур.
-    fn hook_step(&mut self, step: usize) {
+    pub(crate) fn hook_step(&mut self, step: usize) {
         let start = self.hooks.out.picked.len();
         self.hooks
             .step(&self.work, &self.plans, step, &self.dead, &self.gone);
@@ -1608,7 +1628,8 @@ impl Fight<'_> {
                 .iter()
                 .find(|&&(kind, _)| kind == 39)
                 .map_or(0, |&(_, value)| value.min(SHIP_ATTACKS_MAX));
-            for _ in 0..bonus.saturating_add(1) {
+            let passes = bonus.saturating_add(1);
+            for _ in 0..passes {
                 let Some(s) = self.work.get(&id) else {
                     break;
                 };
@@ -1648,7 +1669,7 @@ impl Fight<'_> {
                         .equipment
                         .get(current)
                         .filter(|it| !self.w.missile_gun(it))
-                        .map_or(0, |it| (weapon_attacks(self.w, it) - 1).max(0));
+                        .map_or(0, |it| weapon_attacks(self.w, it) - 1);
                     for _ in 0..=extra {
                         events.push(Ev {
                             step: shot_step(speed, self.steps),
@@ -1657,7 +1678,7 @@ impl Fight<'_> {
                             weapon,
                         });
                     }
-                    self.wear(id, current);
+                    self.wear(id, current, passes);
                 }
             }
         }
@@ -1684,30 +1705,38 @@ impl Fight<'_> {
         }
     }
 
-    /// Цель орудия в назначенном выстреле: у сломанного за сутки — из плана.
+    /// Цель орудия в назначенном выстреле — из плана: у события она своя. Поломка, и новое
+    /// назначение целей посреди суток её не меняют, снимает её только гибель
+    /// или пропажа самой цели.
     pub(crate) fn gun_target(&self, ship: ShipId, it: &GearItem) -> (u8, u32) {
-        if it.broken {
-            self.planned.get(&(ship, it.id)).copied().unwrap_or((0, 0))
-        } else {
-            it.target
+        let planned = self.planned.get(&(ship, it.id)).copied();
+        planned.unwrap_or(it.target)
+    }
+
+    /// Убранная из звезды цель исчезает и у снарядов сразу, до следующего наведения.
+    pub(crate) fn unplan(&mut self, target: (u8, u32)) {
+        for flight in &mut self.flights {
+            let m = &mut flight.m;
+            for t in [&mut m.target, &mut m.prev_target] {
+                if *t == target {
+                    *t = (0, 0);
+                }
+            }
+        }
+        for t in self.planned.values_mut().filter(|t| **t == target) {
+            *t = (0, 0);
         }
     }
 
-    /// Цель убрана из звезды — снимается и у назначенных выстрелов.
-    pub(crate) fn unplan(&mut self, target: (u8, u32)) {
-        self.planned.retain(|_, t| *t != target);
-    }
-
-    /// Износ орудия стрелка за событие (раздел 6): `U · 2` генератора стрелка, на число атак орудия — и дальше общее
-    /// правило износа «использование»: у игрока — сложность, болезнь и стимулятор. У доминатора
-    /// износа и тяги нет.
-    fn wear(&mut self, id: ShipId, slot: usize) {
+    /// Износ орудия стрелка за событие (раздел 6): `U · 2` генератора стрелка, на число заходов корабля `passes`, если их
+    /// больше одного, — и дальше общее правило износа «использование»: у игрока — сложность, болезнь и стимулятор. У доминатора износа и тяги нет.
+    fn wear(&mut self, id: ShipId, slot: usize, passes: i32) {
         let w = &*self.w;
         let Some(s) = self.work.get_mut(&id) else {
             return;
         };
         // По виду корабля: у доминаторов модов с другим владельцем (клисаны ShuKlissan) износа и тяги тоже нет.
-        if s.owner == OWNER_DOMINATORS || s.look.label == LABEL_DOMINATOR {
+        if dominator(s) {
             return;
         }
         let mut rng = ShipRng(s.ai.rng);
@@ -1723,14 +1752,18 @@ impl Fight<'_> {
         } else {
             1.0
         };
-        let x = u * w.rules.balance.combat.weapon_wear * ill / weapon_attacks(w, it).max(1) as f64;
+        let x = u * w.rules.balance.combat.weapon_wear * ill / f64::from(passes.max(1));
         self.wear_item(id, false, slot, x, crate::scripts::events::ON_REDUCE_EQ_USE);
         self.break_message(id, item, "BrokenInUse");
     }
 
     /// Для уже назначенного выстрела посадка, уход в гипер и вход в дыру ссылку не снимают: севший и ушедший — в
-    /// последнем узле своего пути.
+    /// последнем узле своего пути. Выстрел скрипта (`FireWeapon`) не смотрит и этого: разбитый, стоящий на планете, у
+    /// станции или в гипере стреляет и получает прямое попадание там, где записан.
     pub(crate) fn firing_position(&self, id: ShipId, k: usize) -> Option<(f64, f64)> {
+        if self.script_gun.is_some() {
+            return self.work.contains_key(&id).then(|| self.last_pos(id, k));
+        }
         self.position_at(id, k, true)
     }
 
@@ -1771,8 +1804,11 @@ impl Fight<'_> {
         if leaves && k >= leaves_at && !shot {
             return None;
         }
-        let n = k.min(stop);
-        Some(if n == 0 {
+        Some(self.path_point(id, p, k.min(stop)))
+    }
+
+    fn path_point(&self, id: ShipId, p: &Plan, n: usize) -> (f64, f64) {
+        if n == 0 {
             (p.start.x, p.start.y)
         } else {
             self.w
@@ -1782,7 +1818,7 @@ impl Fight<'_> {
                 .and_then(|path| path.get(n - 1))
                 .unwrap_or(&p.nodes[n - 1])
                 .pt()
-        })
+        }
     }
 
     /// «Бой с игроком»: выстрел прямого орудия по кораблю, попадание снаряда в игрока,
@@ -1866,9 +1902,11 @@ impl Fight<'_> {
     }
 
     fn fired_weapon(&self, e: &Ev) -> Option<&GearItem> {
-        self.script_gun
-            .as_ref()
-            .or_else(|| self.work.get(&e.ship)?.gear.equipment.get(e.slot))
+        self.script_gun.as_ref().or_else(|| {
+            let s = self.work.get(&e.ship)?;
+            let slot = gear_slot(s, e.slot, e.weapon)?;
+            s.gear.equipment.get(slot)
+        })
     }
 
     /// Общая часть обычного и скриптового выстрела.
@@ -1912,12 +1950,11 @@ impl Fight<'_> {
         self.flag_fight(e.ship, target);
         self.camera_event(k, target, b, a);
         self.shot_camera(k, e.ship, Some(gun.shot), a, b);
-        let [main, side, around] = gun.looks;
+        let [main, side] = gun.looks;
         self.vis = Vis {
             from: e.ship,
             effect: main,
             palette: gun.palette,
-            // Выстрел без рисунка со звуком — признак «области» 63 (ниже).
             sound: main != ShotEffect::NoGraph,
         };
         self.shot_hits.clear();
@@ -1934,9 +1971,10 @@ impl Fight<'_> {
                 }
             }
             Shot::Area => {
-                // Вокруг стрелка: у 62 блок 12, у 63 только число и «область» 13 на стрелке; звук — у первого.
+                // Вокруг стрелка: у 62 блок 12, у 63 только число, а на самом стрелке — кольцо блока 13 со звуком. Звук попадания — у первого.
+                self.area_flash(e, e.ship, gun, k);
                 self.vis.effect = side;
-                self.vis.sound = side != ShotEffect::NoGraph || around == ShotEffect::Block(13);
+                self.vis.sound = side != ShotEffect::NoGraph;
                 for t in self.near(a, r2, k, &[e.ship]) {
                     self.hit(e, t, 1.0, None, t == target, k);
                     self.vis.sound = false;
@@ -2214,18 +2252,8 @@ impl Fight<'_> {
         let fallback = s.map_or((0.0, 0.0), |s| (s.x, s.y));
         match self.plans.get(&id) {
             Some(p) => {
-                let n = k.min(p.stop.min(p.nodes.len()));
-                if n == 0 {
-                    (p.start.x, p.start.y)
-                } else {
-                    self.w
-                        .ai
-                        .script_paths
-                        .get(&id)
-                        .and_then(|path| path.get(n - 1))
-                        .unwrap_or(&p.nodes[n - 1])
-                        .pt()
-                }
+                let n = self.walked(id, k).min(p.stop).min(p.nodes.len());
+                self.path_point(id, p, n)
             }
             None => fallback,
         }
@@ -2285,6 +2313,7 @@ impl Fight<'_> {
                 continue;
             };
             s.ai.swarm.0 = 0;
+            s.ai.swarm_paid = false;
             let (mut damage, mut killed) = (0, false);
             if let Some(h) = s.gear.equipment.iter_mut().find(|i| i.kind == HULL) {
                 let after = (h.hp - dmg).max(0);
@@ -3249,7 +3278,7 @@ impl Fight<'_> {
     /// Гибель в очереди на четверти и в конце суток: корабли с признаком «к уничтожению» по порядку списка —
     /// корпус 0, ссылки звезды снимаются; убийцы нет — ни наград, ни отношений, ни выпадения.
     pub(crate) fn queued_deaths(&mut self, ids: &[ShipId], k: usize) {
-        for &id in ids {
+        for id in ids.iter().copied().chain(self.order.clone()) {
             if self.dead.contains_key(&id) {
                 continue;
             }
@@ -3306,8 +3335,14 @@ impl Fight<'_> {
     }
 
     /// Игрок, сутки которого начались не на экране системы: на планете, у станции, в гипере (и сутки взлёта и прилёта).
+    /// Взлёт после планетарного боя с Терроном — уже с него.
     pub(crate) fn off_map(&self, id: ShipId) -> bool {
-        (self.w.ships.get(&id)).is_some_and(|s| self.w.is_player_ship(s) && !in_space(s))
+        let terron = self.w.ai.bosses[2];
+        let from_terron = |s: &Ship| {
+            terron != 0 && s.docked == Some(terron) && s.order.kind == OrderKind::TakeOff
+        };
+        (self.w.ships.get(&id))
+            .is_some_and(|s| self.w.is_player_ship(s) && !in_space(s) && !from_terron(s))
     }
 
     /// Конец суток звезды: гибнет каждый корабль её списка с прочностью ≤ 0, а не только убитые этим боем —
@@ -3401,7 +3436,7 @@ impl Fight<'_> {
             let left = (was - dmg).max(i32::from(boss)).min(was);
             // Событие гибели — до снижения прочности.
             if left == 0 {
-                self.event(t, Fire::new(ON_DEATH, sref(id), none(), 0));
+                self.event(t, Fire::new(ON_DEATH, none(), sref(id), 0));
                 if let Some(s) = self.work.get_mut(&t) {
                     s.ai.death_cause = crate::aidata::DEATH_EXPLOSION;
                 }
@@ -3453,13 +3488,7 @@ impl Fight<'_> {
                 continue;
             };
             let p = crate::effects::effect_round(s, crate::effects::SHOCK);
-            let hp = s
-                .gear
-                .equipment
-                .iter()
-                .find(|i| i.kind == HULL)
-                .map_or(0, |h| h.hp);
-            if p < 1 || !crate::ship_talk::in_open_space(s) || hp <= 1 {
+            if p < 1 || self.at(id, k).is_none() || Self::hull_hp(s) < 1 {
                 continue;
             }
             let mut rng = ShipRng(s.ai.rng);
@@ -3492,7 +3521,7 @@ impl Fight<'_> {
             {
                 0
             } else {
-                rd(v).min(hp - 1)
+                rd(v)
             };
             if dmg <= 0 {
                 if let Some(s) = self.work.get_mut(&id) {
@@ -3527,11 +3556,11 @@ impl Fight<'_> {
             let Some(b) = self.work.get(&id).cloned() else {
                 continue;
             };
-            if b.ai.swarm.0 <= 0 || !crate::ship_talk::in_open_space(&b) {
+            if b.ai.swarm.0 <= 0 || self.at(id, k).is_none() {
                 continue;
             }
             let sid = b.ai.swarm.1;
-            if sid != 0 && !self.out.swarm.contains(&(id, sid)) {
+            if !self.out.swarm.contains(&(id, sid)) {
                 self.out.swarm.push((id, sid));
             }
             let a = self
@@ -3622,8 +3651,9 @@ impl Fight<'_> {
 
     /// Расход энергии перехватчиков на шаге `4 · (S div 5)`: у цели в обычном космосе, не погибшей, с источником —
     /// у источника энергия ≥ 3: −3 и заходов −1; иначе энергия источника 0 и заходов 0. Заходов 0 — источник снимается:
-    /// снятые жаром перехватчики ([`Self::heat`]) эти 3 ещё стоят.
-    fn swarm_energy(&mut self) {
+    /// снятые жаром перехватчики ([`Self::heat`]) эти 3 ещё стоят. Источника нет — заход не вычитается, кроме
+    /// перехватчиков погибшего игрока партии: их заходы оплачены при выпуске.
+    fn swarm_energy(&mut self, k: usize) {
         for id in self.order.clone() {
             if self.dead.contains_key(&id) || self.stands_still(id) {
                 continue;
@@ -3632,10 +3662,11 @@ impl Fight<'_> {
                 continue;
             };
             let sid = b.ai.swarm.1;
-            if sid == 0 || !crate::ship_talk::in_open_space(b) {
+            let bereft = b.ai.swarm_paid;
+            if (sid == 0 && !bereft) || self.at(id, k).is_none() {
                 continue;
             }
-            let paid = {
+            let paid = bereft || {
                 // Источник вне этой звезды — запись мира (в бою звезды его копии нет).
                 let src = if self.work.contains_key(&sid) {
                     self.work.get_mut(&sid)
@@ -3659,7 +3690,7 @@ impl Fight<'_> {
             };
             b.ai.swarm.0 = if paid { b.ai.swarm.0 - 1 } else { 0 };
             if b.ai.swarm.0 <= 0 {
-                b.ai.swarm = (0, 0);
+                crate::flagship::set_swarm(b, 0, 0);
             }
         }
     }
@@ -3834,15 +3865,12 @@ impl Fight<'_> {
             .filter_map(|id| self.work.get(id))
             .any(|b| {
                 b.id != not
-                    && !self.dead.contains_key(&b.id)
                     && b.look.dominator == Some((6, series))
-                    && in_space(b)
                     && Self::hull_hp(b) > 0
-                    && {
-                        let q = self.last_pos(b.id, k);
+                    && self.at(b.id, k).is_some_and(|q| {
                         (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
                             <= penalties.radius * penalties.radius
-                    }
+                    })
             })
     }
 
@@ -3865,10 +3893,9 @@ impl Fight<'_> {
             let Some((6, palette)) = s.look.dominator else {
                 continue;
             };
-            if self.dead.contains_key(&ship) || !in_space(s) || Self::hull_hp(s) <= 0 {
+            let Some((x, y)) = self.at(ship, k).filter(|_| Self::hull_hp(s) > 0) else {
                 continue;
-            }
-            let (x, y) = self.last_pos(ship, k);
+            };
             self.out.events.push((
                 k,
                 EventKind::RadialEffect {
@@ -3890,9 +3917,9 @@ impl Fight<'_> {
             let Some(s) = self.work.get(&id) else {
                 continue;
             };
-            if self.dead.contains_key(&id) || !in_space(s) || Self::hull_hp(s) <= 0 {
+            let Some(p) = self.at(id, k).filter(|_| Self::hull_hp(s) > 0) else {
                 continue;
-            }
+            };
             let Some((kind, series)) = s.look.dominator else {
                 continue;
             };
@@ -3926,23 +3953,19 @@ impl Fight<'_> {
             if kind != 6 {
                 continue;
             }
-            let p = self.last_pos(id, k);
             let victims: Vec<ShipId> = self
                 .order
                 .iter()
                 .filter_map(|x| self.work.get(x))
                 .filter(|t| {
                     t.id != id
-                        && !self.dead.contains_key(&t.id)
-                        && in_space(t)
                         && Self::hull_hp(t) > 0
                         && !matches!(t.look.dominator, Some((0 | 6, _)))
-                        && {
-                            let q = self.last_pos(t.id, k);
+                        && self.at(t.id, k).is_some_and(|q| {
                             (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)
                                 <= self.w.rules.balance.hits.radius
                                     * self.w.rules.balance.hits.radius
-                        }
+                        })
                 })
                 .map(|t| t.id)
                 .collect();

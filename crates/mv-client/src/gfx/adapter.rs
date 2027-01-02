@@ -151,10 +151,15 @@ fn report(info: &AdapterInfo, windowed: bool) {
 }
 
 /// `soft` — годится и адаптер без видеокарты; выбранный самим игроком — всегда.
-pub(super) fn open(window: Option<&Arc<Window>>, soft: bool) -> anyhow::Result<Opened> {
+pub(super) fn open(
+    window: Option<&Arc<Window>>,
+    size: (u32, u32),
+    soft: bool,
+) -> anyhow::Result<Opened> {
     let driver = DRIVER.get().copied().unwrap_or_default();
     select(
         window,
+        size,
         driver,
         GpuLimits::current(),
         soft || driver == Driver::Warp,
@@ -162,6 +167,7 @@ pub(super) fn open(window: Option<&Arc<Window>>, soft: bool) -> anyhow::Result<O
 }
 pub(super) fn select(
     window: Option<&Arc<Window>>,
+    size: (u32, u32),
     driver: Driver,
     limits: GpuLimits,
     soft: bool,
@@ -249,8 +255,9 @@ pub(super) fn select(
                 reasons.push(format!("{name} — нет подходящего формата окна"));
                 continue;
             }
-            if adapter.limits().max_texture_dimension_2d < 2048 {
-                reasons.push(format!("{name} — размер текстуры меньше 2048"));
+            let limit = limits.request(adapter.limits()).max_texture_dimension_2d;
+            if let Err(e) = super::check_frame(size, limit) {
+                reasons.push(format!("{name} — {e}"));
                 continue;
             }
             match open_device(&adapter, limits) {

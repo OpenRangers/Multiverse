@@ -375,7 +375,8 @@ pub struct BugReport {
     down: Option<Hit>,
     shot: Option<Vec<u8>>,
     save: Save,
-    pending: Option<Outgoing>,
+    // На каждое открытие сервер отвечает по порядку, даже если окно уже закрыто.
+    unanswered: usize,
     waiting_since: Option<Instant>,
     /// Просили приложить сохранение, а отчёт ушёл без него — почему.
     lost_save: Option<String>,
@@ -384,7 +385,7 @@ pub struct BugReport {
     /// Текст отчёта, который сейчас уходит; не дошёл — вернётся в поле.
     sent: String,
     /// Текст отчёта, который не дошёл, пока в поле набран другой: встанет в поле, когда оно опустеет.
-    returned: Option<String>,
+    returned: VecDeque<String>,
     queue: VecDeque<Job>,
     /// Раньше этого мига следующий отчёт не уходит ([`NEXT`]).
     next_at: Option<Instant>,
@@ -502,13 +503,13 @@ impl BugReport {
             down: None,
             shot: None,
             save: Save::None,
-            pending: None,
+            unanswered: 0,
             waiting_since: None,
             lost_save: None,
             toast: None,
             rx: None,
             sent: String::new(),
-            returned: None,
+            returned: VecDeque::new(),
             queue: VecDeque::new(),
             next_at: None,
             meta: String::new(),
@@ -565,6 +566,7 @@ impl BugReport {
         self.shot = im.and_then(|im| crate::screenshot::jpeg(im, 85).ok());
         self.phase = Phase::Open;
         self.save = Save::Asked(now);
+        self.unanswered += 1;
         self.caret_at = now;
         self.touch();
         // Поле могли стереть руками, пока недошедший отчёт ждал места.
@@ -574,6 +576,13 @@ impl BugReport {
 
     /// Ответ сервера на `ClientMsg::BugSave`.
     pub fn set_save(&mut self, gz: Vec<u8>, error: Option<String>) {
+        if self.unanswered == 0 {
+            return;
+        }
+        self.unanswered -= 1;
+        if self.unanswered != 0 {
+            return;
+        }
         if !matches!(self.save, Save::Asked(_)) {
             return;
         }
@@ -591,7 +600,6 @@ impl BugReport {
         self.down = None;
         self.shot = None;
         self.save = Save::None;
-        self.pending = None;
         self.waiting_since = None;
         self.touch();
         Some(Act::Closed)
@@ -604,16 +612,6 @@ impl BugReport {
         }
         self.phase = Phase::Waiting;
         self.waiting_since = Some(now);
-        self.pending = Some(Outgoing {
-            text: self.text.trim_end().to_string(),
-            shot: if self.checks[0] {
-                self.shot.clone()
-            } else {
-                None
-            },
-            log: self.checks[2],
-            ..Outgoing::default()
-        });
         self.touch();
         self.tick(now)
     }
@@ -647,10 +645,7 @@ impl BugReport {
                     },
                 },
                 Err(e) => {
-                    self.returned = Some(match self.returned.take() {
-                        Some(old) => format!("{old}\n\n{sent}"),
-                        None => sent,
-                    });
+                    self.returned.push_back(sent);
                     self.give_back();
                     Toast {
                         text: format!("Отчёт не отправлен: {e}"),
@@ -694,7 +689,12 @@ impl BugReport {
         if !ready {
             return None;
         }
-        let mut o = self.pending.take().unwrap_or_default();
+        let mut o = Outgoing {
+            text: self.text.trim_end().to_string(),
+            shot: self.shot.take().filter(|_| self.checks[0]),
+            log: self.checks[2],
+            ..Outgoing::default()
+        };
         if want_save {
             match std::mem::replace(&mut self.save, Save::None) {
                 Save::Got(gz) => o.save = Some(gz),
@@ -738,7 +738,7 @@ impl BugReport {
     fn give_back(&mut self) {
         if self.phase != Phase::Waiting
             && self.text.trim().is_empty()
-            && let Some(t) = self.returned.take()
+            && let Some(t) = self.returned.pop_front()
         {
             self.pos = t.chars().count();
             self.text = t;
@@ -1449,20 +1449,38 @@ fn lost_save(o: &Outgoing) -> Option<String> {
 /// Отчёт хабу: опись, вложения кусками, ответ — номер отчёта. Ответ читается и пока вложения идут: отказ сервер шлёт
 /// сразу, и после него запись обрывается.
 async fn upload(addr: &str, msg: &ClientMsg, data: &[Vec<u8>]) -> Result<u32, String> {
-    let mut s = match tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(addr)).await {
+    let s = match tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(format!("нет связи с сервером {addr}: {e}")),
         Err(_) => return Err(format!("сервер {addr} не отвечает")),
     };
     let _ = s.set_nodelay(true);
+    transfer(s, addr, msg, data, REPLY).await
+}
+
+async fn transfer(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite,
+    addr: &str,
+    msg: &ClientMsg,
+    data: &[Vec<u8>],
+    write_limit: Duration,
+) -> Result<u32, String> {
     let io = |e: mv_proto::NetError| format!("связь с сервером {addr}: {e}");
-    let (mut r, mut w) = s.split();
+    let (mut r, mut w) = tokio::io::split(stream);
     let read = read_msg::<_, ServerMsg>(&mut r);
     tokio::pin!(read);
     let write = async {
-        write_msg(&mut w, msg).await?;
+        let stalled = |_| std::io::Error::from(std::io::ErrorKind::TimedOut);
+        tokio::time::timeout(write_limit, write_msg(&mut w, msg))
+            .await
+            .map_err(stalled)??;
         for c in data.iter().flat_map(|d| d.chunks(HUB_CHUNK)) {
-            write_msg(&mut w, &ClientMsg::BugChunk(c.to_vec())).await?;
+            tokio::time::timeout(
+                write_limit,
+                write_msg(&mut w, &ClientMsg::BugChunk(c.to_vec())),
+            )
+            .await
+            .map_err(stalled)??;
         }
         Ok::<(), mv_proto::NetError>(())
     };
@@ -1676,6 +1694,9 @@ fn clean_log(text: &str, home: Option<&str>, ours: &[IpAddr]) -> String {
     let mut text = text
         .split_inclusive('\n')
         .filter(|line| !line.to_ascii_lowercase().contains("-seattoken"))
+        .filter(|line| {
+            !line.contains("поиск инфоцентра: «") && !line.contains("→ поиск: категория ")
+        })
         .collect::<String>();
     if let Some(home) = home
         .map(|h| h.trim_end_matches(['\\', '/']))

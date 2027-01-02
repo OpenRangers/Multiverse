@@ -81,6 +81,15 @@ fn useless_block(it: &GearItem) -> &str {
     &it.name
 }
 
+/// Модуль предмета для текста карточки: число (у добавочного), блок `MicroModuls` и «раздельные числа».
+struct ModLook<'a> {
+    link: &'a ModRef,
+    count: i32,
+    block: Option<&'a crate::cfgtree::CfgTree>,
+    /// `SeparatedNumbers` ≠ 0 (моды): метки текста модуля — его собственные числа, в общие он не входит.
+    separate: bool,
+}
+
 impl World {
     /// Шаблон микромодуля предмета вида 71 (`mm.index` — место в общем списке с 1).
     fn look_module(&self, it: &GearItem) -> Option<&crate::shopdata::MicroModule> {
@@ -195,7 +204,9 @@ impl World {
         };
         let own = match it.kind {
             8 | 9 => format!("Bm.Items.2{}_", it.name),
-            10..=67 => format!("Bm.Items.2{}", it.name),
+            10..=67 | MODULE | CISTERN | crate::storage_page::SATELLITE => {
+                format!("Bm.Items.2{}", it.name)
+            }
             _ => String::new(),
         };
         if !it.name.is_empty() && !own.is_empty() && has(&own, &["s"]) {
@@ -394,21 +405,7 @@ impl World {
             CISTERN => t("Items.Cistern.Text")
                 .replace("<Fuel>", &col(&it.fuel.to_string()))
                 .replace("<Capacity>", &col(&it.cap.to_string())),
-            crate::storage_page::SATELLITE => {
-                let s = it.satellite?;
-                // Неисследуемую местность в карточке и предложении отмечают прочерком.
-                let speed = |n: u8| {
-                    if n == 0 {
-                        "-".to_owned()
-                    } else {
-                        n.to_string()
-                    }
-                };
-                t(&format!("Items.Satellite.{}.Text", s.kind))
-                    .replace("<Water>", &speed(s.speed[0]))
-                    .replace("<Land>", &speed(s.speed[1]))
-                    .replace("<Hill>", &speed(s.speed[2]))
-            }
+            crate::storage_page::SATELLITE => return self.probe_text(it, true),
             TREASURE_MAP => {
                 let h = t("Items.TreasureMap.Hint");
                 let s = t("Items.TreasureMap.Text");
@@ -433,6 +430,26 @@ impl World {
         (!text.trim().is_empty()).then_some(text)
     }
 
+    /// Строки зонда: скорости разведки — в карточке (`card`) цветом
+    /// значения, в предложении научной базы — без цвета; нулевая — прочерк без цвета.
+    pub(crate) fn probe_text(&self, it: &GearItem, card: bool) -> Option<String> {
+        const V: &str = "255,240,100";
+        let s = it.satellite?;
+        let speed = |n: u8| match n {
+            0 => "-".to_owned(),
+            n if card => format!("<color={V}>{n}</color>"),
+            n => n.to_string(),
+        };
+        let text = self
+            .lines_opt(&format!("Items.Satellite.{}.Text", s.kind))?
+            .replace("<Water>", &speed(s.speed[0]))
+            .replace("<Land>", &speed(s.speed[1]))
+            .replace("<Hill>", &speed(s.speed[2]))
+            .replace("<clr>", &format!("<color={V}>"))
+            .replace("<clrEnd>", "</color>");
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     pub fn item_modules_text(&self, it: &GearItem) -> Option<String> {
         const V: &str = "255,240,100";
         // У передатчика (23) — только текст шаблона.
@@ -441,25 +458,40 @@ impl World {
         }
         let mut s = String::new();
         let weapon = (crate::speed::WEAPON_FIRST..=crate::speed::WEAPON_LAST).contains(&it.kind);
-        if let Some(r) = it.special.as_ref()
-            && let Some(t) = self.module_tpl(r)
-            && !t.text.trim().is_empty()
+        let look = |link, count| self.mod_look(link, count);
+        let special = it.special.as_ref().map(|r| look(r, 1));
+        let plain = it.mm.as_ref().map(|r| look(r, 1));
+        let extra: Vec<ModLook> = it.extra.iter().map(|(r, n)| look(r, *n)).collect();
+        let sum = |key: &str| self.text_bonus(it, special.as_ref(), plain.as_ref(), &extra, key);
+        if let Some(m) = &special
+            && let Some(t) = self.module_tpl(m.link)
         {
-            s.push_str("\n \n");
-            if weapon && t.text_replace.is_empty() {
-                let w = self.lines("Items.Weapon.WSpecial");
-                s.push_str(&format!("{w} <color={V}>{}</color>\n", t.name));
+            // «Модификация: …» орудия есть и без описания, но не с пустым именем.
+            let title = weapon && t.text_replace.is_empty() && !t.name.is_empty();
+            let text = !t.text.trim().is_empty();
+            if title || text {
+                s.push_str("\n \n");
             }
-            s.push_str(&self.module_paragraph(it, r, t.text.clone(), 1));
+            if title {
+                let w = self.lines("Items.Weapon.WSpecial");
+                s.push_str(&format!("{w} <color={V}>{}</color>", t.name));
+            }
+            if text {
+                if title {
+                    s.push('\n');
+                }
+                s.push_str(&self.module_paragraph(it, m, t.text.clone(), 1, &sum));
+            }
         }
-        for (r, count) in it
-            .mm
-            .iter()
-            .map(|m| (m, 1))
-            .chain(it.extra.iter().map(|(m, k)| (m, *k)))
-        {
-            let hash = self.module_tpl(r).map_or(r.hash, |m| m.hash);
-            let Some(block) = self.module_look_block(hash) else {
+        // Добавочный модуль того же шаблона, что обычный, уже описан; не пропускают только раздельный.
+        let hash = |r: &ModRef| self.module_tpl(r).map_or(r.hash, |m| m.hash);
+        let same = it.mm.as_ref().map(hash);
+        let extra = (extra.iter())
+            .filter(|m| m.separate || same != Some(hash(m.link)))
+            .map(|m| (m, m.count));
+        // Собственные числа обычного модуля в тексте раздельного — нули (п. 4: коэффициент 0).
+        for (m, factor) in plain.iter().map(|m| (m, 0)).chain(extra) {
+            let Some(block) = m.block else {
                 continue;
             };
             let mut body = String::new();
@@ -477,35 +509,92 @@ impl World {
                 continue;
             }
             s.push('\n');
-            s.push_str(&self.module_paragraph(it, r, body, count));
+            s.push_str(&self.module_paragraph(it, m, body, factor, &sum));
         }
         (!s.is_empty()).then_some(s)
     }
 
-    fn module_paragraph(&self, it: &GearItem, r: &ModRef, mut body: String, count: i32) -> String {
-        const V: &str = "255,240,100";
-        let tpl = self.template(r);
-        let block = self.module_look_block(self.module_tpl(r).map_or(r.hash, |m| m.hash));
+    fn mod_look<'a>(&'a self, link: &'a ModRef, count: i32) -> ModLook<'a> {
+        let block = self.module_look_block(self.module_tpl(link).map_or(link.hash, |m| m.hash));
         let separate = block
             .and_then(|b| b.get("SeparatedNumbers"))
-            .and_then(|n| n.parse::<i32>().ok())
+            .and_then(|n| n.trim().parse::<i32>().ok())
             .is_some_and(|n| n != 0);
-        let mm = it.mm.as_ref().and_then(|m| self.template(m));
+        ModLook {
+            link,
+            count,
+            block,
+            separate,
+        }
+    }
+
+    /// Общая метка бонуса `key` в описании модулей. Без раздельных
+    /// модулей — сумма особого и добавочных с поправкой акрина. С ними: `О` — сумма обычных, `С` — раздельный особый, `Д` —
+    /// `О`, накопленная к раздельному добавочному, и его вклад (остаётся последний); печатается `В − С − Д`, где
+    /// `В = О + С + Д` и поправка своя у каждого. Навыки и вместимость стимулятора — ещё и от обычного нераздельного.
+    fn text_bonus(
+        &self,
+        it: &GearItem,
+        special: Option<&ModLook>,
+        plain: Option<&ModLook>,
+        extra: &[ModLook],
+        key: &str,
+    ) -> i32 {
+        let number = crate::speed::bonus_number(key);
+        let bon = |m: &ModLook| self.micro.bonus(m.link, key, number);
+        let (mut own, mut apart, mut last) = (0, 0, 0);
+        if let Some(m) = special {
+            *(if m.separate { &mut apart } else { &mut own }) = bon(m);
+        }
+        for m in extra {
+            let b = bon(m).saturating_mul(m.count);
+            if m.separate {
+                last = own + b;
+            } else {
+                own += b;
+            }
+        }
+        let f = |b| self.akrin_scaled(it, key, b);
+        let sum = f(own + apart + last) - f(apart) - f(last);
+        let skill = key.starts_with("bonSkill") || key == "bonStimCapacity";
+        sum + plain.filter(|m| skill && !m.separate).map_or(0, bon)
+    }
+
+    /// Описание модуля `m` предмета с подставленными числами: у раздельного — его бонусы на `factor` с поправкой акрина,
+    /// у прочих — общие `sum`.
+    fn module_paragraph(
+        &self,
+        it: &GearItem,
+        m: &ModLook,
+        mut body: String,
+        factor: i32,
+        sum: &dyn Fn(&str) -> i32,
+    ) -> String {
+        const V: &str = "255,240,100";
+        let tpl = self.template(m.link);
         let weapon = (crate::speed::WEAPON_FIRST..=crate::speed::WEAPON_LAST).contains(&it.kind);
+        // Один `Penalty` без `Eff` собственные числа не меняет.
+        let akrin = (it.mm.as_ref())
+            .and_then(|m| self.template(m))
+            .and_then(|t| t.bon.get("bonExtraAkrinEff"))
+            .is_some_and(|n| *n != 0);
         if let Some(t) = tpl {
             t.fix_bonus_labels(&mut body);
         }
-        body = body.replace("<ExCount>", &format!("<color={V}>{count}</color>"));
+        body = body.replace("<ExCount>", &format!("<color={V}>{}</color>", m.count));
         while let Some(a) = body.find("<bon") {
             let Some(len) = body[a..].find('>') else {
                 break;
             };
             let key = body[a + 1..a + len].to_string();
-            let v = if separate {
-                tpl.and_then(|t| t.bon.get(&key))
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_mul(count)
+            let v = if m.separate {
+                let b = tpl.and_then(|t| t.bon.get(&key)).copied().unwrap_or(0);
+                let b = b.saturating_mul(factor);
+                if akrin {
+                    self.akrin_scaled(it, &key, b)
+                } else {
+                    b
+                }
             } else if weapon
                 && matches!(
                     key.as_str(),
@@ -518,20 +607,16 @@ impl World {
             {
                 0
             } else {
-                let own = if key.starts_with("bonSkill") || key == "bonStimCapacity" {
-                    mm.and_then(|t| t.bon.get(&key)).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                self.item_bonus(it, &key) + own
+                sum(&key)
             };
-            let n = crate::rewards::bonus_number(&key, v);
+            // Бонусы акрина здесь — хранимым целым, без записи с сотыми: она только в карточке самого модуля.
+            let n = crate::rewards::bonus_number("", v);
             body.replace_range(a..a + len + 1, &format!("<color={V}>{n}</color>"));
         }
         let body = body
             .replace("<clr>", &format!("<color={V}>"))
             .replace("<clrEnd>", "</color>");
-        let color = block
+        let color = (m.block)
             .and_then(|b| b.get("Color"))
             .filter(|s| !s.is_empty())
             .unwrap_or("255,167,84");

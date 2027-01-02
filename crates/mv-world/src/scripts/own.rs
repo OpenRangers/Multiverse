@@ -1,4 +1,5 @@
 use super::{default_script_player, script_player};
+use crate::clan_story::STORY_VARS;
 use crate::model::*;
 use mv_script::{Value, Var};
 
@@ -20,9 +21,14 @@ const SCIENCE: &str = "Script.Mod_ExpScienceRanks";
 const SCIENCE_INFO: &str = "Science_rank_infos";
 /// Особые сведения корабля о ядерных торпедах: шахты, перезарядка, выбранная цель. Их код действий — всё управление.
 const NUKES_INFO: &str = "ShuNukes_NuclearMissiles";
+const BRIDGE: &str = "Script.Mod_ExpPilotBridge";
+/// Сведения корабля с мостиком: их код рисует рубку, прячет на мостике «конец хода» и ставит мостик на новый корпус.
+pub(super) const BRIDGE_INFO: &str = "PlayerBridgeHV_infos";
+/// Признак «свой мостик мода» на корпусе: его ставит начальный код мода.
+const BRIDGE_MARK: u8 = 3;
 /// Сведения, чей код меняет экраны своего игрока. `ExpSkills` и `ExpScienceRanks` включают им кнопку навыков и значок
 /// степени на время, пока открыт экран корабля: пока его держал хозяин, они мерцали и у гостя.
-const UI_INFOS: [&str; 3] = [NUKES_INFO, "ExpSkillsInfos", SCIENCE_INFO];
+const UI_INFOS: [&str; 4] = [NUKES_INFO, "ExpSkillsInfos", SCIENCE_INFO, BRIDGE_INFO];
 /// Надписи, которые эти сведения записали всем, пока игрок был один или до этой правки: они — хозяина.
 const HOST_UI: [(&str, &str); 4] = [
     ("Ship", "PerksUpPanel"),
@@ -212,12 +218,15 @@ const GLOBALS: [(&str, Fresh); 16] = [
 
 /// Ключ общих переменных среди скриптов.
 const SHARED: &str = "";
+/// Ключ общих переменных сюжета клана — там же.
+const STORY: &str = "сюжет клана";
 
 /// Что вернуть после кода: чьи были значения скрипта и общие, чьи экраны.
 #[derive(Default)]
 pub(crate) struct OwnBack {
     vars: Option<(String, ShipId)>,
     globals: Option<ShipId>,
+    story: Option<ShipId>,
     ui: Option<Option<PlayerId>>,
 }
 
@@ -282,7 +291,7 @@ pub(crate) fn own_days(file: &str) -> bool {
 /// Особые сведения, которые есть только у игроков: рейнджеру, который был игроком, в сохранении для обычной игры они
 /// не нужны — их код там сработал бы за хозяина сохранения.
 pub fn player_info(kind: &str) -> bool {
-    kind == NUKES_INFO
+    matches!(kind, NUKES_INFO | BRIDGE_INFO)
 }
 
 /// Группа этого скрипта — игроки партии, каждый со своим состоянием ([`World::own_bind`]).
@@ -302,6 +311,15 @@ impl World {
     /// Перед кодом скрипта номер `script` (`usize::MAX` — код вне скрипта): переменные игрока — того, чей это код.
     pub(crate) fn own_enter(&mut self, script: usize) -> OwnBack {
         let mut back = OwnBack::default();
+        let owner = self.script_owner(script);
+        if owner != 0 {
+            // Новичок входит с предысторией пирата: игроком партии он ещё не числится, а вербовка уже идёт за него.
+            let host = self.story_host().filter(|&h| h != self.own_host);
+            if let Some(h) = host.filter(|_| self.own_now.is_empty()) {
+                self.own_move(h);
+            }
+            back.story = self.own_turn(STORY, owner);
+        }
         if self.players.len() < 2 {
             return back;
         }
@@ -331,14 +349,28 @@ impl World {
             back.vars = self.own_turn(&file, me).map(|was| (file, was));
         }
         back.globals = self.own_turn(SHARED, me);
+        if owner == 0 {
+            let whose = if self.story_vars_ready(me) {
+                me
+            } else {
+                self.own_host
+            };
+            back.story = self.own_turn(STORY, whose);
+        }
         back
+    }
+
+    /// Есть ли у игрока корабля `me` свои переменные сюжета клана.
+    pub(crate) fn story_vars_ready(&self, me: ShipId) -> bool {
+        self.own_now.get(STORY) == Some(&me)
+            || (self.own_vars.get(&me)).is_some_and(|m| m.contains_key(STORY))
     }
 
     /// Хозяин партии сменился: в переменных скриптов — значения нового, прежнего — отложены.
     fn own_move(&mut self, host: ShipId) {
         if self.own_host != 0 && self.own_now.is_empty() {
             let files = MODS.iter().filter(|m| !m.vars.is_empty()).map(|m| m.file);
-            for key in files.chain([ELECTION, SHARED]) {
+            for key in files.chain([ELECTION, SHARED, STORY]) {
                 self.own_turn(key, host);
             }
             self.own_now.clear();
@@ -354,6 +386,9 @@ impl World {
         if let Some(was) = back.globals {
             self.own_turn(SHARED, was);
         }
+        if let Some(was) = back.story {
+            self.own_turn(STORY, was);
+        }
         if let Some((file, was)) = back.vars {
             self.own_turn(&file, was);
         }
@@ -365,12 +400,13 @@ impl World {
         if was == me {
             return None;
         }
-        let names: Vec<&'static str> = if key == SHARED {
-            GLOBALS.iter().map(|g| g.0).collect()
-        } else {
-            own_names(key).to_vec()
+        let names: Vec<&'static str> = match key {
+            SHARED => GLOBALS.iter().map(|g| g.0).collect(),
+            STORY => STORY_VARS.to_vec(),
+            _ => own_names(key).to_vec(),
         };
-        let list: &[Var] = if key == SHARED {
+        let common = matches!(key, SHARED | STORY);
+        let list: &[Var] = if common {
             &self.ai.scripts.globals
         } else {
             let rec = self.ai.scripts.scripts.iter().find(|r| r.file == key)?;
@@ -396,7 +432,7 @@ impl World {
             .or_default()
             .insert(key.into(), now);
         self.own_vars.retain(|_, m| !m.is_empty());
-        let list = if key == SHARED {
+        let list = if common {
             &mut self.ai.scripts.globals
         } else {
             let rec = self.ai.scripts.scripts.iter_mut().find(|r| r.file == key)?;
@@ -441,7 +477,7 @@ impl World {
             }
             return Value::array(cells);
         }
-        if key != SHARED {
+        if !matches!(key, SHARED | STORY) {
             let v = (self.script_code.get(key)).map_or(Value::Int(0), |c| declared(&c.file.locals));
             // Массив переменная получает в начальном коде, а он второй раз не идёт.
             return match (&v, other) {
@@ -468,8 +504,8 @@ impl World {
         }
     }
 
-    /// Дать каждому игроку партии то, что скрипт завёл одному хозяину: место в группе `AutoBot` и запись о ядерных
-    /// торпедах. Кто игроком быть перестал, из группы выходит: корабль дальше ведёт свой ИИ.
+    /// Дать каждому игроку партии то, что скрипт завёл одному хозяину: место в группе `AutoBot`, запись о ядерных
+    /// торпедах и мостик. Кто игроком быть перестал, из группы выходит: корабль дальше ведёт свой ИИ.
     pub(crate) fn own_bind(&mut self) {
         if !self.ai.scripts_on || self.players.is_empty() {
             return;
@@ -478,9 +514,10 @@ impl World {
         people.retain(|id| self.ships.contains_key(id));
         let host = default_script_player(self);
         self.own_split_ui(host);
-        let mut nukes = false;
+        let (mut nukes, mut bridge) = (false, false);
         for r in &mut self.ai.scripts.scripts {
             nukes |= r.file == NUKES;
+            bridge |= r.file == BRIDGE;
             if r.file != AUTOBOT {
                 continue;
             }
@@ -503,7 +540,13 @@ impl World {
                 }
             }
         }
-        if !nukes || people.len() < 2 || !self.info_kind_known(NUKES_INFO) {
+        if people.len() < 2 {
+            return;
+        }
+        if bridge && self.info_kind_known(BRIDGE_INFO) {
+            self.own_bridges(&people);
+        }
+        if !nukes || !self.info_kind_known(NUKES_INFO) {
             return;
         }
         // Число шахт мод пишет в запись только при смене корпуса (`t_OnPlayerChangeHull`): у корпуса, надетого до
@@ -531,6 +574,33 @@ impl World {
                     texts: ["NukeTorpedo".into(), format!("{shafts},0"), String::new()],
                     deleted: false,
                 });
+            }
+        }
+    }
+
+    /// Мостик каждому из `people` — как начальный код `ExpPilotBridge` своему `Player()`. У кого
+    /// запись уже есть, тому корпус ведёт сам мод.
+    fn own_bridges(&mut self, people: &[ShipId]) {
+        for &id in people {
+            let has = |s: &Ship| (s.ai.infos.iter()).any(|i| i.kind == BRIDGE_INFO && !i.deleted);
+            if self.ships.get(&id).is_none_or(has) {
+                continue;
+            }
+            let info = self.new_info_ref();
+            let Some(s) = self.ships.get_mut(&id) else {
+                continue;
+            };
+            s.ai.infos.push(crate::scripts::infos::CustomInfo {
+                id: info,
+                kind: BRIDGE_INFO.into(),
+                desc: "NoShow".into(),
+                ..Default::default()
+            });
+            // Флагман «Тень Империи» (1) остаётся собой.
+            let hull = (s.gear.equipment.iter_mut()).find(|i| i.kind == crate::speed::HULL);
+            if let Some(h) = hull.filter(|h| matches!(h.flagship, 0 | 2)) {
+                h.flagship = BRIDGE_MARK;
+                World::sync_hull_look(s);
             }
         }
     }
@@ -676,10 +746,13 @@ impl World {
     /// Автобот останавливает время галактики на сутки взлёта (режим `ZAWARUDO`), чтобы его игрок не потерял ход. На
     /// двоих и больше это остановило бы и остальных: режим автобот не трогает, взлёт — на ход позже.
     pub(crate) fn own_time_stop(&self) -> bool {
-        self.players.len() > 1
-            && (self.current_script)
-                .and_then(|k| self.ai.scripts.scripts.get(k))
-                .is_some_and(|r| r.file == AUTOBOT)
+        self.players.len() > 1 && self.autobot_context()
+    }
+
+    pub(crate) fn autobot_context(&self) -> bool {
+        self.current_script
+            .and_then(|k| self.ai.scripts.scripts.get(k))
+            .is_some_and(|r| r.file == AUTOBOT)
     }
 
     /// Включён ли автобот у игрока корабля `ship`.
@@ -749,7 +822,8 @@ impl World {
             return out;
         }
         let key = file.unwrap_or(SHARED);
-        let own = self.own_vars.get(&me).and_then(|m| m.get(key));
+        let of = |key: &str| self.own_vars.get(&me).and_then(|m| m.get(key));
+        let (own, story) = (of(key), of(STORY).filter(|_| file.is_none()));
         for v in &mut out {
             let mine = match file {
                 Some(f) => own_names(f).contains(&v.name.as_str()),
@@ -761,6 +835,8 @@ impl World {
                     Some((_, x)) => x.clone(),
                     None => self.own_fresh(key, &v.name, me, &v.value),
                 };
+            } else if let Some((_, x)) = story.and_then(|l| l.iter().find(|(n, _)| *n == v.name)) {
+                v.value = x.clone();
             }
         }
         out
@@ -845,9 +921,11 @@ impl World {
         // Партия, записанная между остановкой времени автоботом и её снятием: снять стало некому, сутки не росли никогда.
         if self.players.len() > 1
             && self.ai.cheat_modes[5] != 0
-            && self.ai.scripts.scripts.iter().any(|r| r.file == AUTOBOT)
+            // У старых партий без источника оставляем прежнее восстановление.
+            && self.ai.stopped_by_autobot.unwrap_or_else(|| self.ai.scripts.scripts.iter().any(|r| r.file == AUTOBOT))
         {
             self.ai.cheat_modes[5] = 0;
+            self.ai.stopped_by_autobot = None;
             self.script_log
                 .push("загрузка: остановка времени автоботом снята".into());
         }

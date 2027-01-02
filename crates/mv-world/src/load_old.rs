@@ -28,9 +28,9 @@ const TERMINAL: &str = "Script.Mod_ExpBK";
 
 impl World {
     pub(crate) fn heal_old_party(&mut self) {
-        self.heal_prices();
+        let old_prices = self.heal_prices();
         self.heal_sizes();
-        self.heal_rich();
+        self.heal_rich(old_prices);
         self.heal_space();
         self.heal_capsules();
         self.heal_module_list();
@@ -166,7 +166,7 @@ impl World {
     }
 
     /// Цена, испорченная старой записью, — заново по блоку предмета; блока нет — 0.
-    fn heal_prices(&mut self) {
+    fn heal_prices(&mut self) -> bool {
         let mut bad: BTreeMap<u32, String> = BTreeMap::new();
         self.each_item(&mut |it| {
             if it.price == BROKEN_PRICE {
@@ -174,7 +174,7 @@ impl World {
             }
         });
         if bad.is_empty() {
-            return;
+            return false;
         }
         let price: BTreeMap<u32, i32> = (bad.into_iter())
             .map(|(id, name)| {
@@ -194,6 +194,7 @@ impl World {
                 it.price = price.get(&it.id).copied().unwrap_or(0);
             }
         });
+        true
     }
 
     /// Размер предметов модов, ушедший в минус. След ошибки — у вида предмета есть экземпляр размера −4…−1: нулевой
@@ -243,20 +244,22 @@ impl World {
 
     /// Боты с миллиардами от продажи предмета «за минус»: деньги — как у обычного бота того же вида, средний капитал
     /// пересчитан, подскочившие от него цены мелких предметов — во столько же раз меньше.
-    fn heal_rich(&mut self) {
+    fn heal_rich(&mut self, old_prices: bool) {
         let bot = |s: &Ship| {
             (LABEL_RANGER..=LABEL_MILITARY).contains(&s.look.label)
                 && s.player.is_none()
                 && !s.human
                 && !s.is_station()
         };
-        let early = self.day < EARLY;
-        let trace = self.ships.values().filter(|s| bot(s)).any(|s| {
+        // Сумма до 100 млн законна и в начале игры (ShipMoney).
+        // Эту подсказку учитываем только при старых беззнаковых ценах.
+        let early = old_prices && self.day < EARLY;
+        let affected = |s: &Ship| {
             !(0..=ABSURD).contains(&s.ai.wealth)
                 || s.ai.measures.is_some_and(|m| m.wealth > ABSURD)
                 || early && s.ai.money >= EARLY_MONEY
-        });
-        if !trace {
+        };
+        if !self.ships.values().any(|s| bot(s) && affected(s)) {
             return;
         }
         for label in LABEL_RANGER..=LABEL_MILITARY {
@@ -270,7 +273,9 @@ impl World {
                 continue;
             };
             let ids: Vec<ShipId> = (self.ships.values())
-                .filter(|s| like(s) && s.ai.money > usual.max(10_000).saturating_mul(RICH))
+                .filter(|s| {
+                    like(s) && affected(s) && s.ai.money > usual.max(10_000).saturating_mul(RICH)
+                })
                 .map(|s| s.id)
                 .collect();
             for id in ids {

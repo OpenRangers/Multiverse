@@ -140,6 +140,15 @@ impl Host<'_> {
             }
             gun
         };
+        // Предмет — только лежащий в звезде стрелка, иначе ошибка кода и сам он цел.
+        let star = self.w.ships[&ship].star;
+        if target.0 == TARGET_ITEM
+            && (self.w.item_gone_in_battle(star, target.1)
+                || !(self.w.stars.get(&star))
+                    .is_some_and(|z| z.items.iter().any(|i| i.id == target.1)))
+        {
+            return Err(bad());
+        }
         if self.w.fire_depth >= NESTED_SHOTS {
             self.log(format!(
                 "FireWeapon: достигнут предел вложенных выстрелов {NESTED_SHOTS}"

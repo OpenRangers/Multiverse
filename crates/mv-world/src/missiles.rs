@@ -83,6 +83,9 @@ pub(crate) struct Flight {
     wreck: bool,
 }
 
+/// Снарядов, созданных кодом посреди прохода, которые летят в этом же проходе, — не больше.
+const SPAWNED_MAX: usize = 256;
+
 impl Flight {
     pub(crate) fn new(m: Missile, at: u16) -> Flight {
         let key = Key {
@@ -139,14 +142,17 @@ fn shot_kind(w: &World, m: &Missile) -> Option<Shot> {
     }
 }
 
-/// Снарядов в одном выстреле орудия вида `kind` с именем `name`.
-fn salvo_size(w: &World, kind: u8, name: &str) -> usize {
-    let own = w.custom_named(kind, name).map(|c| c.info().0);
-    match own.or_else(|| w.rules.shop.guns.shot(kind)) {
+/// Снарядов в одном выстреле орудия: число вида и `bonShots` всех его модулей, не меньше 1; у торпеды
+/// — один. То же число обещает карточка ([`crate::card::gun_shots`]).
+pub(crate) fn salvo_size(w: &World, it: &GearItem) -> usize {
+    let own = w.custom_named(it.kind, &it.name).map(|c| c.info().0);
+    let n = match own.or_else(|| w.rules.shop.guns.shot(it.kind)) {
         Some(Shot::Rocket(n) | Shot::Missile(n)) if own.is_some() => n.into(),
         Some(Shot::Rocket(n) | Shot::Missile(n)) => per_shot_with(&w.rules.balance.projectiles, n),
-        _ => 1,
-    }
+        _ => return 1,
+    };
+    // Модули приходят и из присланного файла: предел — как у числа атак.
+    (n as i64 + w.modules_sum(it, "bonShots")).clamp(1, 255) as usize
 }
 
 /// Радиус урона соседям поражённого: второй радиус орудия — только у торпеды и снаряда-ракеты
@@ -252,6 +258,8 @@ impl Fight<'_> {
                     } else {
                         0.0
                     },
+                    away: (self.place(id, self.dead.get(&id).copied().unwrap_or(k), false))
+                        .is_none(),
                 };
                 Some((id, way))
             })
@@ -477,10 +485,11 @@ impl Fight<'_> {
                 a.0 = a.0.saturating_sub(attacks);
             }
         }
-        let q = attacks as usize * salvo_size(self.w, it.kind, &it.name);
+        let c = salvo_size(self.w, &it);
+        let q = attacks as usize * c;
         for i in 0..q {
             let shot = i + usize::from(q.is_multiple_of(2));
-            self.spawn(&salvo, at, shot, k);
+            self.spawn(&salvo, at, (shot, c), k);
             // Событие 2 пустившему за каждый снаряд залпа, после его создания; итог отбрасывается. Снаряд ещё не пущен: тиков 0, скорость 0, курс источника 0. Старт — сразу после события и только
             // если код не поставил тики сам.
             if let Some(mid) = self.flights.last().map(|f| f.m.id) {
@@ -613,7 +622,8 @@ impl Fight<'_> {
         let at = (self.firing_position(ship, k))
             .or_else(|| self.work.get(&ship).map(|s| (s.x, s.y)))
             .unwrap_or_default();
-        self.spawn(&salvo, at, shot, k);
+        let c = salvo_size(self.w, &it);
+        self.spawn(&salvo, at, (shot, c), k);
         let Some(mid) = self.flights.last().map(|f| f.m.id) else {
             return 0;
         };
@@ -631,10 +641,9 @@ impl Fight<'_> {
         }
     }
 
-    /// Снаряд залпа с номером выстрела `shot`: номер из счётчика, курс веера, при `shot > 0` — на 8
-    /// назад по своему курсу.
-    fn spawn(&mut self, salvo: &Missile, at: (f64, f64), shot: usize, k: usize) {
-        let c = salvo_size(self.w, salvo.kind, &salvo.name);
+    /// Снаряд залпа с номером выстрела `shot` в веере из `c`: номер из счётчика, курс веера, при `shot > 0` —
+    /// на 8 назад по своему курсу.
+    fn spawn(&mut self, salvo: &Missile, at: (f64, f64), (shot, c): (usize, usize), k: usize) {
         let h = salvo_heading_with(
             &self.w.rules.balance.projectiles,
             f64::from(salvo.heading),
@@ -664,7 +673,12 @@ impl Fight<'_> {
     pub(crate) fn missiles_step_with(&mut self, k: usize, positions: &mut StepPositions) {
         let m = 200.0 / self.steps as f64;
         positions.clear();
-        for i in 0..self.flights.len() {
+        // Число снарядов живое: созданный кодом в этом же проходе летит уже на этом шаге. Предел — от кода, который на каждое попадание пускает новый снаряд в ту же цель.
+        let limit = self.flights.len() + SPAWNED_MAX;
+        let mut next = 0;
+        while next < self.flights.len().min(limit) {
+            let i = next;
+            next += 1;
             if self.flights[i].gone {
                 continue;
             }
@@ -903,7 +917,7 @@ impl Fight<'_> {
         true
     }
 
-    /// Проверка 2: предмет звезды (не выпавший за сутки); торпеда — только своя цель, ракеты — любой; круг 10.
+    /// Проверка 2: предмет звезды, кроме ещё летящих; торпеда — только своя цель, ракеты — любой; круг 10.
     fn hit_item(
         &mut self,
         i: usize,
@@ -915,10 +929,12 @@ impl Fight<'_> {
         let f = &self.flights[i].m;
         let torpedo = is_torpedo(self.w, f);
         let target = f.target;
+        let flying = self.w.ai.script_landing.get(&self.star);
         let found: Option<SpaceItem> = self
             .space
             .iter()
             .filter(|x| !self.gone.contains(&x.id))
+            .filter(|x| !flying.is_some_and(|v| v.iter().any(|f| f.id == x.id)))
             .filter(|x| !torpedo || target == (TARGET_ITEM, x.id))
             .find(|x| crosses(a, b, (x.x, x.y), self.w.rules.balance.projectiles.small))
             .cloned();
@@ -947,6 +963,8 @@ impl Fight<'_> {
         let d = if minerals {
             0
         } else {
+            // Признак уничтожения 0 → 1 — между событиями 23 и 22.
+            self.mark_struck(it.id);
             self.item_event(
                 (it.kind, &it.config_name, it.id),
                 launcher.unwrap_or(0),
@@ -1085,6 +1103,10 @@ impl Fight<'_> {
     /// первой или как сосед.
     fn missile_hits(&mut self, i: usize, t: ShipId, launcher: Option<ShipId>, k: usize) {
         let target = self.flights[i].m.target;
+        // «Бой с игроком» — только тому, с кем снаряд столкнулся; соседям взрыва его нет.
+        if !self.dead.contains_key(&t) {
+            self.flag_fight(0, t);
+        }
         let first = self.missile_damage(i, t, launcher, target == (TARGET_SHIP, t), k);
         let (id, splash) = (self.flights[i].m.id, splash(self.w, &self.flights[i].m));
         self.struck(i, t, mv_film::TO_SHIP, first, k);
@@ -1162,7 +1184,6 @@ impl Fight<'_> {
         if self.dead.contains_key(&t) {
             return (0, false);
         }
-        self.flag_fight(0, t);
         // Модули снаряда — модули орудия при пуске: метки особого и обычного действуют, как у выстрела;
         // дополнительных снаряд не несёт.
         let mods = |me: &Self, f: &Missile| {
@@ -1322,18 +1343,23 @@ impl Fight<'_> {
         let series = (self.work.get(&from).and_then(series_of)).filter(|_| spare);
         let mut skip_next = false;
         for j in 0..self.flights.len() {
-            if j == main || self.flights[j].gone {
+            if self.flights[j].gone {
                 continue;
             }
-            if std::mem::take(&mut skip_next) {
+            // Основная цель ещё жива в списке и поглощает пропуск после удаления.
+            if std::mem::take(&mut skip_next) || j == main {
                 continue;
             }
             let p = self.flights[j].pos();
             if (p.0 - c.0).powi(2) + (p.1 - c.1).powi(2) > rr {
                 continue;
             }
-            let own = self.flights[j].m.owner;
-            let kin = series.is_some() && self.work.get(&own).and_then(series_of) == series;
+            let kin = series.is_some()
+                && self
+                    .launcher(j)
+                    .and_then(|id| self.now(id))
+                    .and_then(series_of)
+                    == series;
             if kin {
                 continue;
             }

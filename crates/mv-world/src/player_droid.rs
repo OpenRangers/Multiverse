@@ -7,7 +7,7 @@ use super::{
 };
 use crate::effects::{BLOCK_DROID, effect};
 use crate::model::*;
-use crate::scripts::events::{ON_DROID_REPAIR, ON_REDUCE_EQ_USE};
+use crate::scripts::events::ON_DROID_REPAIR;
 use crate::speed::HULL;
 use mv_script::Value;
 
@@ -101,15 +101,27 @@ impl World {
             return;
         }
         self.repair_by_droid(id);
+        self.charge_flagship(id);
         self.player_leak(id);
     }
 
     /// При выборе предложений уже нужен генератор после ремонта. События и износ
     /// применяются единожды при записи решений в мир, в тот же ход станции.
-    pub(crate) fn station_after_repair(&self, s: &Ship) -> u32 {
+    pub(crate) fn station_after_repair(&self, s: &mut Ship) -> u32 {
         let mut rng = ShipRng(s.ai.rng);
-        if droid_repair(&View::light(self), s).is_some() && !self.droid_blocked(s, &mut rng) {
-            rng.unit();
+        let v = View::light(self);
+        if let Some(hp) = droid_repair(&v, s) {
+            let repaired = if self.droid_blocked(s, &mut rng) {
+                artifact_heal(&v, s)
+            } else {
+                rng.unit();
+                Some(hp)
+            };
+            if let Some(hp) = repaired
+                && let Some(h) = s.gear.equipment.iter_mut().find(|i| i.kind == HULL)
+            {
+                h.hp = hp;
+            }
         }
         rng.0
     }
@@ -183,13 +195,10 @@ impl World {
             .equipment
             .iter()
             .position(|i| i.kind == DROID && i.id == droid)
-            .and_then(|slot| self.battle_wear_x(s, false, slot, raw));
+            .and_then(|slot| self.battle_wear_x(s, false, slot, raw).map(|x| (slot, x)));
         self.ships.get_mut(&id).expect("корабль есть").ai.rng = rng.0;
-        if let Some(wear) = wear {
-            let wear = self.wear_event(id, ON_REDUCE_EQ_USE, droid, wear).max(0.0);
-            if let Some(s) = self.ships.get_mut(&id) {
-                apply_droid_wear(s, (droid, wear));
-            }
+        if let Some((slot, wear)) = wear {
+            self.finish_item_use(id, crate::wear::Slot::Eq(slot), droid, wear);
         }
     }
 }

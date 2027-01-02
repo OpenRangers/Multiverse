@@ -75,7 +75,7 @@ impl HubPick {
         self.fetch = None;
         let was = self.rooms.get(self.sel).map(|r| r.id);
         self.failed = r.is_err();
-        if r.is_err() && self.kind != HubKind::Party {
+        if r.is_err() {
             self.rooms.clear();
             self.sel = 0;
         }

@@ -204,27 +204,7 @@ pub fn attach_install(w: &mut World, game: &Path, lang: &str) {
     w.restore_libraries();
 }
 
-/// Дерево конфига для мира.
-fn cfg_tree(b: &mv_data::cfg::BlockPar) -> mv_world::cfgtree::CfgTree {
-    use mv_data::cfg::Value;
-    use mv_world::cfgtree::{CfgNode, CfgTree};
-    // Порядок добавления, если он другой, — последней записью ([`CfgNode::Added`]).
-    let added = Some(b.added()).filter(|v| !v.is_empty());
-    CfgTree {
-        items: b
-            .items
-            .iter()
-            .map(|it| {
-                let v = match &it.value {
-                    Value::Param(s) => CfgNode::Param(s.clone()),
-                    Value::Block(sub) => CfgNode::Block(cfg_tree(sub)),
-                };
-                (it.name.clone(), v)
-            })
-            .chain(added.map(|v| (String::new(), CfgNode::Added(v))))
-            .collect(),
-    }
-}
+use mv_gen::data::cfg_tree;
 
 /// Мир новой игры: генератор (`mv-gen`, этапы 1–3 и смена владельцев этапа 4) → модель сейва → мир, звезда старта —
 /// звезда игрока; скрипты и первая загрузка шаблонов; этап 2б в мире — игрок на домашней планете, пересчёт показателей
@@ -452,6 +432,7 @@ fn attach_code(world: &mut World, game: Option<&Path>, lang: &str, imported: boo
         Ok(i) => i,
         Err(e) => {
             warn!("скрипты: {} — без скриптов ({e})", dir.display());
+            world.bad_scripts.push(no_scripts_line(&e));
             return;
         }
     };
@@ -624,6 +605,10 @@ pub struct HostNet {
     /// загрузке.
     pub private_survey: bool,
     pub private_probes: bool,
+    /// Переход на сторону пиратов и прогресс сюжета клана — настройки «Мультиплеер» хоста, при создании и
+    /// загрузке.
+    pub private_clan_side: bool,
+    pub private_clan_story: bool,
     /// Штраф за гибель 1…5 и капсула — настройка «Мультиплеер» хоста, при создании и загрузке.
     pub death: (u8, bool),
     pub capsule_days: u16,
@@ -827,6 +812,8 @@ impl Host {
                     world.set_private_maps(n.private_maps);
                     world.set_private_survey(n.private_survey);
                     world.set_private_probes(n.private_probes);
+                    world.set_private_clan_side(n.private_clan_side);
+                    world.set_private_clan_story(n.private_clan_story);
                     world.set_death_rule(death_rule(n.death));
                     world.death_rule.capsule_days = n.capsule_days;
                 }

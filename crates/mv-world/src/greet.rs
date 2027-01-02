@@ -3,8 +3,8 @@ const RATING: [&str; 5] = ["Mini", "Small", "Average", "Big", "Huge"];
 
 use crate::ai::ranger::planet_relation;
 use crate::ai::view::{
-    FORBIDDEN_CONSTELLATION, LABEL_DOMINATOR, LABEL_PIRATE, LABEL_RANGER, OWNER_PIRATES,
-    SIDE_COALITION, SIDE_DOMINATORS, View,
+    FORBIDDEN_CONSTELLATION, LABEL_DOMINATOR, LABEL_MILITARY, LABEL_PIRATE, LABEL_RANGER,
+    LABEL_TRANSPORT, OWNER_PIRATES, SIDE_COALITION, SIDE_DOMINATORS, View,
 };
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -228,41 +228,45 @@ impl World {
             && r.list(&format!("{pre}GoodsBuy"), size_name(size_of(buy, price)))
     }
 
-    /// Корабли в космосе звезды по метке, кроме кораблей с особым ключом названия типа и кораблей скрипта с текстом
-    /// состояния, не больше 10.
-    fn star_count(v: &View, star: StarId, label: u8) -> usize {
-        v.ships_in(star)
-            .iter()
-            .map(|id| &v.w.ships[id])
+    /// Корабли списка звезды по метке, где бы они ни были, и летящие в неё гипером, кроме кораблей с
+    /// особым ключом названия типа и кораблей скрипта с текстом состояния, не больше 10.
+    fn star_count(&self, star: StarId, label: u8) -> usize {
+        self.ships
+            .in_star(star)
             .filter(|s| {
                 // У игрока на панели метка 255, но в счёте звезды он рейнджер.
                 (if s.human { LABEL_RANGER } else { s.look.label }) == label
                     && s.ai.type_key.is_empty()
-                    && !v.w.script_text_set(s.id)
+                    && !self.script_text_set(s.id)
             })
+            .take(10)
             .count()
-            .min(10)
     }
 
-    /// Бой с доминаторами и с пиратами в звезде: признак «бой» звезды и
-    /// среди кораблей звезды, которые «считаются», есть корабль в положении 0 / 7–8.
+    /// Поля `<Вид><pre>` правила (`…InCurStar`, `…InToStar`): счёт кораблей каждого вида в звезде.
+    fn kinds_count(&self, r: &Rule, pre: &str, star: StarId) -> bool {
+        [
+            ("Kling", LABEL_DOMINATOR),
+            ("Pirate", LABEL_PIRATE),
+            ("Ranger", LABEL_RANGER),
+            ("Transport", LABEL_TRANSPORT),
+            ("Warrior", LABEL_MILITARY),
+        ]
+        .into_iter()
+        .all(|(kind, label)| {
+            let field = format!("{kind}{pre}");
+            r.get(&field).is_none() || r.count(&field, self.star_count(star, label))
+        })
+    }
+
+    /// Бой с доминаторами и с пиратами в звезде: признак «бой» звезды и итог расчёта
+    /// сторон со всеми поправками и гарнизонами.
     fn battles(&self, star: StarId) -> (bool, bool) {
         if !self.stars.get(&star).is_some_and(|st| st.ai.battle) {
             return (false, false);
         }
-        let mut out = (false, false);
-        for s in self
-            .ships
-            .values()
-            .filter(|s| s.star == star && self.counted(s))
-        {
-            match s.ai.standing {
-                0 => out.0 = true,
-                7 | 8 => out.1 = true,
-                _ => {}
-            }
-        }
-        out
+        let p = self.presence(star);
+        (p.dominators, p.pirates)
     }
 
     /// Полоса рейтинга игрока 1…5: `p = Round(remap_clamped(N − место; 0 → 0, N − 1 →
@@ -332,6 +336,7 @@ impl World {
             )
             && r.battle("CurStarInBattle", dom)
             && r.battle("CurStarInBattlePirates", pir)
+            && self.kinds_count(r, "InCurStar", p.star)
             && r.yes_no("CoalitionAlreadyDefeated", turn(13) != 0)
             && r.yes_no(
                 "DominatorsAlreadyDefeated",
@@ -395,9 +400,7 @@ impl World {
                 || !place
                 || !control
                 || !r.battle("ToStarInBattle", st.ai.battle)
-                || !r.count("KlingInToStar", Self::star_count(v, star, LABEL_DOMINATOR))
-                || !r.count("PirateInToStar", Self::star_count(v, star, LABEL_PIRATE))
-                || !r.count("RangerInToStar", Self::star_count(v, star, LABEL_RANGER))
+                || !self.kinds_count(r, "InToStar", star)
             {
                 continue;
             }

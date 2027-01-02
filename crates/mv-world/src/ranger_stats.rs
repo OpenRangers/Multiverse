@@ -42,6 +42,7 @@ impl World {
             strength_share: 0.0,
             average_share: 0.0,
             free: Some(crate::ai::items::free_space(s)),
+            defense: Some(crate::ai::power::defense_k_of(self, s) as f32),
         };
         m.share(self.ai.max_capital, avg, max);
         m
@@ -192,7 +193,7 @@ impl World {
             .flat_map(|&st| v.ships_in(st).iter())
             .filter_map(|&id| ship(id))
             .filter(|s| {
-                s.look.label == LABEL_PIRATE && s.ai.sub_kind == 0 && s.owner == OWNER_PIRATES
+                s.look.label == LABEL_PIRATE && s.look.pirate_kind == 0 && s.owner == OWNER_PIRATES
             })
             .collect()
     }

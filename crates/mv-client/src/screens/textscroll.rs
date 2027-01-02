@@ -58,7 +58,8 @@ struct Place {
 fn place(f: &Form, w: &Win) -> Option<Place> {
     let win = f.find(w.win)?;
     let text = f.find(w.text)?;
-    if w.win == TALK.win {
+    // У ML.Talk свой RectBarY прямо у TextScroll.
+    if w.win == TALK.win && f.find("TalkShip").is_none() {
         // Окно текста выше данных (338) — полоса ниже на столько же.
         let grow = (f.nodes[win].size.1 - 338).max(0);
         return Some(Place {

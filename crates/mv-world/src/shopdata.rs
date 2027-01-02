@@ -699,8 +699,12 @@ impl ShopTables {
     }
 
     pub(crate) fn blocks_improvement(&self, it: &crate::model::GearItem) -> bool {
-        it.special
-            .as_ref()
+        self.special_blocks_improvement(it.special)
+    }
+
+    /// То же по самой ссылке на особый модуль: у предложения предмета ещё нет.
+    pub(crate) fn special_blocks_improvement(&self, special: Option<ModRef>) -> bool {
+        (special.as_ref())
             .and_then(|m| self.module_by(m))
             .is_some_and(|m| m.block_imp)
     }

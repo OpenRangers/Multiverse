@@ -83,7 +83,7 @@ pub enum Command {
     /// Ответ на самый ранний ждущий оклик: номер ответа окна; применяется в начале
     /// следующего дня.
     HailAnswer {
-        answer: u8,
+        answer: u32,
     },
     /// «Прервать»: многодневный перелёт останавливается после
     /// текущих суток — следующие ждут явного конца хода.
@@ -690,16 +690,16 @@ pub enum Reject {
     NoNodes,
     /// Не хватает узлов на починку орудия «за узлы» (`FormShip.RepairMsgNeedNode`): сколько ещё нужно.
     #[error("{0}")]
-    NeedNodes(u16),
+    NeedNodes(i64),
     /// Вопрос перед починкой орудия «за узлы» (`FormShip.RepairMsgEnoughNode`): узлы и номер предмета.
     #[error("{0} {1}")]
-    AskNodes(u16, u32),
+    AskNodes(i64, u32),
     /// Вопрос полного ремонта об орудиях «за узлы»: узлы на сумму их цен.
     #[error("{0}")]
-    AskAllNodes(u16),
+    AskAllNodes(i64),
     /// Полный ремонт: узлов не хватает (`FormShip.RepairMsgAllNeedNode`) — сколько нужно всего.
     #[error("{0}")]
-    AllNeedNodes(u16),
+    AllNeedNodes(i64),
     #[error("здесь нет лицензии на починку этого предмета")]
     NoLicense,
     #[error("правительство не предлагает этого задания")]
@@ -778,8 +778,9 @@ pub enum Reject {
     TargetForbidden,
     #[error("только в обычном космосе (FormShip.UseOnlyInSpace)")]
     OnlyInSpace,
-    /// Выпуск транклюкатора в ангар: все 8 мест ангара заняты.
-    #[error("в ангаре нет места (FormShip.NotUseTranclucator)")]
+    /// Выпуск транклюкатора: ангар его не принимает — место, мостик, ждущий бой аркады, нет свободного места, — или
+    /// игрок в гипере.
+    #[error("транклюкатор здесь не выпустить (FormShip.NotUseTranclucator)")]
     NoHangarPlace,
     #[error("у предмета нет применения")]
     NoUse,
@@ -805,8 +806,6 @@ pub(crate) const RACES: [&str; 5] = ["Maloc", "Peleng", "People", "Fei", "Gaal"]
 /// Деньги рейнджера в мире без уровня сложности — только для тестов (`tiny`); вошедший получает деньги по уровню `L1`.
 pub const STARTER_MONEY: u32 = 2000;
 
-/// Снаряжение нового рейнджера: корпус 500 (прочность полная), двигатель 400 с прыжком 25, бак — скорость 400,
-/// форсаж и бонусов нет. Номера предметов — следующие номера предметов галактики.
 pub(crate) fn starter_gear(rules: &crate::balance::Balance, next_item: &mut u32) -> Gear {
     let mut item = |kind: u8, size: i32| {
         let id = *next_item;
@@ -929,6 +928,8 @@ impl World {
                 custom_hint: None,
                 screens: Default::default(),
                 takeoff_day: None,
+                locked_takeoff: false,
+                locked_click: None,
             },
         );
         self.party_join(id);
@@ -943,6 +944,7 @@ impl World {
     fn new_ranger(&mut self, name: &str, id: PlayerId) -> ShipId {
         let sid = self.take_ship_id();
         let gear = starter_gear(&self.rules.balance, &mut self.ai.next_item_id);
+        let list_pos = self.next_list_pos;
         self.next_list_pos += 1;
         let star = self.start_star;
         let (x, y) = self.stars[&star]
@@ -973,7 +975,7 @@ impl World {
                 hyper: false,
                 from_star: 0,
                 seed: sid.wrapping_mul(0x9E37_79B9) ^ 0x5352_3248,
-                list_pos: self.next_list_pos,
+                list_pos,
                 afterburner: false,
                 collision_radius: self.rules.balance.birth_scale.radius,
                 human: true,
@@ -1262,7 +1264,10 @@ impl World {
                 return Ok(());
             }
             Command::HailAnswer { answer } => {
-                let r = self.hail_answer(player, *answer);
+                // В обычном оклике короткий список. Разговор с кораблём выше
+                // принимает полный номер строки, включая номера от 256 и далее.
+                let answer = u8::try_from(*answer).map_err(|_| Reject::NoAnswer)?;
+                let r = self.hail_answer(player, answer);
                 // Следующий оклик игрока скриптов — разговором.
                 if r.is_ok() {
                     self.hail_talks_open();
@@ -1441,21 +1446,29 @@ impl World {
         // Замок приказов скрипта: полёт, прыжок к звезде, посадка, стыковка и «стоп» просто не
         // выдаются — без отказа и снятия перелёта; прыжок в чёрную дыру замка не держит. Взлёт: автосейв
         // уже записан, затем отказ без слов — экран остаётся ангаром, сутки не считаются; приказ «взлёт», который дал сам
-        // скрипт, годен и под замком.
-        if order.is_some_and(|o| o.kind != OrderKind::Hole)
+        // скрипт, годен и под замком. С необитаемой планеты принятый приказ не проверяется: сутки идут, корабль остаётся.
+        if let Some(o) = order.filter(|o| o.kind != OrderKind::Hole)
             && let Some(s) = self.ships.get(&sid).filter(|s| s.ai.script_absolute != 0)
         {
             if !matches!(cmd, Command::TakeOff) {
+                self.locked_click(player, sid, cmd, &o);
                 return Ok(());
             }
             let given = s.order.kind == OrderKind::TakeOff;
+            let wild = (s.planet.and_then(|p| self.planets.get(&p)))
+                .is_some_and(|p| p.owner == crate::econ::OWNER_EMPTY);
             self.autosave_before(player, true);
-            return if given {
-                self.robot_takeoff(sid);
-                Ok(())
-            } else {
-                Err(Reject::OrderLock)
-            };
+            if !given && !wild {
+                return Err(Reject::OrderLock);
+            }
+            self.robot_takeoff(sid);
+            if !given {
+                self.new_order_unready(player);
+                let day = self.day;
+                let p = self.players.get_mut(&player).ok_or(Reject::NoPlayer)?;
+                (p.locked_takeoff, p.takeoff_day) = (true, Some(day));
+            }
+            return Ok(());
         }
         // Новый приказ на карте снимает ожидающую цель следования и многодневный перелёт. Щелчок по звезде цель не снимает: наутро игрок
         // снова идёт за ней.
@@ -1487,6 +1500,36 @@ impl World {
             Ok(())
         } else {
             Err(Reject::NotLanded)
+        }
+    }
+
+    /// Щелчок игрока под замком приказов: приказ `o` не
+    /// выдаётся, но «преследование» снимается, как обычно, а щелчок по планете или станции, давший бы посадку или
+    /// стыковку, пишет своё смещение от неё в точку прежнего приказа. По цели уже запертой посадки — только двойной: перед
+    /// ним клиент шлёт «лететь» в то же место. У «следовать» точку тут же ставит показ пути — там она не меняется.
+    fn locked_click(&mut self, player: PlayerId, sid: ShipId, cmd: &Command, o: &Order) {
+        let fly = match *cmd {
+            Command::MoveTo { x, y } => Some((x, y)),
+            _ => None,
+        };
+        let before = (self.players.get_mut(&player))
+            .and_then(|p| std::mem::replace(&mut p.locked_click, fly));
+        if !matches!(cmd, Command::MoveStar { .. }) {
+            self.follow_targets.remove(&sid);
+        }
+        let (Command::LandAt { x, y, .. } | Command::Dock { x, y, .. }) = *cmd else {
+            return;
+        };
+        let again = |s: &Ship| {
+            s.order.kind == OrderKind::Land
+                && o.kind == OrderKind::Fly
+                && before.is_some_and(|(bx, by)| (bx - o.x).hypot(by - o.y) < 1.0)
+        };
+        if let Some(s) = self.ships.get_mut(&sid)
+            && (o.kind == OrderKind::Land || again(s))
+            && s.order.kind != OrderKind::Follow
+        {
+            (s.order.x, s.order.y) = (x, y);
         }
     }
 
@@ -1749,9 +1792,9 @@ impl World {
             return;
         };
         let sid = p.ship;
+        let locked = p.locked_takeoff;
         let Some(s) = self.ships.get(&sid).filter(|s| {
-            s.order.kind == OrderKind::TakeOff
-                && s.ai.script_absolute == 0
+            (locked || s.order.kind == OrderKind::TakeOff && s.ai.script_absolute == 0)
                 && (s.planet.is_some() || s.docked.is_some())
         }) else {
             return;
@@ -1770,6 +1813,9 @@ impl World {
         let day = self.day;
         let mine =
             (self.players.get_mut(&player)).is_some_and(|p| p.takeoff_day.take() == Some(day));
+        if mine && let Some(p) = self.players.get_mut(&player) {
+            p.locked_takeoff = false;
+        }
         if mine
             && (self.ships.get(&sid)).is_some_and(|s| {
                 s.order.kind == OrderKind::TakeOff

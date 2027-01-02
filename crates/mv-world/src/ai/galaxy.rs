@@ -230,6 +230,10 @@ pub(crate) fn enlist_from_garrison(w: &mut World, planet: PlanetId, id: ShipId) 
     };
     s.planet = Some(planet);
     s.docked = None;
+    // В партиях, начатых раньше, у воина гарнизона из сейва скорость не посчитана.
+    if s.speed <= 0.0 && !s.gear.is_empty() {
+        s.speed = w.formula_speed(&s);
+    }
     s.list_pos = w.next_list_pos;
     w.next_list_pos += 1;
     w.ships.insert(id, s);
@@ -579,7 +583,7 @@ pub(super) fn quiet_constellation(w: &World, c: &crate::aidata::Constellation) -
 }
 
 /// Доля звёзд коалиции без своей фракции среди всех звёзд — целый процент, `Round` к чётному: пороги операции сравниваются уже с ним.
-fn coalition_percent(w: &World) -> f64 {
+pub(crate) fn coalition_percent(w: &World) -> f64 {
     let v = View::light(w);
     (v.coalition_stars as f64 / v.star_ids.len().max(1) as f64 * 100.0).round_ties_even()
 }
@@ -678,7 +682,8 @@ fn create_group(w: &mut World, rng: &mut ShipRng, log: &mut GalaxyLog) -> bool {
     let Some(target) = target else {
         return false;
     };
-    // 3. Звезда сбора: ближайшая к цели коалиционная звезда без боя и без особой фракции, не дальше 28.
+    // 3. Звезда сбора: ближайшая к цели (по округлённому расстоянию) коалиционная звезда без боя и без особой фракции;
+    // с порогом 28 сравнивается точное расстояние, следующие звёзды не пробуются.
     let gather = v
         .stars_by_dist(target)
         .into_iter()
@@ -690,7 +695,8 @@ fn create_group(w: &mut World, rng: &mut ShipRng, log: &mut GalaxyLog) -> bool {
     let Some(gather) = gather else {
         return false;
     };
-    if v.dist_round(target, gather) > w.rules.balance.ai.gather_max_distance {
+    let far = w.rules.balance.ai.gather_max_distance as f64;
+    if w.star_dist(target, gather).is_none_or(|d| d > far) {
         return false;
     }
     // 4. Сила врага: корабли цели в космосе со стойкой стороны звезды — свои числа, не маска: у пиратов 7 и 8
@@ -1008,13 +1014,12 @@ pub(crate) fn research_rate_with(
 }
 
 /// Б1. Исследования доминаторов: если у какой-то серии прогресс < 100 и в
-/// галактике есть научная база (корабль вида 9) — по сериям Блазер, Келлер, Террон с прогрессом < 100: скорость `р` по
+/// галактике есть научная база — по сериям Блазер, Келлер, Террон с прогрессом < 100: скорость `р` по
 /// материалу до расхода; `v = I[2, 5]`, при `N mod v = 0` — `d = I[1, Мx]`, материал `max(0, материал − d)`; прогресс
 /// `+= р` (в `f32`), не выше 100. Дошёл до 100 — новость вида 43 с сообщением `Programms.<программа>.GalaxyNews`
 /// (вариант `Si(зерно галактики · (N div 10))`) и поле статистики «программы исследований» +1 каждому игроку.
 pub fn research_day(w: &mut World, rng: &mut ShipRng) {
-    let science = w.ships.values().any(|s| s.ship_type == 9);
-    if !science || !w.ai.research.iter().any(|r| r.0 < 100.0) {
+    if w.ship_total(9) == 0 || !w.ai.research.iter().any(|r| r.0 < 100.0) {
         return;
     }
     let day = w.day;
@@ -1189,12 +1194,12 @@ pub fn jump_effect_day(w: &mut World, rng: &mut ShipRng) {
     }
 }
 
-/// Дела галактики после звёзд игроков: группы; тяги генератора галактики до дел звёзд по порядку —
+/// Дела галактики после звёзд игроков: тяги генератора галактики до дел звёзд по порядку —
 /// исследования доминаторов (Б1), дыра (Б3), зонды игроков на орбитах (Б4, `planet_finds.rs`), итоги серий боссов (Б5,
-/// без тяг, `boss_series.rs`), эффект прыжка игрока (В), итоги войны (Г1), попытка военной операции (Г2).
+/// без тяг, `boss_series.rs`), эффект прыжка игрока (В), итоги войны (Г1), попытка военной операции (Г2); затем суточный
+/// шаг групп (Г3): пустая и просроченная сегодня в попытке ещё есть.
 pub fn start_of_day(w: &mut World, log: &mut GalaxyLog) {
     tidy_military_order(w);
-    maintain_groups(w, log);
     let mut rng = ShipRng(w.ai.rng);
     research_day(w, &mut rng);
     // Б2: снятие старых дыр — без тяг.
@@ -1213,6 +1218,7 @@ pub fn start_of_day(w: &mut World, log: &mut GalaxyLog) {
         create_group(w, &mut rng, log);
     }
     w.ai.rng = rng.0;
+    maintain_groups(w, log);
 }
 
 /// Отправить корабль прыжком «абсолютно» к звезде `to`.

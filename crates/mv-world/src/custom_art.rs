@@ -201,6 +201,11 @@ impl World {
             .any(|i| i.kind == item && ownerless(i) && amplifier(i.kind, kind))
     }
 
+    /// Число действующих артефактов с указанным действием: целые и надетые; радар (14), сканер (15), анализатор (20) и
+    /// био-артефакт (39) при действующем артефакторе (38) — и лежащие в трюме.
+    ///
+    /// Для трюма в сутках звёзд и галактики нужны два артефактора, в подготовке, на экранах, в разговорах и в функциях
+    /// скриптов вне суток хватает одного.
     pub(crate) fn active_artifacts(&self, s: &Ship, kind: u8) -> usize {
         const ARTEFACTOR: u8 = 38;
         let acts = |k: u8, held: bool| {
@@ -212,7 +217,7 @@ impl World {
         };
         let held = matches!(kind, 14 | 15 | 20 | 39)
             && !s.gear.artifacts.is_empty()
-            && acts(ARTEFACTOR, false) > 0;
+            && acts(ARTEFACTOR, false) > usize::from(self.two_artefactors);
         acts(kind, held)
     }
 

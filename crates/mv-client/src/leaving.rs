@@ -32,6 +32,8 @@ fn count(d: i32) {
 /// Почему последнего прощания в папке нет: об этом говорит окно загрузки.
 static TROUBLE: Mutex<Option<String>> = Mutex::new(None);
 
+const LOST: &str = "не дошло: связь с сервером пропала";
+
 /// Беда последнего прощания, если была.
 pub fn trouble() -> Option<String> {
     TROUBLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -90,29 +92,39 @@ impl Drop for One {
 }
 
 /// Проститься с партией по связи `net` (корабль игрока — `ship`): сервер пришлёт сохранение и закроет её. `shot` — картинки
-/// этого сохранения: ложатся вместе с файлом.
+/// этого сохранения: ложатся вместе с файлом. `hub` — партия хаба: в гостях у чужого своего сервера сохранений не ждём.
 pub fn start(
     net: Net,
+    hub: bool,
     ship: Option<u32>,
     copies: crate::save_copy::TurnCopies,
     shot: Option<crate::game::Preview>,
 ) {
+    let tell = |why: Option<&str>| {
+        *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) =
+            why.map(|why| format!("Последнее сохранение партии {why}"));
+    };
     if net.tx.send(ClientMsg::Leave).is_err() {
+        tell(hub.then_some(LOST));
         return;
     }
     count(1);
     PERCENT.store(0, Relaxed);
-    *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tell(None);
     let by = with_wrote(|w| {
         w.leaves += 1;
         w.leaves
     });
     let names = crate::hub_saves::room();
     let one = One;
-    // Поток не создался — счёт вернёт `One` вместе с замыканием.
-    let _ = std::thread::Builder::new()
-        .name("mv-leave".into())
-        .spawn(move || {
+    run_leave(
+        |task| {
+            std::thread::Builder::new()
+                .name("mv-leave".into())
+                .spawn(task)
+                .map(|_| ())
+        },
+        move || {
             let _one = one;
             // При запрете нового снимка хаб может дослать более свежий TurnSave.
             // Дождаться предыдущей записи в тот же файл здесь, вне потока окна.
@@ -143,24 +155,48 @@ pub fn start(
                     crate::save_copy::here(&p, ship);
                 }
             });
-            if failed || !whole {
+            if failed || hub && !whole {
                 let why = if failed {
                     "не записалось: файл занят или нет места"
                 } else {
-                    "не дошло: связь с сервером пропала"
+                    LOST
                 };
                 eprintln!("сохранение на выходе {why}");
-                *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(format!("Последнее сохранение партии {why}"));
+                tell(Some(why));
             }
-        });
+        },
+    );
 }
 
-/// Сохранения из связи `net` — в `keep`, пока сервер её не закроет (`true`), но не дольше `quiet` тишины и `top` всего.
-/// По дороге могло идти и прежнее автосохранение: последнее — то, что снято на выходе.
+/// Связь передаём потоку только после того, как ОС его создала. При нехватке ресурсов
+/// дожидаемся файла в вызывающем потоке, сохраняя тот же счётчик ожидания и диагностику.
+fn run_leave<F>(spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>, task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<F>();
+    let worker = move || {
+        if let Ok(task) = rx.recv() {
+            task();
+        }
+    };
+    if let Err(e) = spawn(Box::new(worker)) {
+        eprintln!("сохранение на выходе: поток не запущен ({e}), жду файл здесь");
+        task();
+    } else if let Err(e) = tx.send(task) {
+        (e.0)();
+    }
+}
+
+/// Сохранения из связи `net` — в `keep`, пока сервер её не закроет, но не дольше `quiet` тишины и `top` всего. `true` —
+/// пришло всё, что сервер обещал ([`ServerMsg::Leaving`]). По дороге могло идти и прежнее автосохранение: последнее — то,
+/// что снято на выходе.
 fn receive(net: &Net, quiet: Duration, top: Duration, mut keep: impl FnMut(&str, &[u8])) -> bool {
     let start = Instant::now();
     let (mut heard, mut parts) = (start, net.file.parts());
+    // Только сервер знает, какие файлы ещё шли до выхода. После последнего
+    // куска последнего обещанного сохранения он подтверждает, что ждать больше нечего.
+    let mut complete = false;
     while heard.elapsed() < quiet && start.elapsed() < top {
         let got = net.rx.recv_timeout(quiet.min(Duration::from_millis(100)));
         if parts != net.file.parts() {
@@ -170,13 +206,15 @@ fn receive(net: &Net, quiet: Duration, top: Duration, mut keep: impl FnMut(&str,
         match got {
             Ok(NetEvent::Msg(m, _)) => {
                 heard = Instant::now();
-                if let ServerMsg::SaveFile { name, gz } = *m {
-                    keep(&name, &gz);
+                match *m {
+                    ServerMsg::SaveFile { name, gz } => keep(&name, &gz),
+                    ServerMsg::Leaving { files } => complete = files == 0,
+                    _ => {}
                 }
             }
             // Связь кончилась посреди файла — он не дошёл.
             Ok(NetEvent::Lost(_)) | Err(RecvTimeoutError::Disconnected) => {
-                return net.file.parts() == 0 || net.file.percent() >= 100;
+                return complete && (net.file.parts() == 0 || net.file.percent() >= 100);
             }
             Err(RecvTimeoutError::Timeout) => {}
         }

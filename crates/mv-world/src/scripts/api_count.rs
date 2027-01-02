@@ -20,6 +20,19 @@ impl Host<'_> {
                     Value::Str(s) => s.clone(),
                     v => v.as_i64().to_string(),
                 };
+                let key = format!("Items.CustomCountables.{block}");
+                let prefix = format!("{key}.");
+                if self.w.cfg_lang.block(&key).is_none()
+                    && self
+                        .w
+                        .ai
+                        .texts
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_none_or(|(k, _)| !k.starts_with(&prefix))
+                {
+                    return Some(Err(format!("Error.Script {name}: нет блока {key}")));
+                }
                 let n = a
                     .get(1)
                     .map_or(1, |v| v.as_i64().clamp(0, i64::from(i32::MAX)) as i32);

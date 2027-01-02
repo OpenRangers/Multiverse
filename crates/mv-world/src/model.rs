@@ -1079,7 +1079,7 @@ pub struct Player {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gov_said: Option<(usize, i32, String)>,
     /// Сутки, в которые показано предложение разговора `talk` ([`World::offer_held`]).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) offer_day: Option<u32>,
     /// Корпус куплен на склад, окно `FormShop.AfterBuyHull` ещё открыто: предмет и ссылка на место события 43, которое
     /// ждёт закрытия окна.
@@ -1160,6 +1160,14 @@ pub struct Player {
     /// Номер суток, в которые игрок сам отдал приказ «взлёт»: снятая готовность его отменяет ([`crate::Command::Ready`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeoff_day: Option<u32>,
+    /// Взлёт под замком приказов скрипта там, где принятый приказ не проверяется, — с необитаемой планеты и вынужденный с
+    /// улетающей базы: сутки идут как при
+    /// взлёте, а корабль остаётся на месте. До конца этих суток.
+    #[serde(default)]
+    pub locked_takeoff: bool,
+    /// Прошлый щелчок под замком приказов был «лететь в точку»: щелчок по планете или станции в той же точке — двойной. В сейв не пишется.
+    #[serde(skip)]
+    pub locked_click: Option<(f64, f64)>,
 }
 
 /// Фоновой образ космоса, сохранённый в сейве: один список на галактику.
@@ -1335,6 +1343,15 @@ pub struct World {
     /// Исследовательские зонды и открытые ими находки приватные. У старых сохранений общие.
     #[serde(default)]
     pub private_probes: bool,
+    /// Переход на сторону пиратов — каждый за себя, иначе вся партия сразу; прогресс сюжета клана — у каждого свой, иначе
+    /// общий. У старых сохранений — вся партия и общий.
+    #[serde(default)]
+    pub private_clan_side: bool,
+    #[serde(default)]
+    pub private_clan_story: bool,
+    /// Корабль игрока, который ведёт общий сюжет клана; 0 — пиратов нет или сюжет у каждого свой.
+    #[serde(default)]
+    pub(crate) clan_leader: ShipId,
     /// Клады на планетах есть: новая партия или уже проверенная при загрузке (`create_planet.rs::heal_finds`).
     #[serde(default)]
     pub finds_ready: bool,
@@ -1395,9 +1412,10 @@ pub struct World {
     pub(crate) dialog_overrides: Vec<crate::talk::third::Override>,
     #[serde(skip)]
     pub(crate) dialog_injects: Vec<crate::talk::third::Inject>,
-    /// Правила `AddDialogBlock`: скрипт, подстрока, режим — на одну сборку меню, как вставки.
+    /// Правила `AddDialogBlock`: скрипт, подстрока, режим — до следующей сборки главного меню
+    /// разговора или нового входа в него; у нескольких игроков — свои у каждого (`talk/view.rs`).
     #[serde(skip)]
-    pub(crate) dialog_blocks: Vec<(usize, String, i32)>,
+    pub(crate) dialog_blocks: crate::talk::third::BlockRules,
     /// Что третий блок записал для каждого игрока с разговором (`talk/view.rs`).
     #[serde(skip)]
     pub(crate) talk_views: BTreeMap<ShipId, crate::talk::view::TalkView>,
@@ -1411,6 +1429,9 @@ pub struct World {
     /// ([`World::talk_outdated`]).
     #[serde(skip)]
     pub(crate) talk_dirty: BTreeMap<PlayerId, std::collections::BTreeSet<(String, String)>>,
+    /// То же, но поменяли сами сутки: при непрерывных ходах страница мода переживает их ([`World::pages_aged`]).
+    #[serde(skip)]
+    pub(crate) talk_aged: BTreeMap<PlayerId, std::collections::BTreeSet<(String, String)>>,
     /// Запросы и обмены между игроками, кому послать окно заново и что состоялось.
     #[serde(skip)]
     pub(crate) exchanges: Vec<crate::shipcmd::exchange::Exchange>,
@@ -1531,6 +1552,10 @@ pub struct World {
     /// Посадка, выданная в подготовке, не меняет состояние приказа ([`World::give_order`]).
     #[serde(skip)]
     pub preparing: Option<StarId>,
+    /// Идут сутки звезды или галактики, а не подготовка, экран или разговор: артефакты трюма действуют при двух
+    /// артефакторах, а не при одном.
+    #[serde(skip)]
+    pub(crate) two_artefactors: bool,
     /// FilmFlags по звезде: бой, прерывание, продолжение перелёта.
     #[serde(skip)]
     pub script_film_flags: BTreeMap<StarId, [bool; 3]>,
@@ -1540,6 +1565,10 @@ pub struct World {
     /// Эффекты скриптов в плёнку суток звезды: забирает сутки звезды.
     #[serde(skip)]
     pub film_fx: Vec<(StarId, mv_film::ScriptFx)>,
+    /// Выброшенные предметы, которые встали в звезду и пропали в одни и те же сутки: в её списке их не было ни до суток,
+    /// ни после, а плёнка их показывает. Уходят в [`crate::sim::DayResult::fallen`].
+    #[serde(skip)]
+    pub(crate) film_items: Vec<(StarId, crate::look::SpaceItem, GearItem)>,
     #[serde(skip)]
     pub day_sounds: Vec<(ShipId, &'static str)>,
     /// Настройки клиентов для `GetGameOptions`: корабль игрока — размер экрана игры
@@ -1577,6 +1606,9 @@ pub struct World {
     /// Ролик заявки, ждущий клиента игрока скриптов; сохраняется, как и очередь заявок.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) video_wait: Option<crate::scripts::requests::VideoWait>,
+    /// Сколько роликов заявок уже было ([`crate::scripts::requests::VideoWait::n`]).
+    #[serde(default)]
+    pub(crate) video_count: u32,
     /// Игрок, чей предмет сейчас применяется: `StartVideo` без текущего скрипта
     /// ставит ролик ему. Только на время кода; в слепок не пишется.
     #[serde(skip)]
@@ -1675,11 +1707,6 @@ pub struct World {
     pub cheat_out: Option<Box<crate::cheat::Out>>,
     #[serde(skip)]
     pub(crate) counted: Option<Box<(ShipId, ShipGear, [CargoSlot; 8])>>,
-    /// Правки окон скриптов (`InterfaceState` и др.) единицы, которая ждёт окно: мир откатан до неё, а клиенту — вид
-    /// на момент вопроса. Снимается, когда ждущих окон
-    /// не осталось.
-    #[serde(skip)]
-    pub ui_pending: Option<Box<crate::modal::UiPending>>,
     /// Кэш локальных переменных скомпилированных обработчиков интерфейса.
     #[serde(skip)]
     pub(crate) ui_locals: BTreeMap<(Option<PlayerId>, String), Vec<mv_script::Var>>,

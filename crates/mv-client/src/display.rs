@@ -26,9 +26,13 @@ struct Mode {
 }
 
 impl Mode {
-    /// Во весь экран без смены режима монитора: «авто» или оконный режим размером с рабочий стол.
+    /// Во весь экран точка в точку: «авто» или оконный режим размером с рабочий стол.
     fn borderless(&self, desktop: (u32, u32)) -> bool {
         self.full && (self.auto || (self.window && self.size == desktop))
+    }
+
+    fn stretched(&self, desktop: (u32, u32)) -> bool {
+        self.full && self.size.0 <= desktop.0 && self.size.1 <= desktop.1
     }
 
     /// Курсор — в пределах окна: только полноэкранный режим настроек. Оконный режим во весь экран (разрешение «авто»)
@@ -120,12 +124,17 @@ impl Display {
         self.generation = generation;
         let l = settings::live();
         gfx.sync_video(l.vsync, l.triple);
-        let Some(w) = gfx.window.as_ref() else { return };
+        let Some(w) = gfx.window.clone() else {
+            return;
+        };
+        let w = &*w;
         let mut mode = choose(l, self.desktop);
         if self.selected != Some(mode) {
             let mut full = None;
             let mut hz = self.desktop_hz;
-            if mode.borderless(self.desktop) {
+            let mut canvas = None;
+            if mode.borderless(self.desktop) || mode.stretched(self.desktop) {
+                canvas = (!mode.borderless(self.desktop)).then_some(mode.size);
                 full = Some(Fullscreen::Borderless(Some(self.monitor.clone())));
             } else if mode.full {
                 let matching = self
@@ -160,6 +169,10 @@ impl Display {
                     mode.full = false;
                 }
             }
+            if let Err(e) = gfx.check_size(mode.size) {
+                eprintln!("режим экрана не изменён: {e}");
+                return;
+            }
             battle_screen::hold(match &full {
                 None => Hold::Free,
                 Some(Fullscreen::Borderless(_)) => Hold::Cover,
@@ -167,6 +180,7 @@ impl Display {
             });
             self.target = full;
             self.selected = Some(mode);
+            gfx.set_canvas(canvas);
             (args.width, args.height) = mode.size;
             if self.focused || self.target.is_none() {
                 w.set_fullscreen(self.target.clone());
@@ -191,7 +205,14 @@ impl Display {
             self.interval = period(hz, l.frame_limit);
             gfx.present_period = self.interval;
             eprintln!(
-                "экран {mode:?}, развёртка {hz} мГц, период {:?}",
+                "экран {mode:?}, {}, развёртка {hz} мГц, период {:?}",
+                match (&self.target, canvas) {
+                    (Some(Fullscreen::Exclusive(_)), _) => "режим монитора".to_string(),
+                    (Some(_), Some(c)) if c != self.desktop =>
+                        format!("растянут на {:?}", self.desktop),
+                    (Some(_), _) => "точка в точку".to_string(),
+                    (None, _) => "окно".to_string(),
+                },
                 self.interval
             );
         }
@@ -211,6 +232,7 @@ impl Display {
 
     fn minimize(&self, w: &Window) {
         self.grab(w);
+        println!("окно свёрнуто: фокус у другой программы или экран — бою");
         // Только эксклюзивный режим меняет разрешение монитора. Выход из
         // безрамочного режима на Windows даёт лишний размер окна с рамкой.
         if matches!(self.target, Some(Fullscreen::Exclusive(_))) {
@@ -259,9 +281,17 @@ impl Display {
     ///
     /// Не сразу: фокус у чужого окна дольше [`FOREIGN_MS`]. Когда закрывается активное окно (конец боя лаунчера), система
     /// может на миг отдать фокус чужому окну — от такого мига игра сворачивалась и прятала лаунчер.
-    pub fn tick(&mut self, w: &Window) {
+    ///
+    /// `frame` — кадр в окне, когда по краям полосы ([`Gfx::framed`]).
+    pub fn tick(&mut self, w: &Window, frame: Option<(u32, u32, u32, u32)>) {
         use crate::matrixnet::launcher;
         self.lend(w);
+        #[cfg(windows)]
+        if let Some(frame) = frame {
+            self.hold_mouse(w, frame);
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
         if !self.held || launcher::foreground_ours() {
             self.foreign_since = None;
             return;
@@ -278,6 +308,31 @@ impl Display {
             self.held = false;
             self.foreign_since = None;
             self.minimize(w);
+        }
+    }
+
+    #[cfg(windows)]
+    fn hold_mouse(&self, w: &Window, (left, top, right, bottom): (u32, u32, u32, u32)) {
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{ClipCursor, GetClipCursor},
+        };
+        if !self.focused || self.target.is_none() || !self.full() || !w.has_focus() {
+            return;
+        }
+        let Ok(at) = w.inner_position() else { return };
+        let want = RECT {
+            left: at.x + left as i32,
+            top: at.y + top as i32,
+            right: at.x + right as i32,
+            bottom: at.y + bottom as i32,
+        };
+        let mut now = RECT::default();
+        // SAFETY: обе функции получают только свои локальные прямоугольники.
+        unsafe {
+            if GetClipCursor(&mut now).is_ok() && now != want {
+                let _ = ClipCursor(Some(&want));
+            }
         }
     }
 

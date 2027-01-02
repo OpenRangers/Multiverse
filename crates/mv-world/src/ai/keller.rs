@@ -339,7 +339,6 @@ pub fn transfer(w: &mut World) {
     w.ai.keller_state = 2;
 }
 
-/// Сутки звезды `star` после решений её кораблей: 2 → 3 (дыра и подкрепления) и 4 → 5 (Келлер ушёл в дыру).
 pub fn after_decisions(w: &mut World, star: StarId) {
     let Some(k) = keller_id(w) else {
         return;
@@ -390,6 +389,10 @@ fn open_hole(w: &mut World, star: StarId, k: ShipId) {
             map: String::new(),
         },
     );
+    // В плёнке звезды игрока дыра есть с самого начала.
+    if w.film_stars.contains(&star) {
+        w.holes_film.push((id, star, None));
+    }
     // Агрессия доминаторов: выключены — `Э`.
     let l = f64::from(w.dom_aggro());
     let (_, _, kp) = dominator_stars(w);

@@ -71,16 +71,8 @@ impl TqLink {
             port,
             Some(mv_data::install::network_mods(game)),
         )?;
-        let net = crate::net::start_with(
-            format!("127.0.0.1:{}", host.port),
-            hello(name, Some(host.key)),
-        );
-        let ip = if bind.is_loopback() {
-            bind.to_string()
-        } else {
-            crate::arena_link::local_ip().unwrap_or_else(|| "127.0.0.1".into())
-        };
-        let addr = format!("{ip}:{}", host.port);
+        let (local, addr) = crate::arena_link::host_addresses(bind, host.port);
+        let net = crate::net::start_with(local, hello(name, Some(host.key)));
         println!("комната квеста: свой сервер, адрес для входа {addr}");
         Ok(Self {
             net,

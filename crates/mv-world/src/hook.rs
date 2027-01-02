@@ -130,7 +130,7 @@ impl World {
 
 /// Действия раскладок копии `s` при подборе и перегрузе: артефакты там не раскладываются, холостых событий у них нет.
 fn gear_log(s: &Ship, mut log: crate::ai::buy::WearLog) -> crate::ai::buy::WearLog {
-    log.retain(|(id, _)| !s.gear.artifacts.iter().any(|a| a.id == *id));
+    log.retain(|id| !s.gear.artifacts.iter().any(|a| a.id == id));
     log
 }
 
@@ -595,6 +595,10 @@ impl HookRun {
                     let (ux, uy) = ((px - ix) / d, (py - iy) / d);
                     let np = (px - ux * nd, py - uy * nd);
                     let keys = self.out.pulls.entry(item).or_default();
+                    // Летящий уже сдвинут этим шагом ([`Self::put_item`]): точка шага — после крюка.
+                    if keys.last().is_some_and(|k| k.0 == step) {
+                        keys.pop();
+                    }
                     if keys.last().is_none_or(|&(k, _)| k + 1 < step) {
                         keys.push((step.saturating_sub(1), (ix, iy)));
                     }
@@ -617,6 +621,21 @@ impl HookRun {
                 self.out.idle_at.entry(id).or_default().push(step);
                 break;
             }
+        }
+    }
+
+    /// Выброшенный предмет на шаге `step` встал в список звезды или пролетел шаг: крюк берёт его отсюда. Отпущенный крюком
+    /// летит дальше к своей точке — и в плёнке, и в итоге суток.
+    pub(crate) fn put_item(&mut self, id: u32, step: usize, at: (f64, f64)) {
+        if self.hooks.is_empty() {
+            return;
+        }
+        self.items.insert(id, at);
+        if let Some(p) = self.out.moved.get_mut(&id) {
+            *p = at;
+        }
+        if let Some(keys) = self.out.pulls.get_mut(&id) {
+            keys.push((step, at));
         }
     }
 
@@ -670,6 +689,11 @@ impl World {
         }
         st.items.retain(|i| !picked.contains(&i.id));
         st.ai.items.retain(|i| !picked.contains(&i.id));
+        // Пойманный на лету дальше не летит.
+        st.ai.flying.retain(|i| !picked.contains(&i.id));
+        if let Some(v) = self.ai.script_landing.get_mut(&star) {
+            v.retain(|i| !picked.contains(&i.id));
+        }
         for (id, p) in &day.moved {
             if let Some(i) = st.items.iter_mut().find(|i| i.id == *id) {
                 i.x = p.0;
@@ -703,7 +727,7 @@ impl World {
         let mut dressers: Vec<ShipId> = Vec::new();
         for (ship, it) in gear {
             pickers.push(ship);
-            let it = self.ai.space_gear.remove(&it.id).unwrap_or(it);
+            let mut it = self.ai.space_gear.remove(&it.id).unwrap_or(it);
             self.packed_master(&it, ship);
             let id = it.id;
             if self.flagship_salvage(ship, &it) {
@@ -712,7 +736,11 @@ impl World {
                 continue;
             }
             // Стопка: слить с первой годной стопкой трюма («россыпь» снимается), нет — в конец;
-            // подбор (15), затем уничтожение слитой (40).
+            // подбор (15), затем уничтожение слитой (40). «Прочность» против выстрелов (`ItemDestroy` < 0) стопка при
+            // подборе теряет, снаряжение и артефакт — нет.
+            if crate::countables::is_stack(it.kind) {
+                it.destroy = 0;
+            }
             let it = match self.stack_to_hold(ship, it) {
                 Ok(merged) => {
                     self.pickup_event(ship, id);
@@ -767,7 +795,7 @@ impl World {
             } else if self.wear_codes() {
                 // Доминатор надевает то же, что было: в мире остаются только события.
                 let s = s.clone();
-                let log = gear_log(&s, crate::act_places::rewear(&s));
+                let log = gear_log(&s, crate::act_places::rewear(&s).into());
                 self.wear_replay(id, &s, &log);
             }
         }

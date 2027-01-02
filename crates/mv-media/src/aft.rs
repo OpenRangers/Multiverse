@@ -618,17 +618,35 @@ fn line_rect(
 fn words(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut in_tag = false;
-    for c in s.chars() {
-        if c == ' ' && !in_tag && !cur.is_empty() {
+    let mut format = false;
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix("<<") {
+            cur.push_str("<<");
+            rest = tail;
+            continue;
+        }
+        if rest.starts_with('<')
+            && let Some(end) = rest.find('>')
+        {
+            cur.push_str(&rest[..=end]);
+            match tag(&rest[1..end]) {
+                Some(Tok::Format(..)) => format = true,
+                Some(Tok::FormatEnd) if format => {
+                    format = false;
+                    out.push(std::mem::take(&mut cur));
+                }
+                _ => {}
+            }
+            rest = &rest[end + 1..];
+            continue;
+        }
+        let c = rest.chars().next().unwrap();
+        if c == ' ' && !format && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
         }
-        if c == '<' {
-            in_tag = true;
-        } else if c == '>' {
-            in_tag = false;
-        }
         cur.push(c);
+        rest = &rest[c.len_utf8()..];
     }
     if !cur.is_empty() {
         out.push(cur);

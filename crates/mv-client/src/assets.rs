@@ -905,6 +905,16 @@ fn decode_any(vfs: &Vfs, paths: &[String]) -> Option<(Rgba, Option<Sheet>)> {
     {
         return load_cover(vfs, size, key, path);
     }
+    // Перестроенная под экран картинка: `["pack", "WxH", путь]` (`forms::draw::pack_key`).
+    if let [tag, size, path] = paths
+        && tag == "pack"
+    {
+        let (mut im, sheet) = decode_any(vfs, std::slice::from_ref(path))?;
+        if sheet.is_none() && format!("{}x{}", im.w, im.h) != *size {
+            mv_media::gi::repack(&mut im);
+        }
+        return Some((im, sheet));
+    }
     // Анимация с накоплением: `["pbuf", путь .gai, путь стартовой картинки]` (`Res::pic`, ключ `pbuf:…`).
     if let [tag, gai, first] = paths
         && tag == "pbuf"
@@ -966,8 +976,8 @@ fn long_gai(g: &mv_media::gai::Gai) -> bool {
     count > SHEET_FRAMES && !fits
 }
 
-/// Фон под экран `WxH`: вырезка, растяжка и 565 ([`mv_media::cover`]). Уже размером с экран,
-/// `PlanetBG` не больше 1024×768, с прозрачностью или анимация — картинка как есть.
+/// Фон под экран `WxH`: вырезка, растяжка и 565 ([`mv_media::cover`]), с прозрачностью — и
+/// упаковка точек заново. Уже размером с экран, `PlanetBG` не больше 1024×768 или анимация — картинка как есть.
 fn load_cover(vfs: &Vfs, size: &str, key: &str, path: &str) -> Option<(Rgba, Option<Sheet>)> {
     let (w, h) = size.split_once('x')?;
     let to: (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
@@ -980,10 +990,10 @@ fn load_cover(vfs: &Vfs, size: &str, key: &str, path: &str) -> Option<(Rgba, Opt
     if small || (im.w, im.h) == to {
         return plain();
     }
-    match mv_media::cover::cover(&im, to, key.contains("BKbg")) {
-        Some(out) => Some((out, None)),
-        None => plain(),
-    }
+    let bottom = key.contains("BKbg");
+    mv_media::cover::cover(&im, to, bottom)
+        .or_else(|| mv_media::cover::cover_alpha(&im, to, bottom))
+        .map(|out| (out, None))
 }
 
 /// Кадры GAI на своём холсте в один лист (последовательность 0) — все, до [`FRAMES_MAX`]; у длинной анимации предел листа
@@ -1144,6 +1154,13 @@ pub fn star_gai_paths(graph: &str) -> Vec<String> {
 
 impl Loader {
     pub fn start(vfs: Vfs) -> Self {
+        Self::start_with(vfs, load_any)
+    }
+
+    fn start_with(
+        vfs: Vfs,
+        decode: impl Fn(&Vfs, &[String]) -> Option<(Rgba, Option<Sheet>)> + Clone + Send + 'static,
+    ) -> Self {
         let (tx, req) = std::sync::mpsc::channel::<(String, Vec<String>)>();
         let (res, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1155,18 +1172,22 @@ impl Loader {
                 .map_or(2, usize::from)
                 .clamp(2, 4);
             for _ in 0..threads {
-                let (vfs, work, res) = (vfs.clone(), work.clone(), res.clone());
+                let (vfs, work, res, decode) =
+                    (vfs.clone(), work.clone(), res.clone(), decode.clone());
                 std::thread::spawn(move || {
                     loop {
                         let msg = work.lock().unwrap().recv();
                         let Ok((key, paths)) = msg else { return };
-                        let art = load_any(&vfs, &paths);
+                        let art = decode(&vfs, &paths);
                         if res.send((key, art)).is_err() {
                             return;
                         }
                     }
                 });
             }
+            // Если окно закрылось, последний декодер освободит приёмник.
+            // Иначе диспетчер мог бы навсегда остаться в jobs.send на полной очереди.
+            drop(work);
             while let Ok(first) = req.recv() {
                 let mut batch = std::iter::once(first)
                     .chain(req.try_iter().take(127))

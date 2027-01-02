@@ -351,9 +351,10 @@ impl World {
     }
 
     /// Анализатор из слота, либо неустановленный при работающем артефакторе.
-    /// При расчёте суток нужны два работающих артефактора.
+    /// При расчёте суток нужны два работающих артефактора ([`World::two_artefactors`]).
     pub fn analyzer_active(&self, s: &Ship, during_day: bool) -> bool {
-        let allow_uninstalled = self.active_artifacts(s, ART_ARTEFACTOR) > usize::from(during_day);
+        let need = usize::from(during_day || self.two_artefactors);
+        let allow_uninstalled = self.active_artifacts(s, ART_ARTEFACTOR) > need;
         s.gear.artifacts.iter().any(|a| {
             self.art_acts(a, ART_ANALYZER) && !a.broken && (a.installed || allow_uninstalled)
         })
@@ -476,10 +477,10 @@ impl World {
             }
         }
         std::array::from_fn(|k| {
-            let left = (p.surface[2 * k] - done[k]).max(0);
-            let sp = sum[k].min(left);
+            let left = (i64::from(p.surface[2 * k]) - i64::from(done[k])).max(0);
+            let sp = i64::from(sum[k]).min(left);
             if sp > 0 {
-                ((left + sp - 1) / sp).min(999)
+                ((left + sp - 1) / sp).min(999) as i32
             } else {
                 0
             }

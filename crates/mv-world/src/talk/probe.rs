@@ -90,9 +90,9 @@ impl World {
     }
 
     /// Метки зонда: `<SatName>`, `<SatSize>`, `<SatMoney>`, `<SatCurCount>`, `<SatMayCount>` — жёлтым,
-    /// `<SatText>` — строки характеристик типа с `<Water>`, `<Land>`, `<Hill>`.
+    /// `<SatText>` — строки характеристик типа с `<Water>`, `<Land>`, `<Hill>`; числа, в отличие от карточки, без цвета.
     fn probe_fill(&self, sid: ShipId, p: &GearItem, text: &str) -> String {
-        let sat_text = self.item_look_text(p).unwrap_or_default();
+        let sat_text = self.probe_text(p, false).unwrap_or_default();
         text.replace("<SatName>", &y(&self.item_name(p)))
             .replace("<SatText>", &sat_text)
             .replace("<SatSize>", &y(&p.size.to_string()))

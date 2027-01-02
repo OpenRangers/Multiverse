@@ -165,11 +165,12 @@ impl Host<'_> {
                     } else {
                         (tag as u8, raw & !REF_MASK)
                     },
-                    x: a[2].as_f64() as f32,
-                    y: a[3].as_f64() as f32,
-                    heading: a[4].as_f64() as f32,
+                    // Все числа — целые, дробное отбрасывается к нулю.
+                    x: a[2].as_i64() as f32,
+                    y: a[3].as_i64() as f32,
+                    heading: a[4].as_i64() as f32,
                     damage: (a[5].as_i64() as i32, a[6].as_i64() as i32),
-                    max_speed: a[7].as_f64() as f32,
+                    max_speed: a[7].as_i64() as f32,
                     mm: module(9),
                     special: module(10),
                     last: crate::missile::LAST_START,
@@ -212,7 +213,9 @@ impl Host<'_> {
                     .filter(|g| crate::ai::power::weapon_usable(self.w, s, g))
                 {
                     let shots = match weapon_of(self.w, g) {
-                        Some((Shot::Rocket(n) | Shot::Missile(n), _, _)) => i64::from(n),
+                        Some((Shot::Rocket(_) | Shot::Missile(_), _, _)) => {
+                            crate::missiles::salvo_size(self.w, g) as i64
+                        }
                         _ => 1,
                     };
                     let count = shots * crate::combat::weapon_attacks(self.w, g);

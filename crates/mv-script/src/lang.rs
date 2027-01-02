@@ -86,6 +86,34 @@ fn is_word(ch: char) -> bool {
     ch > ' ' && !matches!(ch, '\'' | '"') && !"+-*/%&|^~!<>=.()[]{};:,".contains(ch)
 }
 
+fn skip_comment(c: &[char], mut i: usize) -> usize {
+    let line = c[i + 1] == '/';
+    let mut depth = 1;
+    i += 2;
+    while let Some(&ch) = c.get(i) {
+        i += 1;
+        match ch {
+            '\'' | '"' => {
+                string(c, &mut i);
+            }
+            '\n' | '\r' if line => break,
+            '/' if !line && c.get(i) == Some(&'*') => {
+                depth += 1;
+                i += 1;
+            }
+            '*' if !line && c.get(i) == Some(&'/') => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    i
+}
+
 /// Лексемы текста: без комментариев `//…`, `/*…*/`, пробелов и переводов строк.
 pub fn lex(src: &str) -> Result<Vec<Tok>> {
     let c: Vec<char> = src.chars().collect();
@@ -95,16 +123,8 @@ pub fn lex(src: &str) -> Result<Vec<Tok>> {
         let ch = c[i];
         if ch <= ' ' {
             i += 1;
-        } else if ch == '/' && c.get(i + 1) == Some(&'/') {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
-            }
-        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
-                i += 1;
-            }
-            i += 2;
+        } else if ch == '/' && matches!(c.get(i + 1), Some('/' | '*')) {
+            i = skip_comment(&c, i);
         } else if ch == '\'' || ch == '"' {
             i += 1;
             out.push(Tok::Str(string(&c, &mut i)));
@@ -181,7 +201,8 @@ pub enum Stmt {
     While(Expr, Box<Stmt>),
     For(Vec<Expr>, Option<Expr>, Vec<Expr>, Box<Stmt>),
     Throw(Option<Expr>),
-    Catch(Box<Stmt>, Option<String>, Box<Stmt>),
+    /// Имя и номер одноимённой ячейки обработчика.
+    Catch(Box<Stmt>, Option<(String, usize)>, Box<Stmt>),
     Finally(Box<Stmt>, Box<Stmt>),
     Break,
     Continue,
@@ -240,14 +261,22 @@ pub fn funcs(code: &[Stmt], out: &mut Vec<Arc<FuncDef>>) {
 
 /// Имена всех вызываемых функций кода по порядку появления (для описи API).
 pub fn calls(code: &[Stmt], out: &mut Vec<String>) {
-    fn expr(e: &Expr, out: &mut Vec<String>) {
+    visit(code, true, &mut |e| {
+        if let Expr::Call(f, _) = e
+            && let Expr::Name(n) = f.as_ref()
+        {
+            out.push(n.clone());
+        }
+    });
+}
+
+/// Порядок выражений в дереве устойчив при копировании кода. У функций свои временные результаты.
+pub(crate) fn visit(code: &[Stmt], functions: bool, out: &mut impl FnMut(&Expr)) {
+    fn expr(e: &Expr, out: &mut impl FnMut(&Expr)) {
+        out(e);
         match e {
             Expr::Call(f, args) => {
-                if let Expr::Name(n) = f.as_ref() {
-                    out.push(n.clone());
-                } else {
-                    expr(f, out);
-                }
+                expr(f, out);
                 for a in args {
                     expr(a, out);
                 }
@@ -272,28 +301,28 @@ pub fn calls(code: &[Stmt], out: &mut Vec<String>) {
             }
             Stmt::Expr(e) | Stmt::Throw(Some(e)) => expr(e, out),
             Stmt::Catch(a, _, b) | Stmt::Finally(a, b) => {
-                calls(std::slice::from_ref(a), out);
-                calls(std::slice::from_ref(b), out);
+                visit(std::slice::from_ref(a), functions, out);
+                visit(std::slice::from_ref(b), functions, out);
             }
-            Stmt::Block(b) => calls(b, out),
+            Stmt::Block(b) => visit(b, functions, out),
             Stmt::If(c, a, b) => {
                 expr(c, out);
-                calls(std::slice::from_ref(a), out);
+                visit(std::slice::from_ref(a), functions, out);
                 if let Some(b) = b {
-                    calls(std::slice::from_ref(b), out);
+                    visit(std::slice::from_ref(b), functions, out);
                 }
             }
             Stmt::While(c, b) => {
                 expr(c, out);
-                calls(std::slice::from_ref(b), out);
+                visit(std::slice::from_ref(b), functions, out);
             }
             Stmt::For(a, b, c, d) => {
                 for e in a.iter().chain(b).chain(c) {
                     expr(e, out);
                 }
-                calls(std::slice::from_ref(d), out);
+                visit(std::slice::from_ref(d), functions, out);
             }
-            Stmt::Func(f) => calls(&f.body, out),
+            Stmt::Func(f) if functions => visit(&f.body, functions, out),
             _ => {}
         }
     }
@@ -319,7 +348,8 @@ const LEVELS: [&[&str]; 9] = [
 pub struct Parser {
     t: Vec<Tok>,
     at: usize,
-    declared: std::collections::BTreeSet<String>,
+    /// Все занятые имена и число заведённых ячеек. Функции и классы хранятся отдельно.
+    declared: std::collections::BTreeMap<String, usize>,
     defs: Vec<Arc<FuncDef>>,
     /// Вложенность операторов сейчас, сколько их разобрано (с повторами) и работа свёртки выражений.
     depth: u32,
@@ -483,10 +513,12 @@ impl Parser {
                                 .word()
                                 .ok_or_else(|| ScriptError::Compile("нет имени в catch".into()))?
                                 .to_owned();
-                            self.declare(&n)?;
+                            let count = self.declared.entry(n.clone()).or_default();
+                            let index = *count;
+                            *count += 1;
                             self.at += 1;
                             self.need(")")?;
-                            Some(n)
+                            Some((n, index))
                         } else {
                             None
                         };
@@ -631,7 +663,7 @@ impl Parser {
             .word()
             .ok_or_else(|| ScriptError::Compile("нет имени класса".into()))?
             .to_owned();
-        self.declare(&name)?;
+        self.declared.entry(name.clone()).or_default();
         self.at += 1;
         let mut bases = Vec::new();
         if self.eat(":") {
@@ -675,6 +707,7 @@ impl Parser {
     fn func(&mut self) -> Result<Stmt> {
         self.at += 1;
         let name = self.word().unwrap_or_default().to_string();
+        self.declared.entry(name.clone()).or_default();
         self.at += 1;
         self.need("(")?;
         let outer = std::mem::take(&mut self.declared);
@@ -743,7 +776,7 @@ impl Parser {
     }
 
     fn declare(&mut self, name: &str) -> Result<()> {
-        if !self.declared.insert(name.into()) {
+        if self.declared.insert(name.into(), 1).is_some() {
             return Err(ScriptError::Compile(format!("повторное объявление {name}")));
         }
         Ok(())

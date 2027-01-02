@@ -16,11 +16,16 @@
 //!   строит клиент, сервер шлёт замену и тексты вставок, строки идут над встроенными ответами. Возврат к правительству
 //!   после разговора скрипта (или вставки без реплики) — строки вставок «с сохранённым текстом».
 //!
+//! - **Правила `AddDialogBlock`**: действуют на каждую строку, добавленную после
+//!   правила, — вставки, встроенное меню, разделы и подменю, ответы реплик — до следующей сборки главного меню. Строки
+//!   правительства, которые строит клиент, — по правилам из [`GovOverlay::rules`].
+//!
 //! - **Космос**: после приветствия или кода состояния корабля — перехват (диалог с `CurShip` — собеседник;
 //!   без реплики — встроенные ответы) или вставки над встроенными ответами; выбор вставки с пустым именем диалога —
 //!   её код и окно закрывается; без реплики — снова третий блок под прежним текстом, без состояния корабля.
 //!
-//! Третий блок исполняется только у игрока скриптов. Текущий корабль
+//! Третий блок исполняется только у игрока скриптов; у гостя — скрипты
+//! модов и запуски, которые идут за него самого ([`World::script_heard`]). Текущий корабль
 //! диалога перехвата и вставки — станция. После отказа правительства третий блок исполняется заново (возврат в главное меню, `gov.rs`).
 
 use super::{Act, StationTalk, TalkLine, prep_text};
@@ -37,11 +42,26 @@ pub struct Override {
     pub data: u32,
 }
 
+/// Правила `AddDialogBlock`: скрипт, подстрока, режим.
+pub(crate) type BlockRules = Vec<(usize, String, i32)>;
+
+/// Режим правил `rules` для строки `text`: наибольший среди правил, чей текст в неё входит; нет
+/// таких — 0.
+pub(crate) fn block_mode(rules: &[(usize, String, i32)], text: &str) -> i32 {
+    (rules.iter().filter(|r| text.contains(r.1.as_str())))
+        .map(|r| r.2)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Вставки поверх экрана правительства: строки разговора — над встроенными ответами правительства, его текст
 /// — дописать к тексту окна с новой строки; `replace` — сначала заменить текст окна.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GovOverlay {
     pub replace: Option<String>,
+    /// Правила `AddDialogBlock` (подстрока, режим) — строкам, которые строит клиент: меню правительства и его вопросам.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<(String, i32)>,
 }
 
 impl StationTalk {
@@ -52,7 +72,9 @@ impl StationTalk {
 
     /// Вставки поверх правительства, в которых ничего нет.
     pub(crate) fn is_bare_overlay(&self) -> bool {
-        self.is_bare_text() && self.answers.is_empty()
+        self.is_bare_text()
+            && self.answers.is_empty()
+            && self.overlay.as_ref().is_some_and(|o| o.rules.is_empty())
     }
 }
 
@@ -141,6 +163,17 @@ impl Inject {
         (self.answer.split_once('~')).is_some_and(|(m, _)| m.eq_ignore_ascii_case("snap"))
     }
 
+    /// Строка, добавляемая при правилах `rules`: скрытая — `None`, серая — `block~`.
+    pub(crate) fn under(mut self, rules: &[(usize, String, i32)]) -> Option<Self> {
+        let label = inject_label(&self.answer).0;
+        match block_mode(rules, &prep_text(label)) {
+            2.. => return None,
+            1 => self.answer = format!("block~{label}"),
+            _ => {}
+        }
+        Some(self)
+    }
+
     pub(super) fn talk_line(self: Box<Self>, id: u32) -> TalkLine {
         let (label, blocked) = inject_label(&self.answer);
         TalkLine {
@@ -180,8 +213,9 @@ impl World {
     pub(crate) fn as_speaker<T>(&mut self, me: ShipId, f: impl FnOnce(&mut World, bool) -> T) -> T {
         let host = crate::scripts::default_script_player(self) == Some(me)
             || (script_player(self) == Some(me) && !self.script_flow.mods_only);
-        // Модов нет — говорить от имени гостя некому.
-        let guest = !host && self.script_code.values().any(|c| c.from_mod);
+        // Ни модов, ни своих запусков — говорить от имени гостя некому.
+        let guest =
+            !host && (self.script_code.values().any(|c| c.from_mod) || self.owns_scripts(me));
         let old = (self.script_speaker, self.script_flow.mods_only);
         if guest {
             (self.script_speaker, self.script_flow.mods_only) = (Some(me), true);
@@ -194,8 +228,8 @@ impl World {
     }
 
     /// Третий блок всех запущенных скриптов по порядку списка (`CurShip` — `cur`): списки перехватов и вставок
-    /// наполняются заново. Третьим — строки, которые `InjectAnswer` поставил сразу. `mods_only` —
-    /// только скрипты модов.
+    /// наполняются заново. Третьим — строки, которые `InjectAnswer` поставил сразу. `mods_only` — разговор гостя
+    /// ([`World::script_heard`]).
     pub(crate) fn third_block_for(
         &mut self,
         cur: ShipId,
@@ -205,19 +239,21 @@ impl World {
         self.dialog_overrides.clear();
         self.dialog_injects.clear();
         self.dialog_blocks.clear();
+        self.script_flow.ruled = true;
+        let me = script_player(self).unwrap_or(0);
         if self.ai.scripts_on {
             for i in 0..self.ai.scripts.scripts.len() {
                 let file = &self.ai.scripts.scripts[i].file;
                 let Some(code) = self.script_code.get(file).cloned() else {
                     continue;
                 };
-                if !code.third.is_empty() && (!mods_only || code.from_mod) {
+                if !code.third.is_empty() && self.script_heard(i, me, mods_only) {
                     self.run_block(i, &code.third, cur, None);
                 }
             }
         }
         let now = std::mem::replace(&mut self.script_flow.third_now, outer);
-        self.view_save();
+        self.view_save(mods_only);
         (
             std::mem::take(&mut self.dialog_overrides),
             std::mem::take(&mut self.dialog_injects),
@@ -225,15 +261,33 @@ impl World {
         )
     }
 
-    /// Режим правил `AddDialogBlock` для строки `text`: наибольший среди правил, чей текст в неё
-    /// входит; нет таких — 0.
+    /// Новый вход в разговор или сборка главного меню у игрока корабля `me`: прежние правила `AddDialogBlock` сняты.
+    pub(crate) fn blocks_clear(&mut self, me: ShipId) {
+        self.dialog_blocks.clear();
+        self.blocks_store(me);
+    }
+
+    /// Скрипт поставил правило: в партии на нескольких оно — игрока, чей разговор идёт.
+    pub(crate) fn blocks_keep(&mut self) {
+        if let Some(me) = script_player(self) {
+            self.blocks_store(me);
+        }
+    }
+
     fn block_mode(&self, text: &str) -> i32 {
-        self.dialog_blocks
-            .iter()
-            .filter(|r| text.contains(r.1.as_str()))
-            .map(|r| r.2)
-            .max()
-            .unwrap_or(0)
+        block_mode(&self.dialog_blocks, text)
+    }
+
+    /// Правила к строкам встроенного раздела или подменю станции, если их не собрал третий блок или реплика скрипта — те
+    /// смотрят правила сами.
+    pub(super) fn section_ruled(&self, mut t: StationTalk) -> StationTalk {
+        if !self.script_flow.ruled && t.exit.is_none() && !self.dialog_blocks.is_empty() {
+            self.block_lines(&mut t.answers);
+            for (k, l) in t.answers.iter_mut().enumerate() {
+                l.id = k as u32;
+            }
+        }
+        t
     }
 
     /// Правила `AddDialogBlock` к строкам меню: режим ≥ 2 — строки нет, 1 — серая без действия.
@@ -256,12 +310,23 @@ impl World {
         k: ShipId,
         lines: &mut Vec<crate::ship_talk::ShipLine>,
     ) {
-        if self.dialog_blocks.is_empty() {
+        self.block_ship_lines_by(&self.dialog_blocks, me, k, lines);
+    }
+
+    /// То же по правилам `rules`.
+    pub(crate) fn block_ship_lines_by(
+        &self,
+        rules: &[(usize, String, i32)],
+        me: ShipId,
+        k: ShipId,
+        lines: &mut Vec<crate::ship_talk::ShipLine>,
+    ) {
+        if rules.is_empty() {
             return;
         }
-        lines.retain(|l| self.block_mode(&l.text) < 2);
+        lines.retain(|l| block_mode(rules, &l.text) < 2);
         for l in lines.iter_mut() {
-            if self.block_mode(&l.text) == 1 {
+            if block_mode(rules, &l.text) == 1 {
                 // Серая строка быстрого выхода кнопку «закрыть» всё равно включает.
                 l.act = if self.quick_exit(me, k, &l.act) {
                     crate::ship_talk::ShipAct::BlockedExit
@@ -282,6 +347,10 @@ impl World {
             return;
         };
         let in_space = s.docked.is_none() && s.planet.is_none();
+        self.blocks_load();
+        let Some(inj) = inj.under(&self.dialog_blocks) else {
+            return;
+        };
         let Some(pl) = self.players.values_mut().find(|p| p.ship == sid) else {
             return;
         };
@@ -357,22 +426,24 @@ impl World {
     ) -> crate::ship_talk::ShipTalk {
         let mut base = self.base_menu(me, k, text);
         if script_player(self) != Some(me) || !self.ai.scripts_on {
+            self.blocks_clear(me);
             return base;
         }
         self.own_stray_hail(k);
         let (ovr, inj, mut now) = self.third_block_for(0, mods_only);
+        // Строки `InjectAnswer` третьего блока (`now`) уже прошли правила, стоявшие тогда.
         if !ovr.is_empty() {
             if let Some((script, reply)) = self.override_reply(&ovr, k) {
                 return self.ship_script_reply(me, script, k, reply);
             }
             // Перехват без реплики: вставок нет, строка `InjectAnswer` остаётся одна.
             let mut answers = ship_lines(now);
-            self.block_ship_lines(me, k, &mut answers);
+            self.block_ship_lines(me, k, &mut base.answers);
             answers.append(&mut base.answers);
             base.answers = answers;
             return base;
         }
-        let (replace, mut texts, lines) = inject_lines(&inj, false);
+        let (replace, mut texts, mut lines) = inject_lines(&inj, false);
         if sub && replace.is_none() {
             texts.clear();
         }
@@ -383,10 +454,11 @@ impl World {
             base.text.push_str("\r\n");
             base.text.push_str(&t);
         }
-        now.extend(lines);
+        self.block_lines(&mut lines);
+        now.append(&mut lines);
         let mut answers = ship_lines(now);
+        self.block_ship_lines(me, k, &mut base.answers);
         answers.append(&mut base.answers);
-        self.block_ship_lines(me, k, &mut answers);
         base.answers = answers;
         base
     }
@@ -402,6 +474,8 @@ impl World {
         talk: &crate::ship_talk::ShipTalk,
     ) -> Option<crate::ship_talk::ShipTalk> {
         if i.answer.starts_with("block~") {
+            // Прежнее окно: правила к его строкам применены, когда их добавляли.
+            self.script_flow.ruled = true;
             return Some(talk.clone());
         }
         if let Some((caller, code)) = &i.code
@@ -417,6 +491,7 @@ impl World {
         }
         // Разговор с планетой: меню нет, окно остаётся как было.
         if talk.planet.is_some() {
+            self.script_flow.ruled = true;
             return Some(talk.clone());
         }
         // Особый случай: реплика скрипта в разговоре уже шла, собеседник под скриптом — перед третьим блоком
@@ -482,10 +557,14 @@ impl World {
         let said = || (!text.is_empty()).then(|| text.to_string());
         let mut t = StationTalk {
             planet: Some(p),
-            overlay: Some(GovOverlay { replace: said() }),
+            overlay: Some(GovOverlay {
+                replace: said(),
+                ..GovOverlay::default()
+            }),
             ..StationTalk::default()
         };
         if script_player(self) != Some(sid) || !self.ai.scripts_on {
+            self.blocks_clear(sid);
             return t;
         }
         let (ovr, inj, mut now) = self.third_block_for(0, mods_only);
@@ -506,14 +585,17 @@ impl World {
                 r.planet = Some(p);
                 return r;
             }
-            self.block_lines(&mut now);
             t.answers = now;
+            t.overlay = Some(GovOverlay {
+                replace: said(),
+                rules: self.client_rules(),
+            });
             return t;
         }
-        let (replace, texts, lines) = inject_lines(&inj, keep);
-        now.extend(lines);
+        let (replace, texts, mut lines) = inject_lines(&inj, keep);
+        self.block_lines(&mut lines);
+        now.append(&mut lines);
         let mut answers = now;
-        self.block_lines(&mut answers);
         for (k, l) in answers.iter_mut().enumerate() {
             l.id = k as u32;
         }
@@ -521,8 +603,17 @@ impl World {
         t.answers = answers;
         t.overlay = Some(GovOverlay {
             replace: replace.or_else(said),
+            rules: self.client_rules(),
         });
         t
+    }
+
+    /// Правила `AddDialogBlock` без скриптов — клиенту.
+    fn client_rules(&self) -> Vec<(String, i32)> {
+        (self.dialog_blocks.iter())
+            .filter(|r| r.2 > 0)
+            .map(|r| (r.1.clone(), r.2))
+            .collect()
     }
 
     /// Третий блок поверх меню станции `base`: `keep` — возврат «с сохранённым текстом» (без замены приветствия и
@@ -538,7 +629,9 @@ impl World {
         // Разговор штатного скрипта по-прежнему у игрока скриптов. Вставка
         // мода (например, окно поиска в БЦ) доступна и второму посетителю.
         let mods_only = crate::scripts::default_script_player(self) != Some(sid);
-        if !self.ai.scripts_on || (mods_only && !self.script_code.values().any(|c| c.from_mod)) {
+        let silent =
+            |w: &World| !(0..w.ai.scripts.scripts.len()).any(|i| w.script_heard(i, sid, true));
+        if !self.ai.scripts_on || (mods_only && silent(self)) {
             return base;
         }
         let old = self.script_speaker.replace(sid);
@@ -554,8 +647,9 @@ impl World {
         // В режиме скриптового мостика базовое приветствие — заглушка.
         // После вложенного окна восстанавливаем текст вставки вместе с ответами.
         let keep = keep && !(self.is_bridge_twin(sid, st) && self.bridge_mode(sid) > 1);
-        let (replace, texts, lines) = inject_lines(&inj, keep);
-        now.extend(lines);
+        let (replace, texts, mut lines) = inject_lines(&inj, keep);
+        self.block_lines(&mut lines);
+        now.append(&mut lines);
         let mut answers = now;
         let mut text = replace.unwrap_or(base.text);
         for t in texts {
@@ -566,8 +660,9 @@ impl World {
         if self.station_kind(st) == "WB" && self.wb_under_dominators(st) {
             answers.clear();
         }
-        answers.extend(base.answers);
-        self.block_lines(&mut answers);
+        let mut built = base.answers;
+        self.block_lines(&mut built);
+        answers.append(&mut built);
         for (k, l) in answers.iter_mut().enumerate() {
             l.id = k as u32;
         }
@@ -590,7 +685,14 @@ impl World {
         if let Some((caller, code)) = &i.code
             && let Ok(stmts) = mv_script::lang::compile(code)
         {
+            // Вставка мода может вести в штатный скрипт. Её собственный код
+            // всё равно исполняет выбравший строку игрок.
+            let old = self.script_speaker;
+            if self.script_from_mod(*caller) {
+                self.script_speaker = Some(sid);
+            }
             self.run_block(*caller, &stmts, st, None);
+            self.script_speaker = old;
         }
         self.set_answer_data(i.script, i.data);
         if let Some(d) = i.dialog {

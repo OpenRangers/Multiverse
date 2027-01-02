@@ -2,7 +2,7 @@
 //! растяжка до `W×H`, итог — 565 и на экране с повтором старших бит.
 
 use crate::Rgba;
-use crate::gi::repeat_bits;
+use crate::gi::{repack, repeat_bits};
 
 /// Кусок картинки `w×h` под экран `W×H`: `(x, y, ширина, высота)` — во всю ширину высотой `round(H / W · w)`, выше
 /// картинки — во всю высоту шириной `round(W / H · h)`; по центру, `bottom` — прижат к низу (ключи с `BKbg`).
@@ -38,8 +38,25 @@ fn taps(a: u32, s: u32, d: u32, n: u32) -> Vec<(usize, usize, u32)> {
 /// Фон `im` под экран `size`: `None` — у картинки есть прозрачность или она пуста (такие игра хранит иначе). Точки
 /// `im` — раскрытые из 565 с нулями в младших битах; итог сведён к 565 отбрасыванием и раскрыт с повтором.
 pub fn cover(im: &Rgba, size: (u32, u32), bottom: bool) -> Option<Rgba> {
-    let empty = im.w == 0 || im.h == 0 || size.0 == 0 || size.1 == 0;
-    if empty || im.px.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
+    if im.px.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
+        return None;
+    }
+    let mut out = stretch(im, size, bottom, [0xF8, 0xFC, 0xF8, 0xFF])?;
+    repeat_bits(&mut out);
+    Some(out)
+}
+
+/// Фон с прозрачностью под экран: та же вырезка и растяжка вместе с альфой,
+/// затем точки пакуются заново ([`repack`]). `None` — картинка пуста.
+pub fn cover_alpha(im: &Rgba, size: (u32, u32), bottom: bool) -> Option<Rgba> {
+    let mut out = stretch(im, size, bottom, [0xFF; 4])?;
+    repack(&mut out);
+    Some(out)
+}
+
+/// Кусок картинки, линейно растянутый до `size`; `masks` — какие биты канала остаются.
+fn stretch(im: &Rgba, size: (u32, u32), bottom: bool, masks: [u8; 4]) -> Option<Rgba> {
+    if im.w == 0 || im.h == 0 || size.0 == 0 || size.1 == 0 {
         return None;
     }
     let (x0, y0, cw, ch) = piece((im.w, im.h), size, bottom);
@@ -51,14 +68,12 @@ pub fn cover(im: &Rgba, size: (u32, u32), bottom: bool) -> Option<Rgba> {
     for (line, &(y, y1, wy)) in lines.zip(&rows) {
         let (top, low) = (&src[y * stride..][..stride], &src[y1 * stride..][..stride]);
         for (p, &(x, x1, wx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
-            for (k, mask) in [0xF8u8, 0xFC, 0xF8].into_iter().enumerate() {
+            for (k, mask) in masks.into_iter().enumerate() {
                 let mix = |a: u8, b: u8| u32::from(a) * (256 - wx) + u32::from(b) * wx;
                 let v = mix(top[x][k], top[x1][k]) * (256 - wy) + mix(low[x][k], low[x1][k]) * wy;
                 p[k] = ((v + 0x8000) >> 16) as u8 & mask;
             }
-            p[3] = 255;
         }
     }
-    repeat_bits(&mut out);
     Some(out)
 }

@@ -169,6 +169,8 @@ pub struct RoomStatus {
     /// Для хаба, в список не идут: пароль сейчас (хозяин меняет его посреди партии) и примета партии ([`galaxy_mark`]).
     pub(crate) password: String,
     pub(crate) galaxy: u64,
+    /// Хозяин партии: после сбоя расчёта она поднимается с ним же ([`ServeOpts::owner`]).
+    pub(crate) owner: Option<String>,
 }
 
 /// Примета партии: имена звёзд её галактики. Имён игроков мало: «Рейнджер» по умолчанию бывает у многих.
@@ -529,6 +531,8 @@ pub async fn serve_hub(
                 private_maps: world.private_maps,
                 private_survey: world.private_survey,
                 private_probes: world.private_probes,
+                private_clan_side: world.private_clan_side,
+                private_clan_story: world.private_clan_story,
                 death_penalty: world.death_rule.penalty.number(),
                 capsule_days: world.death_rule.capsule_days,
                 death_capsule: world.death_rule.capsule,
@@ -1208,26 +1212,50 @@ async fn create(
                         return Ok((make(), FilmHistory::new(), None));
                     }
                     // Файл — во временную папку процесса: загрузчики читают путь.
-                    let tmp = std::env::temp_dir().join(format!(
-                        "mv-hub-{}-{}.{}",
-                        std::process::id(),
-                        unique(),
-                        if saved { crate::savegame::EXT } else { "sav" }
-                    ));
-                    std::fs::write(&tmp, &raw).with_context(|| format!("{}", tmp.display()))?;
+                    let tmp = Upload::create(&raw, saved, unique())?;
                     drop(raw);
-                    let r = if saved {
-                        crate::savegame::load_all(&tmp, &g, &lang).map(|(w, h)| (w, h, None))
+                    if saved {
+                        crate::savegame::load_all(&tmp.0, &g, &lang).map(|(w, h)| (w, h, None))
                     } else {
-                        host::hosted_sav(&tmp, &g, &lang)
+                        host::hosted_sav(&tmp.0, &g, &lang)
                             .map(|(w, s)| (w, FilmHistory::new(), Some(s)))
-                    };
-                    let _ = std::fs::remove_file(&tmp);
-                    r
+                    }
                 },
             )
             .await
         }
+    }
+}
+
+/// Временный путь принадлежит загрузчику с успешного create_new до конца чтения.
+struct Upload(PathBuf);
+
+impl Upload {
+    fn create(raw: &[u8], saved: bool, stamp: u64) -> anyhow::Result<Self> {
+        use std::io::Write;
+        let ext = if saved { crate::savegame::EXT } else { "sav" };
+        for n in 0..u32::MAX {
+            let path = std::env::temp_dir()
+                .join(format!("mv-hub-{}-{stamp}-{n}.{ext}", std::process::id()));
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    let tmp = Self(path);
+                    let result = file.write_all(raw);
+                    drop(file);
+                    result?;
+                    return Ok(tmp);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("нет свободного имени для загрузки партии")
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -1310,7 +1338,7 @@ fn close_stale(reg: &Reg, id: u32, creator: &str) {
     };
     let title = &new.title;
     for (&old, e) in &r.map {
-        if old == id || e.kind != HubKind::Party {
+        if old == id || e.kind != HubKind::Party || e.permanent {
             continue;
         }
         let Ok(st) = e.status.lock() else {
@@ -1324,7 +1352,7 @@ fn close_stale(reg: &Reg, id: u32, creator: &str) {
             info!(
                 "хаб: «{creator}» загрузил партию «{title}» в комнату {id} — пустая прежняя {old} закрывается"
             );
-            e.close.notify_waiters();
+            e.close.notify_one();
         }
     }
 }
@@ -1336,6 +1364,8 @@ fn set_party(world: &mut World, party: &HubParty) {
     world.set_private_maps(party.private_maps);
     world.set_private_survey(party.private_survey);
     world.set_private_probes(party.private_probes);
+    world.set_private_clan_side(party.private_clan_side);
+    world.set_private_clan_story(party.private_clan_story);
     world.set_death_rule(crate::host::death_rule((
         party.death_penalty,
         party.death_capsule,
@@ -1510,9 +1540,9 @@ fn run_party(
         turn_timer_ms: party.timer_ms,
         film_ms: 2500,
     };
-    let password = {
+    let (password, owner) = {
         let st = hooks.status.lock().unwrap_or_else(PoisonError::into_inner);
-        st.password.clone()
+        (st.password.clone(), st.owner.clone())
     };
     let permanent = hooks.idle_close.is_none();
     let r = rt.block_on(serve_opts(
@@ -1531,6 +1561,7 @@ fn run_party(
             ))),
             max_players: party.max_players,
             password,
+            owner,
             history,
             matrixnet: opts.matrixnet.clone(),
             away: opts.away,

@@ -22,7 +22,7 @@ pub(super) fn prepare(f: &Form, res: &mut crate::forms::res::Res) {
             continue;
         }
         for key in crate::forms::draw::image_keys(n) {
-            res.load_sync(&key);
+            res.load_sync(&crate::forms::draw::screen_key(f.size, &key));
         }
         nodes.extend(n.children.iter().copied());
     }
@@ -351,6 +351,42 @@ struct Paragraph {
     lines: usize,
 }
 
+/// Раскладка показанного текста — на форме: тот же текст на новом шаге листается снова без новой раскладки. У надписи — номер абзаца, у окна — «верх,высота,строк» по абзацам.
+fn keep_paragraphs(f: &mut Form, panel: usize, paragraphs: &[Paragraph]) {
+    let mut sizes = Vec::new();
+    for (k, p) in paragraphs.iter().enumerate() {
+        for &id in &p.children {
+            f.nodes[id].p.insert("QuestParagraph".into(), k.to_string());
+        }
+        sizes.push(format!("{},{},{}", p.top, p.height, p.lines));
+    }
+    f.nodes[panel]
+        .p
+        .insert("QuestParagraphs".into(), sizes.join(";"));
+}
+
+fn kept_paragraphs(f: &Form, panel: usize) -> Vec<Paragraph> {
+    let sizes = f.nodes[panel].param("QuestParagraphs").unwrap_or("");
+    let mut out: Vec<Paragraph> = sizes
+        .split(';')
+        .map(crate::forms::build::ints)
+        .filter(|v| v.len() == 3)
+        .map(|v| Paragraph {
+            children: Vec::new(),
+            top: v[0],
+            height: v[1],
+            lines: v[2] as usize,
+        })
+        .collect();
+    for &id in &f.nodes[panel].children {
+        let k = f.nodes[id].param("QuestParagraph");
+        if let Some(p) = k.and_then(|k| out.get_mut(k.parse::<usize>().ok()?)) {
+            p.children.push(id);
+        }
+    }
+    out
+}
+
 fn mixed_text(
     f: &mut Form,
     panel: usize,
@@ -537,6 +573,7 @@ pub fn fill(
     name: &dyn Fn(PlayerId) -> String,
     font: Option<&Font>,
     qfont: Option<&Font>,
+    fixed_font: Option<&Font>,
 ) {
     let st = selected_style(f);
     let colors = quest_colors(f, st);
@@ -555,6 +592,11 @@ pub fn fill(
     let message = f.find("MessageWindow");
     let redraw =
         message.is_none_or(|panel| f.nodes[panel].param("QuestText") != Some(q.text.as_str()));
+    // Новый шаг квеста — и с прежним текстом: листание идёт после каждого ответа. Тот же
+    // экран с чужим голосом — страница прежняя.
+    let step = format!("{}:{}", q.run, q.page);
+    let turn =
+        redraw || message.is_some_and(|panel| f.nodes[panel].param("QuestPage") != Some(&step));
     let mut paragraphs = Vec::new();
     if redraw {
         let message_text = f.find("MessageText");
@@ -585,8 +627,7 @@ pub fn fill(
             f.nodes[panel].p.remove("QuestAnimationMs");
             if q.text.to_ascii_lowercase().contains("<fix>")
                 && let Some(normal) = qfont
-                && let Some(fonts) = super::pilot::layout_fonts()
-                && let Some(fixed) = fonts.fixed.as_deref()
+                && let Some(fixed) = fixed_font
             {
                 f.set_text("MessageText", "");
                 paragraphs = mixed_text(f, panel, &q.text, [normal, fixed], color, sel);
@@ -595,7 +636,13 @@ pub fn fill(
             {
                 paragraphs = split_paragraphs(f, panel, id, font);
             }
+            keep_paragraphs(f, panel, &paragraphs);
         }
+    } else if turn && let Some(panel) = message {
+        paragraphs = kept_paragraphs(f, panel);
+    }
+    if let Some(panel) = message {
+        f.nodes[panel].p.insert("QuestPage".into(), step);
     }
     if let Some(id) = f.find("PQI") {
         let n = &mut f.nodes[id];
@@ -610,11 +657,11 @@ pub fn fill(
         .params
         .iter()
         .any(|t| t.to_ascii_lowercase().contains("<fix>"));
-    let fonts = fixed_params.then(super::pilot::layout_fonts).flatten();
-    let param_font = fonts
-        .as_ref()
-        .and_then(|fonts| fonts.fixed.as_deref())
-        .or(font);
+    let param_font = if fixed_params {
+        fixed_font.or(font)
+    } else {
+        font
+    };
     params(f, &q.params, param_font, fixed_params);
     // Тот же экран с новыми голосами: список ответов остаётся, где его прокрутил игрок.
     let sig: String = (q.answers.iter())
@@ -623,7 +670,7 @@ pub fn fill(
     let mut answers_top = 0;
     if let Some(id) = f.find("ActionListWindow") {
         let p = &mut f.nodes[id].p;
-        if !redraw && p.get("QuestSig") == Some(&sig) {
+        if !turn && p.get("QuestSig") == Some(&sig) {
             answers_top = (p.get("QuestTop"))
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
@@ -635,9 +682,12 @@ pub fn fill(
     animation_buttons(f, animate);
     if redraw {
         init_scroll(f, "MessageWindow", qfont, 0);
-        if animate && let Some(panel) = message {
-            start_page_animation(f, panel, paragraphs);
-        }
+    }
+    if turn
+        && animate
+        && let Some(panel) = message
+    {
+        start_page_animation(f, panel, paragraphs);
     }
     init_scroll(f, "ActionListWindow", qfont, answers_top);
     let show = !page_animating(f);
@@ -940,6 +990,21 @@ fn init_scroll(f: &mut Form, window: &str, font: Option<&Font>, top: i32) {
     scroll(f, window, 0);
 }
 
+/// Портрет добавляют после init_scroll, иногда уже на прокрученной странице.
+pub(super) fn voter_slot(f: &mut Form, parent: usize, line: usize, index: usize) -> usize {
+    let y = f.nodes[line].pos.1;
+    let slot = f.add_child(
+        parent,
+        crate::forms::Kind::Panel,
+        crate::forms::Rect::new(index as i32 * 32, y, 40, 36),
+        2.0,
+    );
+    if let Some(origin) = f.nodes[line].p.get("QuestY").cloned() {
+        f.nodes[slot].p.insert("QuestY".into(), origin);
+    }
+    slot
+}
+
 fn scroll(f: &mut Form, window: &str, delta: i32) {
     let Some(id) = f.find(window) else { return };
     let n = &f.nodes[id];
@@ -1205,6 +1270,13 @@ fn save_setting(key: &str, value: &str) -> std::io::Result<()> {
     crate::safe_file::write(&path, &bytes)
 }
 
+fn style_at(f: &Form, x: i32, y: i32) -> Option<u8> {
+    (1..=style_count(f)).find(|st| {
+        f.find(&format!("Style{st}"))
+            .is_some_and(|i| f.shown(i) && !f.nodes[i].btn.disable && f.nodes[i].clip.has(x, y))
+    })
+}
+
 /// Кнопка оформления `Style<n>` слушает «вниз»: стиль меняется при нажатии.
 pub fn style_down(f: &mut Form) {
     let (x, y) = f.mouse;
@@ -1233,10 +1305,7 @@ pub fn style_down(f: &mut Form) {
         }
         return;
     }
-    if let Some(st) = (1..=style_count(f)).find(|st| {
-        f.find(&format!("Style{st}"))
-            .is_some_and(|i| f.nodes[i].active && f.nodes[i].clip.has(x, y))
-    }) {
+    if let Some(st) = style_at(f, x, y) {
         switch_style(f, st);
         if let Err(e) = save_setting("PQuestStyle", &(st - 1).to_string()) {
             eprintln!("PQuestStyle: {e}");

@@ -303,6 +303,12 @@ pub fn hull_item(
     let mut price = hull_price(rates, lv, ms, it.size);
     // Переполнение цены: вышла отрицательной — вес и прочность пополам и заново.
     while price < 0 {
+        // У модифицированных правил цена может остаться отрицательной даже у
+        // минимального целого корпуса. Дальше делить нельзя: останется 0 HP.
+        if it.size <= 1 {
+            price = SERIES_PRICE;
+            break;
+        }
         it.size = rd(f64::from(it.size) / 2.0);
         it.hp = it.size;
         price = hull_price(rates, lv, ms, it.size);
@@ -696,9 +702,14 @@ impl World {
         }
         if d.clan_trader {
             let u = rng.unit();
-            if u < self.rules.balance.new_ship.clan_trader
-                && self.home_ships(p.id, LABEL_TRANSPORT) == 0
-            {
+            let beaten = self.coalition_beaten();
+            let rate = self.rules.balance.new_ship.clan_trader;
+            let chance = if beaten && rate == crate::balance::NewShip::default().clan_trader {
+                0.05
+            } else {
+                rate
+            };
+            if u < chance && self.home_transports(p.id) <= usize::from(beaten) {
                 self.birth(p, rng, Birth::Trader);
             }
         }
@@ -918,7 +929,7 @@ impl World {
         };
         (s.ai.smooth_speed, s.ai.enemy_speed) = (start, start);
         // События 45 и 44 раскладок этих покупок — когда корабль уже в мире.
-        let codes = calls > 0 && self.wear_codes();
+        let codes = calls > 0 && self.act_ready();
         let before = codes.then(|| s.clone());
         let mut log = buy::WearLog::new();
         if calls > 0 {
@@ -930,7 +941,7 @@ impl World {
             self.boost_pirate_at_birth(&mut s, &mut srng, strength);
             s.ai.rng = srng.0;
             let calls = self.rules.balance.birth_scale.boost_calls;
-            log.extend(self.newborn_purchases(&mut s, p, rng, calls));
+            log.append(&mut self.newborn_purchases(&mut s, p, rng, calls));
         }
         let now = codes.then(|| s.clone());
         self.count_birth(&s, b);

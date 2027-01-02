@@ -1,8 +1,8 @@
 //! Дрон-транклюкатор игрока в мире: выпуск из
 //! артефакта вида 25 в космосе, сутки дрона, приказы из разговора, возврат в хозяина.
 //!
-//! - **Выпуск**: в обычном космосе — запись дрона из предмета, в 100 от хозяина, приказ «следование за хозяином», флаги сняты; на планете или у станции — в ангар места,
-//!   если там меньше 8 кораблей с гарнизоном, иначе отказ «FormShip.NotUseTranclucator».
+//! - **Выпуск**: в обычном космосе — запись дрона из предмета, в 100 от хозяина, приказ «следование за хозяином», флаги сняты; на обитаемой планете или у станции — в
+//!   ангар места ([`World::hangar_takes_drone`]), иначе, как и в гипере, отказ «FormShip.NotUseTranclucator».
 //! - **Сутки** (после решений ИИ звезды): хозяин ушёл из звезды — «следовать» снимается; с «следовать» и хозяином
 //!   ближе 5 — возврат в хозяина (артефакт в трюм хозяина, свободный груз — тоже); на планете или у станции — сдача
 //!   груза и взлёт (дрон без хозяина-игрока стоит); в космосе — «искать» (подбор: в радиусе захвата — в список подбора, дальний — полёт к нему, абсолютно), «следовать»
@@ -77,17 +77,17 @@ impl Default for DroneInfo {
 }
 
 /// Право сбора для вида предмета в космосе: товар 5, артефакт 1 (транклюкатор — никогда), микромодуль 2,
-/// счётный (протоплазма) 6, хлам 4, снаряжение 3, прочее 0.
+/// счётный 6, хлам 4, снаряжение 3, прочее 0.
 fn right_of(kind: u8) -> Option<usize> {
-    use crate::item_look::{MODULE, PROTOPLASM, USELESS};
+    use crate::item_look::{MODULE, USELESS};
     match kind {
         0..=7 => Some(5),
         ART_TRANCLUCATOR => None,
         8..=41 => Some(1),
         MODULE => Some(2),
-        PROTOPLASM => Some(6),
+        k if crate::countables::is_stack(k) => Some(6),
         USELESS => Some(4),
-        42..=68 => Some(3),
+        crate::speed::TANK..=68 => Some(3),
         _ => Some(0),
     }
 }
@@ -180,14 +180,16 @@ fn has_hook(s: &Ship) -> bool {
         .any(|i| i.kind == HOOK && i.installed)
 }
 
-/// Есть свободный груз: не надетые и не скриптовые предметы и артефакты, товар. Корпус — не груз, как в [`take_loose`].
-fn has_loose(s: &Ship) -> bool {
+/// Есть «свободный груз» дрона: не надетый предмет или артефакт без именованной привязки к скрипту либо товар.
+/// Безымянная привязка не мешает, запрет выброса не смотрится. Корпус — не груз, как в
+/// [`take_loose`].
+fn has_loose(w: &World, s: &Ship) -> bool {
     s.gear
         .equipment
         .iter()
         .skip(usize::from(has_hull(s)))
         .chain(&s.gear.artifacts)
-        .any(|i| !i.installed && !i.no_drop)
+        .any(|i| !i.installed && !crate::aim::named_script_item(w, i.id))
         || s.ai.cargo.iter().any(|c| c.count > 0)
 }
 
@@ -275,10 +277,9 @@ impl World {
         Ok(())
     }
 
-    /// Выпуск транклюкатора в ангар на планете или станции: нужно
-    /// свободное место из 8 мест ангара (корабли на той же планете с гарнизоном или пристыкованные к той же станции, кроме
-    /// игрока); дрон получает хозяина — игрока и становится «на планете» / «пристыкован к» там же, без приказа;
-    /// артефакт удаляется. Мест нет — `NoHangarPlace`.
+    /// Выпуск транклюкатора в ангар на планете или станции: дрон
+    /// получает хозяина — игрока и становится «на планете» / «пристыкован к» там же, без приказа; артефакт удаляется.
+    /// Место его не принимает ([`World::hangar_takes_drone`]) — `NoHangarPlace`.
     pub(crate) fn release_drone_hangar(&mut self, sid: ShipId, k: usize) -> Result<(), Reject> {
         self.release_drone_into(sid, k, true)
     }
@@ -304,25 +305,27 @@ impl World {
         if !found {
             return None;
         }
-        if !self.drone_hangar_has_room(&self.ships[&sid]) {
+        if !self.hangar_takes_drone(sid) {
             return Some(Err(Reject::NoHangarPlace));
         }
-        let item = self.storage_take(sid, &[id]).pop().ok_or(Reject::NoItem);
+        let item = self.storage_take(sid, id).ok_or(Reject::NoItem);
         Some(item.map(|item| {
             self.add_drone_in_hangar(sid, item);
             self.rebuild_storage(sid);
         }))
     }
 
-    /// Выпуск в ангар; `places` — с проверкой свободного места (кнопка выпуска). Скрипт ставит дрон «туда же» без проверки.
+    /// Выпуск в ангар; `places` — с проверкой места и ангара (кнопка выпуска). Скрипт ставит дрон «туда же» без проверки.
     pub(crate) fn release_drone_into(
         &mut self,
         sid: ShipId,
         k: usize,
         places: bool,
     ) -> Result<(), Reject> {
-        let s = self.ships.get(&sid).ok_or(Reject::NoPlayer)?;
-        if places && !self.drone_hangar_has_room(s) {
+        if !self.ships.contains_key(&sid) {
+            return Err(Reject::NoPlayer);
+        }
+        if places && !self.hangar_takes_drone(sid) {
             return Err(Reject::NoHangarPlace);
         }
         let item = self
@@ -336,7 +339,9 @@ impl World {
         Ok(())
     }
 
-    fn drone_hangar_has_room(&self, s: &Ship) -> bool {
+    /// Свободно ли одно из 8 мест ангара: заняты кораблями на той же планете с гарнизоном или пристыкованными к той же
+    /// станции, кроме игрока.
+    pub(crate) fn drone_hangar_has_room(&self, s: &Ship) -> bool {
         let (star, planet, docked) = (s.star, s.planet, s.docked);
         let here = |o: &Ship| match docked {
             Some(st) => o.docked == Some(st),
@@ -522,7 +527,7 @@ impl World {
         {
             return;
         }
-        let mut records = std::mem::take(&mut self.drone_records);
+        let records = std::mem::take(&mut self.drone_records);
         let mut keep = std::collections::BTreeSet::new();
         self.each_item(&mut |it| {
             if records.contains_key(&it.id) {
@@ -540,7 +545,10 @@ impl World {
                 .map(|(id, _)| *id),
         );
         let mut look: Vec<u32> = keep.iter().copied().collect();
-        while let Some(s) = look.pop().and_then(|id| records.get(&id)) {
+        while let Some(id) = look.pop() {
+            let Some(s) = records.get(&id) else {
+                continue;
+            };
             let inner = (s.gear.equipment.iter())
                 .chain(&s.gear.artifacts)
                 .chain(&s.shop)
@@ -552,8 +560,50 @@ impl World {
                 }
             }
         }
-        records.retain(|id, _| keep.contains(id));
+        let lost: Vec<u32> = (records.keys().copied())
+            .filter(|id| !keep.contains(id))
+            .collect();
         self.drone_records = records;
+        for item in lost {
+            self.drone_lost(item);
+        }
+    }
+
+    /// Артефакт-транклюкатор `item` уничтожен, и упакованный в нём дрон вместе с ним: ссылки на дрона снимаются, как при
+    /// гибели. У дрона новой игры номер бывает занят другим кораблём
+    /// ([`World::record_drone`]) — ссылки тогда не на него.
+    pub(crate) fn drone_lost(&mut self, item: u32) {
+        let Some(id) = self.drone_records.remove(&item).map(|d| d.id) else {
+            return;
+        };
+        if !self.drone_id_taken(id) {
+            self.forget_refs(id);
+        }
+    }
+
+    // Вызывать после изъятия самой записи из drone_records.
+    fn drone_id_taken(&self, id: ShipId) -> bool {
+        id == 0
+            || self.ships.contains_key(&id)
+            || self.packed_drone(id)
+            || self.garrison.values().flatten().any(|s| s.id == id)
+    }
+
+    /// Корабль `id` — дрон, упакованный в артефакт: ни в одной звезде его нет, и враг он — «в другой звезде».
+    pub(crate) fn packed_drone(&self, id: ShipId) -> bool {
+        id != 0 && !self.ships.contains_key(&id) && self.drone_records.values().any(|d| d.id == id)
+    }
+
+    /// Приказ `o` — следование за упакованным дроном или посадка на него: снимается в начале суток, как приказ к кораблю
+    /// другой звезды.
+    pub(crate) fn order_on_packed(&self, o: &Order) -> bool {
+        match o.kind {
+            OrderKind::Follow => self.packed_drone(o.obj),
+            OrderKind::Land if o.obj & OBJ_SHIP_BIT != 0 => {
+                self.packed_drone(o.obj & !OBJ_SHIP_BIT)
+            }
+            _ => false,
+        }
     }
 
     /// Корабли, на которые ссылаются скрипты: привязки и переменные.
@@ -587,6 +637,32 @@ impl World {
         out
     }
 
+    /// Доля находки: сохраняем состояние упакованных кораблей, меняем номера кораблей и их вещей.
+    pub(crate) fn copy_packed_drone(&mut self, original: u32, copy: u32) {
+        let mut pending = vec![(original, copy, 0)];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some((src, dst, master)) = pending.pop() {
+            if !seen.insert(src) {
+                continue;
+            }
+            let Some(mut drone) = self.drone_records.get(&src).cloned() else {
+                continue;
+            };
+            drone.id = self.take_ship_id();
+            let mut drone = self.record_drone(drone);
+            let id = drone.id;
+            drone.ai.drone.get_or_insert_with(Default::default).master = master;
+            crate::load_fix::ship_items(&mut drone, &mut |item| {
+                let old = item.id;
+                item.id = self.take_item_id();
+                if item.kind == ART_TRANCLUCATOR {
+                    pending.push((old, item.id, id));
+                }
+            });
+            self.drone_records.insert(dst, drone);
+        }
+    }
+
     pub(crate) fn packed_master(&mut self, it: &GearItem, master: ShipId) {
         if it.kind != crate::loot::TRANCLUCATOR {
             return;
@@ -603,7 +679,7 @@ impl World {
     /// Дрон из записи предмета: запись ставится в звезду как есть. Номер корабля в записи сейва
     /// может совпасть с номером корабля мира (находки новой игры созданы раньше нумерации кораблей) — тогда новый.
     fn record_drone(&mut self, mut d: Ship) -> Ship {
-        if d.id == 0 || self.ships.contains_key(&d.id) {
+        while self.drone_id_taken(d.id) {
             d.id = self.take_ship_id();
         }
         d
@@ -709,6 +785,12 @@ impl World {
         } else {
             0
         };
+        let s = &self.ships[&id];
+        if open(s) && s.ai.script_absolute == 0 && self.order_on_packed(&s.order) {
+            let s = self.ships.get_mut(&id).expect("есть");
+            s.order = Order::none().keeping_point(&s.order);
+            s.ai.absolute = false;
+        }
         self.common_ship_day(id);
         let v = View::light(self);
         let s = &self.ships[&id];
@@ -720,20 +802,21 @@ impl World {
         }
     }
 
-    /// Сутки только что выпущенного дрона — сразу после выпуска: первым делом цели орудий (п. 3).
+    /// Сутки только что выпущенного дрона — сразу после выпуска.
     /// День без игрока в них тоже считается: у новых дронов в игре SRU счётчик 101, а не 100.
     pub(crate) fn drone_first_day(&mut self, id: ShipId) {
         if let Some(s) = self.ships.get_mut(&id) {
             s.ai.no_player_days = s.ai.no_player_days.saturating_add(1);
         }
         self.drone_common_day(id);
-        if let Some(star) = self.ships.get(&id).map(|s| s.star) {
-            self.assign_targets_where(star, false, |_, s| s.id == id);
-        }
         self.drone_day(id);
+        // Выпущен между сутками: в его следующие сутки цели назначаются заново.
+        if !self.script_flow.in_day {
+            self.ai.aimed.remove(&id);
+        }
     }
 
-    /// Сутки одного дрона без целей орудий: в обычные сутки они назначены в обходе решений звезды.
+    /// Сутки одного дрона.
     pub(crate) fn drone_day(&mut self, id: ShipId) {
         let Some(s) = self.ships.get(&id) else {
             return;
@@ -766,7 +849,11 @@ impl World {
             self.drone_landed(id, &d);
             return;
         }
-        // В обычном космосе перегружен — сброс лишнего, и только он.
+        // П. 3: цели орудий — после раскладки и починки: надетое сегодня стреляет, снятое цели не берёт. Общее назначение звезды дрона больше не трогает.
+        self.assign_targets_where(star, false, |_, s| s.id == id);
+        self.ai.aimed.insert(id);
+        // Перегружен — сброс лишнего, и только он.
+        let s = &self.ships[&id];
         if free_space(s) < 0 {
             self.drone_overload(id);
             return;
@@ -775,7 +862,7 @@ impl World {
             return;
         }
         if d.seek
-            && has_loose(&self.ships[&id])
+            && has_loose(self, &self.ships[&id])
             && self.ships.get(&d.master).is_some_and(is_player)
             && self.drone_deliver(id, &d)
         {
@@ -850,7 +937,7 @@ impl World {
     }
 
     /// Подбор: захват годен, скорость ≥ 1; в радиусе захвата — в список подбора; дальний — ближайший в
-    /// пределах 50 суток пути (при равенстве — поздний): полёт к точке подхода, абсолютно. `true` — приказ «полёт».
+    /// пределах 10 000 единиц и 50 суток пути (при равенстве — поздний): полёт к точке подхода, абсолютно. `true` — приказ «полёт».
     fn drone_seek(&mut self, id: ShipId, d: &DroneInfo) -> bool {
         let s = self.ships[&id].clone();
         let Some(hook) = s
@@ -904,7 +991,8 @@ impl World {
             if dist <= range {
                 list.push(it.id);
                 free -= it.size;
-            } else if dist / s.speed <= self.rules.balance.stores.duration
+            } else if dist <= self.rules.balance.stores.deliver2
+                && dist / s.speed <= self.rules.balance.stores.duration
                 && best.is_none_or(|(b, _)| dist <= b)
             {
                 best = Some((dist, pickup_point((it.x, it.y), (s.x, s.y), range as i32)));
@@ -1101,7 +1189,7 @@ impl World {
         if !self.ships.contains_key(&id) {
             return;
         }
-        self.forget_refs(id);
+        self.drone_leaves(id, at.is_none());
         // Событие 46 может заново принять упакованный дрон в группу.
         for rec in &mut self.ai.scripts.scripts {
             rec.ships.retain(|b| b.ship != id);
@@ -1161,10 +1249,27 @@ impl World {
             }
             m.gear.cargo = m.gear.cargo.saturating_add(units);
             m.gear.artifacts.push(item);
+            self.refresh(master);
         }
         self.script_log
             .push(format!("дрон {id}: в трюме хозяина {master}"));
         self.keep_packed(d, master, None, item_id);
+    }
+
+    /// Дрон `id` уходит из звезды в артефакт. Он не погиб:
+    /// «враг», «перемирие» и «напарник» у других остаются, полная чистка — только с артефактом ([`World::drone_lost`]).
+    /// Возврат в хозяина (`home`) — как уход из звезды: следование, посадка и цели орудий на него сняты. На планете и у
+    /// станции чужого не снимает: приказ снимет проверка начала суток, цели орудий — чистка их конца.
+    fn drone_leaves(&mut self, id: ShipId, home: bool) {
+        if home && let Some(star) = self.ships.get(&id).map(|s| s.star) {
+            self.leave_star(star, &[id]);
+        }
+        for s in self.ships.values_mut().filter(|s| s.docked == Some(id)) {
+            s.docked = None;
+        }
+        self.ai.script_ships.retain(|s| s.ship != id);
+        // Оклик от него или о нём показать уже нельзя, а игрока он держал бы «не готовым».
+        (self.ai.hails).retain(|h| h.answer.is_some() || (h.from != id && h.target != id));
     }
 
     /// Запись упакованного дрона `d` — к артефакту `item`. Событие 46 — последним, после трюма хозяина или склада (35):
@@ -1342,13 +1447,7 @@ impl World {
                 .ships
                 .get(&(obj & !OBJ_SHIP_BIT))
                 .filter(|s| s.is_station())?;
-            let short = self
-                .card_text(&format!(
-                    "ShipType.TypeName.{}Small",
-                    self.station_kind(st.id)
-                ))
-                .map_or_else(|| st.name.clone(), |t| format!("{t} {}", st.name));
-            Some((obj, short, st.name.clone()))
+            Some((obj, self.land_place(obj)?, st.name.clone()))
         } else {
             let p = self.planets.get(&obj).filter(|p| store_planet(p))?;
             Some((obj, p.name.clone(), p.name.clone()))
@@ -1405,7 +1504,7 @@ impl World {
             });
         }
         out.push(line("Options.PlayerSend", OPTIONS));
-        if has_loose(k) {
+        if has_loose(self, k) {
             out.push(line("DropCargo.PlayerSend", DROP));
         }
         if let Some((_, name, _)) = self.drone_land_target(me, k) {

@@ -95,8 +95,13 @@ impl Host<'_> {
         })
     }
 
-    /// Оклик ИИ, открытый у игрока скриптов (ждёт ответа).
+    /// Оклик ИИ, открытый у игрока скриптов (ждёт ответа). В событии 32 окно уже закрыто: следующий оклик очереди — ещё
+    /// не разговор.
     fn hail_open(&self) -> Option<&crate::hail::Hail> {
+        let told = super::events::ON_SHIP_TALKED_WITH_PLAYER;
+        if self.w.act_stack.iter().any(|f| f.ev == told) {
+            return None;
+        }
         let me = script_player(self.w)?;
         self.w
             .ai
@@ -225,6 +230,9 @@ impl Host<'_> {
 /// `StartVideo`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoWait {
+    /// Номер заявки ([`World::video_count`]): тот же ролик подряд — другая заявка.
+    #[serde(default)]
+    pub n: u32,
     pub player: PlayerId,
     pub(crate) script: usize,
     pub(crate) file: String,
@@ -694,7 +702,9 @@ impl World {
                     if let Some(player) = self.video_viewer() {
                         self.script_log
                             .push(format!("заявка: ролик {video} — ждёт игрока {player}"));
+                        self.video_count = self.video_count.wrapping_add(1);
                         self.video_wait = Some(VideoWait {
+                            n: self.video_count,
                             player,
                             script,
                             file,

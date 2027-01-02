@@ -36,6 +36,12 @@ pub const RACES: [&str; 4] = ["People", "Maloc", "Peleng", "Fei"];
 /// Арена по умолчанию — первая в списке экрана `ML.LoadAB`.
 pub const DEFAULT_MAP: &str = "ABMap.map_1";
 
+/// После победы ещё можно летать, но никогда за пределом боя.
+/// Правило общее для комнаты и экрана: последняя победа не открывает свободный полёт.
+pub fn free_flight(end: &ArenaEnd) -> bool {
+    end.win && end.ticks < MAX_TICKS
+}
+
 /// Число противников кооператива по умолчанию: 3 и по одному на каждого игрока сверх первого (не больше 8).
 pub fn default_foes(players: usize) -> u8 {
     (3 + players.saturating_sub(1)).min(usize::from(MAX_FOES)) as u8
@@ -335,7 +341,13 @@ impl Room {
         password: &str,
     ) -> Result<PlayerId, String> {
         self.fits(protocol, mods, password)?;
-        if self.seats.len() >= self.limit {
+        let host = !self.seats.iter().any(|s| s.host)
+            && match self.key {
+                Some(want) => key == Some(want),
+                None => true,
+            };
+        let reserved = usize::from(!host && !self.host_seen && self.key.is_some());
+        if self.seats.len() + reserved >= self.limit {
             return Err(format!("В комнате нет мест (лимит {}).", self.limit));
         }
         let base = name.trim();
@@ -346,11 +358,6 @@ impl Room {
             name = format!("{base} {k}");
             k += 1;
         }
-        let host = !self.seats.iter().any(|s| s.host)
-            && match self.key {
-                Some(want) => key == Some(want),
-                None => true,
-            };
         self.host_seen |= host;
         let id = self.next_id;
         self.next_id += 1;
@@ -504,20 +511,16 @@ impl Room {
     /// «СТАРТ» создателя: игроков 2…4, все прочие готовы, бой не идёт — бой всем игрокам лобби; иначе — текст
     /// создателю.
     pub fn go(&mut self, id: PlayerId) {
-        if !self.is_host(id) {
+        // Повторный старт до получения ArenaStart не должен закрывать клиенту уже начатый бой.
+        if !self.is_host(id) || self.fight.is_some() {
             return;
         }
-        // Кто молчит, в бой не идёт: его места ждали бы и готовность, и загрузка карты.
-        if self.fight.is_none() {
-            let silent = self.seats.iter().filter(|s| s.still && !s.host);
-            for id in silent.map(|s| s.id).collect::<Vec<_>>() {
-                self.kick.push(id);
-                self.gone(id);
-            }
+        let silent = self.seats.iter().filter(|s| s.still && !s.host);
+        for id in silent.map(|s| s.id).collect::<Vec<_>>() {
+            self.kick.push(id);
+            self.gone(id);
         }
-        let refuse = if self.fight.is_some() {
-            Some("бой уже идёт".to_string())
-        } else if self.seats.len() < MIN_PLAYERS {
+        let refuse = if self.seats.len() < MIN_PLAYERS {
             Some(format!("для боя нужно хотя бы {MIN_PLAYERS} игрока"))
         } else if self.seats.iter().any(|s| !s.host && !s.ready) {
             Some("не все игроки готовы".to_string())
@@ -707,7 +710,7 @@ impl Room {
             for &p in &to {
                 self.outbox.push((p, ServerMsg::ArenaEnd(end.clone())));
             }
-            if end.win && self.network && !to.is_empty() && f.step < MAX_TICKS {
+            if free_flight(&end) && self.network && !to.is_empty() {
                 f.result = true;
                 self.lobby();
                 return;

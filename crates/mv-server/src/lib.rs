@@ -65,6 +65,22 @@ fn packed(msg: &ServerMsg) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Относится ли просьба к миру партии: посланная до входа в новый мир, она в нём не исполняется. Связь, чат, пароль, темп
+/// ходов и вид траекторий от мира не зависят — откат их не теряет.
+fn of_world(m: &ClientMsg) -> bool {
+    !matches!(
+        m,
+        ClientMsg::Leave
+            | ClientMsg::Ping { .. }
+            | ClientMsg::Chat { .. }
+            | ClientMsg::Pause(_)
+            | ClientMsg::DaySpeed(_)
+            | ClientMsg::ActualPaths(_)
+            | ClientMsg::PartyPassword(_)
+            | ClientMsg::PartyLock(_)
+    )
+}
+
 /// При штрафе «Игра окончена» кто-то на экране гибели: такой мир ни сохранением, ни точкой отката быть не может — «Далее»
 /// возвращало бы в ту же гибель без конца.
 fn fallen(w: &World) -> bool {
@@ -125,7 +141,9 @@ pub fn split_number(name: &str) -> (&str, Option<i64>) {
 /// (без номера — 0); имя свободно — `None`. Регистр не важен.
 pub fn save_number<'a>(name: &str, rows: impl IntoIterator<Item = &'a str>) -> Option<i64> {
     let base = split_number(name).0.to_lowercase();
+    // Ручное сохранение не должно занимать имя следующего авто- или пошагового.
     rows.into_iter()
+        .chain([AUTOSAVE, TURNSAVE])
         .filter_map(|r| {
             let (b, n) = split_number(r);
             (b.to_lowercase() == base).then(|| n.unwrap_or(0) + 1)
@@ -134,30 +152,28 @@ pub fn save_number<'a>(name: &str, rows: impl IntoIterator<Item = &'a str>) -> O
         .filter(|n| *n != 0)
 }
 
-/// Прежние быстрые сохранения — на место дальше: `QuickSave<k>` → `QuickSave<k + 1>` для `k = slots…1`.
-/// Занятого файла (антивирус, OneDrive) ждём, срок — один на весь сдвиг: партия это время стоит.
-pub fn shift_quick(dir: &std::path::Path, slots: u8) -> anyhow::Result<()> {
-    let until = std::time::Instant::now() + savegame::BUSY;
-    for k in (1..=slots.min(9)).rev() {
-        let from = dir.join(format!("{}.{}", mv_proto::quick_name(k), savegame::EXT));
-        if from.exists() {
-            let to = dir.join(format!("{}.{}", mv_proto::quick_name(k + 1), savegame::EXT));
-            savegame::keep_foreign(&to);
-            savegame::replace_until(&from, &to, until)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", from.display()))?;
-            let (old, copy) = (from.with_extension("sav"), to.with_extension("sav"));
-            let moved = old
-                .exists()
-                .then(|| savegame::replace_until(&old, &copy, until));
-            if !matches!(moved, Some(Ok(()))) {
-                if let Some(Err(e)) = moved {
-                    warn!("копия в формате ванили {}: {e:#}", old.display());
-                }
-                let _ = std::fs::remove_file(&copy);
-            }
-        }
-    }
-    Ok(())
+/// Имя файла без знаков, которых Windows не примет, и без точки в начале; пустое — `None`.
+pub fn clean_save_name(name: &str) -> Option<String> {
+    let s: String = name
+        .chars()
+        .filter(|c| !"<>\"/\\:*?|".contains(*c) && !c.is_control())
+        .collect();
+    let s = s.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    let s = s.trim_end();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Постоянные имена: их файл в папке игрока заменяется всегда ([`AUTOSAVE`], [`TURNSAVE`], быстрые).
+pub fn fixed_save(name: &str) -> bool {
+    name == AUTOSAVE || name == TURNSAVE || (1..=10).any(|k| name == mv_proto::quick_name(k))
+}
+
+/// На диске Windows варианты регистра указывают на один слот. Это не даёт права
+/// заменять файл в ответ на команду старой комнаты с нестандартным именем.
+pub fn fixed_save_alias(name: &str) -> bool {
+    name.eq_ignore_ascii_case(AUTOSAVE)
+        || name.eq_ignore_ascii_case(TURNSAVE)
+        || (1..=10).any(|k| name.eq_ignore_ascii_case(&mv_proto::quick_name(k)))
 }
 
 /// В обычной партии у игрока один сокет, ему передаём готовый буфер целиком.
@@ -349,6 +365,8 @@ struct Conn {
     actual_paths: bool,
     /// Частота отправки журнала целиком.
     journal: JournalPace,
+    /// Номер отправленного после отката входа. На обычной границе суток запрета нет.
+    wait_world: Option<u64>,
 }
 
 /// Сколько раз подряд журнал уйдёт целиком и как часто потом. Игрок открывает его клавишей реже.
@@ -393,6 +411,9 @@ const NEWCOMERS: (u32, u64) = (addrs::CONNS as u32, 60);
 /// Автосейв закрываемой комнаты не записался (полон диск, нет прав): повторить через столько и не больше стольких раз.
 const CLOSE_AGAIN: Duration = Duration::from_secs(60);
 const CLOSE_TRIES: u32 = 5;
+/// Остановка сервера: сколько ждать прежней записи и сколько раз пробовать свою.
+const STOP_BUSY: Duration = Duration::from_secs(15);
+const STOP_TRIES: u32 = 3;
 
 /// Клиент пингует раз в секунду (`ClientMsg::Ping`); молчит дольше — «нет связи» на табло напарников.
 const PING_QUIET_MS: u128 = 3000;
@@ -493,6 +514,8 @@ pub struct ServeOpts {
     pub max_players: u32,
     /// Пароль партии; пусто — вход свободный. Хозяин меняет его посреди партии ([`ClientMsg::PartyLock`]).
     pub password: String,
+    /// Хозяин партии, поднятой после сбоя: он прежний, кто бы ни вошёл первым. `None` — первый вошедший.
+    pub owner: Option<String>,
 }
 
 /// Общий планетарный бой, из которого ушёл хозяин: сколько ждать итога гостей.
@@ -572,6 +595,7 @@ impl Default for ServeOpts {
             battle: None,
             max_players: 0,
             password: String::new(),
+            owner: None,
             away: away::AwayRules::default(),
         }
     }
@@ -582,7 +606,7 @@ pub async fn serve_opts(
     listener: impl Into<transport::Accept>,
     mut world: World,
     settings: Settings,
-    opts: ServeOpts,
+    mut opts: ServeOpts,
 ) -> anyhow::Result<()> {
     if opts.dev_damage > 1 {
         warn!("отладочный множитель урона партии ×{}", opts.dev_damage);
@@ -604,7 +628,7 @@ pub async fn serve_opts(
         .and_then(|i| mv_data::sav::ShotTypes::from_install(&i).ok())
         .or_else(|| Some(mv_data::sav::ShotTypes::vanilla()))
         .map(std::sync::Arc::new);
-    party.film_hist = savegame::share(opts.history.clone());
+    party.film_hist = savegame::share(std::mem::take(&mut opts.history));
     party.prisons = party.world.prison_runs.keys().copied().collect();
     party.mods = opts
         .mods
@@ -647,6 +671,9 @@ pub async fn serve_opts(
     party.ownerless = opts.ownerless;
     party.flow = flow::FlowRun::new(opts.continuous, Instant::now());
     party.flow.grace = opts.film_grace;
+    if let Some(name) = &opts.owner {
+        party.flow.login(name);
+    }
     party.flow_knob = opts.flow_knob.clone();
     party.debug_hull = opts.debug_hull.clone();
     party.debug_kill = opts.debug_kill.clone();
@@ -657,7 +684,12 @@ pub async fn serve_opts(
         );
     }
     party.mirror();
+    let unsaved = Arc::clone(&party.unsaved);
     party.run(ev_rx).await;
+    anyhow::ensure!(
+        !unsaved.load(std::sync::atomic::Ordering::Acquire),
+        "партия не записана: сервер остановлен без сохранения"
+    );
     Ok(())
 }
 
@@ -808,6 +840,8 @@ struct Party {
     left: BTreeSet<PlayerId>,
     /// Сутки, на которые отсутствующим уже сдвинуты сроки заданий.
     held_day: Option<u32>,
+    held_players: BTreeSet<PlayerId>,
+    ordered_players: BTreeSet<PlayerId>,
     /// Награда идущего планетарного боя × число людей в матче — по ручке хоста в начале боя.
     robot_scale: bool,
     /// Предложение войти в активность и номер следующего.
@@ -869,8 +903,10 @@ struct Party {
     turn_serial: u64,
     /// Мир, снятый для только что вышедшего и ещё не записанный: следующему в те же сутки он же.
     leave_copy: std::sync::Weak<World>,
+    /// Сервер остановлен, а партию записать не вышло ([`Self::stop_save`]).
+    unsaved: Arc<std::sync::atomic::AtomicBool>,
     /// Когда партия последний раз записана и за какие сутки: в хабе — не реже раза в 5 минут.
-    saved_at: (Instant, u32),
+    saved_at: Option<(Instant, u32)>,
     /// Мир последнего сохранения партии; до первого сохранения — начало партии.
     rollback: Option<Arc<World>>,
     /// Отметка снимка точки отката.
@@ -903,9 +939,12 @@ struct Party {
     robot: Option<(mv_world::robots::RobotCall, mv_proto::RobotStart)>,
     /// Владельцу заявки уже сказано, чьего боя он ждёт.
     robot_wait: BTreeMap<PlayerId, PlayerId>,
-    /// Итог общего боя из окна гостя (бой, код, статистика): у всех окон боя одна сторона (`-side 1`), итог общий.
+    /// Итог общего боя из окна гостя (бой, игрок, код, статистика): у всех окон боя одна сторона (`-side 1`), итог общий.
     /// Хозяин прислал «не состоялся» — берётся этот.
-    robot_guest: Option<(u32, i32, [i32; 6])>,
+    robot_guest: Option<(u32, PlayerId, i32, [i32; 6])>,
+    /// Места на старте в каждом окне кооператива. При отказе комнаты у хозяина
+    /// и продолжении боя гостями результаты могут относиться к разным запускам.
+    robot_seats: BTreeMap<PlayerId, u8>,
     hooks: RunHooks,
     /// Окна скриптов (`mv_world::modal`): разосланные вопросы (номер → игрок) и команды, которые их открыли (ответ
     /// повторяет команду — рассылка после неё как после самой команды).
@@ -1017,7 +1056,8 @@ impl Party {
             turn_saved: None,
             turn_serial: 0,
             leave_copy: Default::default(),
-            saved_at: (Instant::now(), 0),
+            unsaved: Default::default(),
+            saved_at: Some((Instant::now(), 0)),
             mods: None,
             matrixnet: None,
             ui_sent: BTreeMap::new(),
@@ -1034,6 +1074,7 @@ impl Party {
             robot: None,
             robot_wait: BTreeMap::new(),
             robot_guest: None,
+            robot_seats: BTreeMap::new(),
             hooks: RunHooks::default(),
             timer: None,
             timer_poll: Instant::now(),
@@ -1057,6 +1098,8 @@ impl Party {
             late: Default::default(),
             left: BTreeSet::new(),
             held_day: None,
+            held_players: BTreeSet::new(),
+            ordered_players: BTreeSet::new(),
             robot_scale: false,
             join_ask: None,
             quest_ask: None,
@@ -1208,7 +1251,19 @@ impl Party {
 
     /// Сутки могут идти: активности нет или хотя бы один игрок в сети — в основной игре.
     fn days_may_run(&self) -> bool {
-        !self.game_over() && (!self.activity_on() || !self.main_game().is_empty())
+        !self.game_over()
+            && !self.waiting_for_return()
+            && (!self.activity_on() || !self.main_game().is_empty())
+    }
+
+    // Для табло запоминаются даже все отошедшие. Список тех, кого ход
+    // пропускает (away), в этом случае пуст, как и при всех активных.
+    fn waiting_for_return(&self) -> bool {
+        if self.flow.on || self.away_told.is_empty() {
+            return false;
+        }
+        let online = self.online();
+        !online.is_empty() && online.iter().all(|p| self.away_told.contains(p))
     }
 
     /// Конец игры — финал сюжета, один на всех: суток после него нет, иначе непрерывный ход затирал бы
@@ -1529,6 +1584,14 @@ impl Party {
     }
 
     /// Заявки планетарного боя (протокол 35): заявки мира — в очередь; боя нет — первый: владелец в сети — описание
+    // Список проверяем при приглашении и прямо перед запуском, после ответов.
+    fn robot_available(&self) -> Vec<PlayerId> {
+        self.here()
+            .into_iter()
+            .filter(|p| self.alive(*p) && !self.world.in_prison_quest(*p))
+            .collect()
+    }
+
     /// всем, у боя правительства — автосейв перед ним; иначе заявка снимается.
     fn start_robot(&mut self, call: mv_world::robots::RobotCall) {
         if !self.world.robot_ready(&call) {
@@ -1540,16 +1603,7 @@ impl Party {
             return;
         }
         let id = self.next_battle;
-        // Погибшие и севшие в бой не идут, как в квест и аркаду: награда на них не делится, итога от
-        // них не ждут.
-        let online: Vec<PlayerId> = self
-            .here()
-            .into_iter()
-            .filter(|p| {
-                !self.world.in_prison_quest(*p)
-                    && self.world.players.get(p).is_some_and(|x| x.dead.is_none())
-            })
-            .collect();
+        let online = self.robot_available();
         let start = self
             .player_of(call.owner)
             .filter(|p| online.contains(p))
@@ -1594,7 +1648,7 @@ impl Party {
         players: &[PlayerId],
         awaiting_spectators: bool,
     ) {
-        let online = self.online();
+        let online = self.robot_available();
         let stale_offer = matches!(call.entry, mv_world::robots::RobotEntry::Gov { .. })
             && !self.world.robot_ready(&call);
         if !online.contains(&start.owner) || stale_offer {
@@ -1623,6 +1677,7 @@ impl Party {
         self.robot_owner_end = None;
         self.robot_due = None;
         self.robot_guest = None;
+        self.robot_seats.clear();
         self.robot_scale = self.battle_pvp().robot_scale;
         if matches!(call.entry, mv_world::robots::RobotEntry::Gov { .. }) && self.save_dir.is_some()
         {
@@ -1722,25 +1777,32 @@ impl Party {
         self.robot_votes.clear();
         self.robot_gone.clear();
         self.robot_left.clear();
-        let (code, stats) = match guest {
-            Some((b, c, st)) if !matches!(code, 2..=4) && b == start.battle => {
+        let (source, code, stats) = match guest {
+            Some((b, player, c, st)) if !matches!(code, 2..=4) && b == start.battle => {
                 info!(
                     "планетарный бой {}: у хозяина итога нет — итог окна гостя, код {c}",
                     start.battle
                 );
-                (c, st)
+                (player, c, st)
             }
-            _ => (code, stats),
+            _ => (start.owner, code, stats),
         };
-        // Награда по числу участников: людей на стороне 1 — до четырёх мест.
+        // По окну, которое дало итог. В прямой сети сообщения о составе нет.
         let k = if self.robot_scale {
-            start
-                .net
-                .as_ref()
-                .map_or(1, |n| n.players.len().min(ROBOT_SEATS)) as u32
+            self.robot_seats.get(&source).copied().map_or_else(
+                || {
+                    start
+                        .net
+                        .as_ref()
+                        .map_or(1, |n| n.players.len().clamp(1, ROBOT_SEATS))
+                        as u32
+                },
+                u32::from,
+            )
         } else {
             1
         };
+        self.robot_seats.clear();
         // Игра боя вылетела без итога, игрок ответил «ОК» — победа засчитана (`FormGov.BattlePlanetQuestCrashed`).
         if code == 3 && stats == [0; 6] {
             warn!(
@@ -2571,7 +2633,7 @@ impl Party {
             let (kill, leave) = self.world.keller_arcade_answer();
             info!("бой аркады: разговор Келлера кончился — добить {kill}, уходит {leave}");
             if let Some(l) = self.arcade.as_mut() {
-                l.keller_resume(kill, leave);
+                l.keller_resume(&self.world, kill, leave);
             }
         }
         let Some(live) = self.arcade.as_mut() else {
@@ -2793,6 +2855,36 @@ impl Party {
         done
     }
 
+    /// Просьба прежнего мира не исполняется, но ответа клиент ждёт: молчание запирало у него сохранение, поиск и отчёт об
+    /// ошибке.
+    fn refuse_old(&self, id: ConnId, m: &ClientMsg) {
+        let why = || Some("партия вернулась к последнему сохранению".to_string());
+        let answer = match m {
+            ClientMsg::Command(_) | ClientMsg::Readiness { .. } => ServerMsg::CommandResult {
+                ok: false,
+                reason: Some("Партия восстановлена.".into()),
+                reject: Some(mv_proto::RejectCode::TurnPassed),
+            },
+            ClientMsg::Save { .. }
+            | ClientMsg::SaveWithView { .. }
+            | ClientMsg::QuickSave { .. }
+            | ClientMsg::QuickSaveWithView { .. } => ServerMsg::Saved {
+                file: String::new(),
+                error: why(),
+            },
+            ClientMsg::BugSave => ServerMsg::BugSave {
+                gz: vec![],
+                error: why(),
+            },
+            ClientMsg::Search(_) => ServerMsg::SearchResult {
+                outcome: mv_proto::SEARCH_NOTHING,
+                entries: vec![],
+            },
+            _ => return,
+        };
+        self.send(id, &answer);
+    }
+
     /// Подключение с самой машины сервера: его папка сохранений и есть папка сервера.
     fn at_home(&self, id: ConnId) -> bool {
         (self.conns.get(&id).and_then(|c| c.addr)).is_none_or(|a| a.ip().is_loopback())
@@ -2835,18 +2927,9 @@ impl Party {
             .as_ref()
             .ok_or("у сервера нет папки сохранений")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let clean = |s: &str| -> String {
-            s.chars()
-                .filter(|c| !"<>\"/\\:*?|".contains(*c))
-                .collect::<String>()
-                .trim()
-                .to_string()
-        };
-        let old = replace.map(clean).filter(|r| !r.is_empty());
-        let base = match clean(name).as_str() {
-            "" => "Сохранение".to_string(),
-            t => t.to_string(),
-        };
+        // Удалять после замены можно лишь выбранное имя, а не похожий на него постоянный слот.
+        let old = replace.and_then(|r| clean_save_name(r).filter(|s| s == r));
+        let base = clean_save_name(name).unwrap_or_else(|| "Сохранение".into());
         // write_shared сначала пишет временный файл. Старое имя убираем лишь после успешной записи.
         let same = |stem: &str| {
             old.as_deref().is_some_and(|r| {
@@ -2867,8 +2950,9 @@ impl Party {
                 .map_err(|e| format!("{}: {e}", dir.display()))?
                 .filter_map(|e| Some(e.ok()?.path()))
                 .filter(|p| {
-                    p.extension()
-                        .is_some_and(|x| x == savegame::EXT || x.eq_ignore_ascii_case("sav"))
+                    p.extension().is_some_and(|x| {
+                        x.eq_ignore_ascii_case(savegame::EXT) || x.eq_ignore_ascii_case("sav")
+                    })
                 })
                 .filter_map(|p| Some(p.file_stem()?.to_string_lossy().into_owned()))
                 .filter(|s| !same(s))
@@ -2879,6 +2963,8 @@ impl Party {
             };
             // Комната хаба не видит папки игрока: выбранной им строки здесь ещё нет — её имя, с номером, остаётся.
             let chosen = self.hub.is_some()
+                && !base.eq_ignore_ascii_case(AUTOSAVE)
+                && !base.eq_ignore_ascii_case(TURNSAVE)
                 && same(&base)
                 && !dir.join(format!("{base}.{}", savegame::EXT)).exists();
             match save_number(&base, rows.iter().map(String::as_str)) {
@@ -2911,7 +2997,7 @@ impl Party {
             _ => 0,
         };
         let write = |world: &mv_world::World| {
-            savegame::write_shared_with(world, &head, history, &path, || shift_quick(dir, slots))
+            savegame::write_shared_with(world, &head, history, &path, slots)
         };
         let camera = view.and_then(|v| save_camera(w, player, v));
         let (result, snapshot) = if camera.is_some() || !battles.is_empty() {
@@ -2957,14 +3043,20 @@ impl Party {
             let mark = self.world.autosave.next_mark();
             self.set_rollback(snapshot, mark);
         }
-        self.saved_at = (Instant::now(), self.world.day);
+        // Запасная копия — автосейв или сохранение хода: чьё-то быстрое или ручное сохранение её не заменяет.
+        if kind == SaveKind::Auto {
+            self.saved_at = Some((Instant::now(), self.world.day));
+        }
         info!("партия сохранена: {} (игрок {player})", path.display());
-        // Быстрое — только нажавшему: у напарника оно встало бы на место его собственного.
+        // Быстрое — только нажавшему: у напарника оно встало бы на место его собственного. Так же и ручное в
+        // строку быстрого.
         let to = match kind {
             SaveKind::Quick(_) => self.save_target(player),
+            SaveKind::Manual if fixed_save_alias(&stem) => self.save_target(player),
             _ => self.save_targets(),
         };
-        turn_save::send_file(&path, &stem, &to);
+        turn_save::send_file(&path, &stem, &to)
+            .map_err(|e| format!("не удалось прочитать копию для отправки: {e}"))?;
         Ok(stem)
     }
 
@@ -3046,7 +3138,7 @@ impl Party {
                 Arc::make_mut(h).retain(|r| past(r.film.day));
             }
         }
-        self.saved_at = (Instant::now(), snapshot.day);
+        self.saved_at = Some((Instant::now(), snapshot.day));
         let ship = snapshot.players.get(&player).map(|p| p.ship);
         let shots = self.vanilla_shots.clone().filter(|_| self.hub.is_none());
         // Хаб: сохранение — игрокам в их папку `Save`, но не чаще раза в 5 минут.
@@ -3086,7 +3178,7 @@ impl Party {
                     Err(e) => warn!("копия в формате ванили {}: {e:#}", out.display()),
                 }
             }
-            turn_save::send_file(&path, &name, &push);
+            push.send(&path, &name);
         });
         Ok(stem)
     }
@@ -3124,7 +3216,13 @@ impl Party {
         if fallen(&self.world)
             && let Some(w) = self.rollback.clone()
         {
-            was = Some(std::mem::replace(&mut self.world, (*w).clone()));
+            was = Some((
+                std::mem::replace(&mut self.world, (*w).clone()),
+                self.film_hist.clone(),
+            ));
+            for history in self.film_hist.values_mut() {
+                Arc::make_mut(history).retain(|r| film_of_past(&self.world, r.film.day));
+            }
             self.world.chat = lounge::to_text(&self.chat_log);
         } else if let Some(days) = self.quest_left.take()
             && let Some(r) = self.world.tq_run.as_mut()
@@ -3139,8 +3237,9 @@ impl Party {
             }
             Err(e) => {
                 warn!("{why} — автосейв: {e}");
-                if let Some(w) = was {
-                    self.world = w;
+                if let Some((world, history)) = was {
+                    self.world = world;
+                    self.film_hist = history;
                 }
                 false
             }
@@ -3207,15 +3306,24 @@ impl Party {
         }
     }
 
-    /// Автосейв при остановке сервера: прежний ещё пишется — после него.
+    /// Автосейв при остановке сервера: прежний ещё пишется — после него. Не записался — ещё [`STOP_TRIES`] − 1 раза.
     async fn stop_save(&mut self) {
-        for _ in 0..100 {
-            if !self.save_busy.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
+        use std::sync::atomic::Ordering;
+        let until = Instant::now() + STOP_BUSY;
+        while self.save_busy.load(Ordering::Acquire) && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.hub_close("сервер останавливается");
+        for left in (0..STOP_TRIES).rev() {
+            if self.hub_close("сервер останавливается") {
+                self.unsaved.store(false, Ordering::Release);
+                return;
+            }
+            if left > 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        tracing::error!("сервер останавливается, а партию записать не вышло");
+        self.unsaved.store(true, Ordering::Release);
     }
 
     /// Когда комната останавливающегося сервера кончается: игроки забрали сохранения и вышли, но не позже [`STOP`].
@@ -3300,6 +3408,8 @@ impl Party {
                 private_maps: self.world.private_maps,
                 private_survey: self.world.private_survey,
                 private_probes: self.world.private_probes,
+                private_clan_side: self.world.private_clan_side,
+                private_clan_story: self.world.private_clan_story,
                 death_penalty: self.world.death_rule.penalty.number(),
                 capsule_days: self.world.death_rule.capsule_days,
                 death_capsule: self.world.death_rule.capsule,
@@ -3447,6 +3557,7 @@ impl Party {
     }
 
     fn prison_step(&mut self, p: PlayerId) {
+        let treasury = self.world.treasury;
         self.world.prison_death_fine = self.battle_pvp().prison_fine;
         let screen = self
             .world
@@ -3462,6 +3573,7 @@ impl Party {
                 views::quest_screen(w)
             })
             .flatten();
+        self.wallet_news(treasury);
         if let Some(q) = screen {
             self.send_prison_screen(p, q);
         }
@@ -3724,8 +3836,9 @@ impl Party {
                         }
                     }
                 }
-                _ = async { if let Some(c) = &close { c.notified().await } }, if close.is_some() && idle_at.is_some() => {
-                    self.shut = true;
+                _ = async { if let Some(c) = &close { c.notified().await } }, if close.is_some() => {
+                    // Забрать сигнал и при новом входе, не оставляя его до следующего опустения.
+                    self.shut = self.hub_empty.is_some() && idle_at.is_some();
                 }
                 _ = tokio::time::sleep_until(auto_at), if self.auto_at.is_some() => {
                     self.auto_at = None;
@@ -3804,18 +3917,13 @@ impl Party {
                 break;
             };
             cancelled = true;
-            let (id, what) = (w.id, w.ask.label());
+            let (id, ship, what) = (w.id, w.ship, w.ask.label());
             if w.ask.waits_player() {
                 info!("вопрос скрипта {id} ({what}): игрока нет в сети или он отошёл — «отмена»");
             } else {
                 tracing::debug!("вопрос скрипта {id} ({what}): игрока нет — «отмена»");
             }
-            self.modal_cmds.remove(&id);
-            self.world
-                .modal_answer_id(id, &mv_world::modal::Answer::Cancel);
-            if self.cheat_tell() {
-                self.broadcast_waiting();
-            }
+            self.cancel_ask(id, ship);
         }
         let live: Vec<u64> = self.world.modal.waits.iter().map(|w| w.id).collect();
         let gone: Vec<(u64, PlayerId)> = self
@@ -3931,32 +4039,33 @@ impl Party {
             let Some(w) = self.world.modal.waits.first() else {
                 return;
             };
-            let id = w.id;
-            let conn = self.player_of(w.ship).and_then(|p| {
-                self.conns
-                    .iter()
-                    .find(|(_, c)| c.player == Some(p))
-                    .map(|(&cid, _)| cid)
-            });
-            match conn {
-                Some(cid) if self.modal_cmds.contains_key(&id) => {
-                    self.on_event(Event::Msg(
-                        cid,
-                        ClientMsg::Command(Cmd::ScriptAnswer {
-                            id,
-                            answer: mv_proto::ScriptAnswer::Cancel,
-                        }),
-                    ));
-                }
-                _ => {
-                    self.modal_cmds.remove(&id);
-                    self.world
-                        .modal_answer_id(id, &mv_world::modal::Answer::Cancel);
-                    self.cheat_tell();
-                }
-            }
+            let (id, ship) = (w.id, w.ship);
+            self.cancel_ask(id, ship);
         }
         self.world.modal_timeout();
+    }
+
+    /// «Отмена» окну скрипта `id` за игрока корабля `ship`. Окно открыла его команда, а он на связи, — через обычный путь
+    /// команды: разговор у сервера после неё уже другой, и без рассылки номер следующего ответа попал бы в чужой список.
+    fn cancel_ask(&mut self, id: u64, ship: mv_world::ShipId) {
+        let conn = self.player_of(ship).and_then(|p| {
+            let mut own = self.conns.iter().filter(|(_, c)| c.player == Some(p));
+            own.next().map(|(&cid, _)| cid)
+        });
+        if let Some(cid) = conn.filter(|_| self.modal_cmds.contains_key(&id)) {
+            let answer = mv_proto::ScriptAnswer::Cancel;
+            self.on_event(Event::Msg(
+                cid,
+                ClientMsg::Command(Cmd::ScriptAnswer { id, answer }),
+            ));
+            return;
+        }
+        self.modal_cmds.remove(&id);
+        self.world
+            .modal_answer_id(id, &mv_world::modal::Answer::Cancel);
+        if self.cheat_tell() {
+            self.broadcast_waiting();
+        }
     }
 
     /// Разговор служебной станции мостика — после входа в игру или команды скрипта.
@@ -4187,6 +4296,15 @@ impl Party {
     fn on_event(&mut self, ev: Event) {
         self.world.autosave.on = self.save_dir.is_some();
         self.tell_battles();
+        // Копия мира, снятая вышедшему, годится следующему, пока никто ничего не сделал.
+        if !matches!(
+            &ev,
+            Event::Open(..)
+                | Event::Gone(..)
+                | Event::Msg(_, ClientMsg::Leave | ClientMsg::Ping { .. })
+        ) {
+            self.leave_copy = Default::default();
+        }
         self.handle_event(ev);
         self.flush_autosave();
     }
@@ -4235,6 +4353,16 @@ impl Party {
             }
         }
         match ev {
+            Event::Msg(id, ClientMsg::WorldSeen(turn)) => {
+                if let Some(c) = self.conns.get_mut(&id) && c.wait_world == Some(turn) {
+                    c.wait_world = None;
+                }
+            }
+            // Один TCP-поток на подключение: всё до подтверждения нового входа относится
+            // к прежнему миру, даже если дата и номер корабля не изменились.
+            Event::Msg(id, ref msg) if self.conns[&id].wait_world.is_some() && of_world(msg) => {
+                self.refuse_old(id, msg);
+            }
             Event::Open(id, tx, addr) => {
                 self.conns.insert(
                     id,
@@ -4254,6 +4382,7 @@ impl Party {
                         seen: away::Seen::new(),
                         actual_paths: false,
                         journal: Default::default(),
+                        wait_world: None,
                     },
                 );
             }
@@ -4276,6 +4405,7 @@ impl Party {
                 if let Some(c) = self.conns.remove(&id)
                     && let Some(p) = c.player
                 {
+                    c.tx.cancel_journals();
                     info!("игрок {p} ушёл (подключение {id})");
                     self.left.insert(p);
                     if !self.conns.values().any(|c| c.player == Some(p)) {
@@ -4283,6 +4413,7 @@ impl Party {
                             l.disconnect(p);
                         }
                         self.arcade_ship_close(p);
+                        self.transit_disconnect(p);
                         self.world.leave_mod_shop(p);
                         if let Some(player) = self.world.players.get_mut(&p) {
                             player.ship_screen = None;
@@ -4374,17 +4505,23 @@ impl Party {
                                 .map(|s| s.star)
                         })
                         .or_else(|| self.world.stars.keys().next().copied());
+                    let character = ranger.character.clamp(1, 5);
+                    let seed = name.trim().bytes().fold(self.world.day, |h, b| {
+                        h.wrapping_mul(31).wrapping_add(u32::from(b))
+                    });
                     let np = mv_world::newgame_start::NewPlayer {
-                        seed: name.trim().bytes().fold(self.world.day, |h, b| {
-                            h.wrapping_mul(31).wrapping_add(u32::from(b))
-                        }),
-                        careers: [100, 0, 0],
+                        seed,
+                        careers: mv_gen::stage2b::careers_with(
+                            &self.world.rules.balance.generation,
+                            &mut mv_world::ai::rng::ShipRng(seed),
+                            character,
+                        ),
                         race: ranger.race.min(4),
                         face: ranger.face,
                         name: name.trim().to_string(),
                     };
                     let c = mv_world::newgame_start::StartChoice {
-                        character: ranger.character.clamp(1, 5),
+                        character,
                         background: ranger.background,
                         skills: ranger.skills.map(|k| k.min(5)),
                         items: ranger.items.map(|k| k.clamp(1, 12)),
@@ -4584,6 +4721,11 @@ impl Party {
                 }
                 // Первый вошедший — хозяин партии.
                 self.flow.login(&name);
+                if let Some(h) = &self.hub
+                    && let Ok(mut st) = h.status.lock()
+                {
+                    st.owner = self.flow.owner_name().map(str::to_string);
+                }
                 // Окна скриптов игрока — заново новому подключению (`send_script_asks`).
                 self.modal_sent.retain(|_, a| a.player != player);
                 self.held_asked.remove(&player);
@@ -4627,6 +4769,12 @@ impl Party {
                 if self.robot_alone() {
                     self.robot_orphan();
                 }
+                // Загрузка посреди диалога тоже восстанавливает участников до первого экрана.
+                if self.world.tq_active() && !self.quest_on {
+                    self.quest_on = true;
+                    self.quest_begin();
+                }
+                self.quest_presence();
                 // Идущий квест.
                 // Севший — экран своего тюремного квеста, остальные — общего.
                 if self.world.in_prison_quest(player) {
@@ -4781,9 +4929,13 @@ impl Party {
                 }
                 if let Some(p) = player
                     && code == 0
-                    && s.net.as_ref().is_some_and(|n| n.watchers.contains(&p))
+                    && (s.net.as_ref().is_some_and(|n| n.watchers.contains(&p))
+                        || self.robot_votes.get(&p).is_some_and(|v| v.0 == -1))
                 {
                     // Не вошёл в комнату или закрыл окно зрителя. Голоса бойца у него нет.
+                    if let Some(vote) = self.robot_votes.get_mut(&p) {
+                        vote.0 = 0;
+                    }
                     if let Some((_, start)) = &mut self.robot
                         && let Some(net) = &mut start.net
                     {
@@ -4811,7 +4963,7 @@ impl Party {
                     self.robot_votes.insert(p, (code.max(0), stats));
                     // «Выход» из меню боя (1) — не итог: остальные ещё бьются.
                     if matches!(code, 2..=4) {
-                        self.robot_guest = Some((battle, code, stats));
+                        self.robot_guest = Some((battle, p, code, stats));
                     }
                     self.robot_orphan();
                     if self.robot.is_some() {
@@ -4819,6 +4971,19 @@ impl Party {
                         self.broadcast_waiting();
                         self.check_ready();
                     }
+                }
+            }
+            Event::Msg(id, ClientMsg::RobotSeats { battle, humans }) => {
+                if let Some(p) = self.conns.get(&id).and_then(|c| c.player)
+                    && let Some((_, s)) = &self.robot
+                    && s.battle == battle
+                    && let Some(n) = &s.net
+                    && !n.pvp && !n.matrixnet.is_empty()
+                    && n.players.iter().take(ROBOT_SEATS).any(|&id| id == p)
+                    && !self.robot_votes.contains_key(&p)
+                    && (1..=n.players.len().min(ROBOT_SEATS)).contains(&usize::from(humans))
+                {
+                    self.robot_seats.entry(p).or_insert(humans);
                 }
             }
             Event::Msg(id, ClientMsg::RobotOn { battle }) => {
@@ -5291,6 +5456,10 @@ impl Party {
                     && self.world.players.get(&player).is_some_and(|p| self.world.bridge_shop(p.ship).is_some());
                 let modal_before = self.world.modal_last_id();
                 let treasury = self.world.treasury;
+                // Находки общие: взятое одним меняет оценку и у соседей по планете.
+                let grades: Vec<_> = (self.online().into_iter())
+                    .filter_map(|p| Some((p, views::wild_grade(&self.world, p)?)))
+                    .collect();
                 let storage = views::storage_mark(&self.world);
                 let stock = matches!(cmd, Cmd::TalkAnswer { .. })
                     .then(|| views::station_stock(&self.world, player)).flatten();
@@ -5494,6 +5663,12 @@ impl Party {
                 {
                     self.send_me(player, me);
                 }
+                // Оценка клада — в описании звезды: окно «о планете» не ждёт суток.
+                for (p, grade) in grades {
+                    if views::wild_grade(&self.world, p) != Some(grade) {
+                        self.send_map(p);
+                    }
+                }
                 if !ok && matches!(cmd, Cmd::GovBail { .. } | Cmd::GovBribe) {
                     self.refresh_gov(player);
                 } else if ok && matches!(cmd, Cmd::GovBail { .. }) {
@@ -5536,8 +5711,10 @@ impl Party {
                 } else if views::is_journal_command(&cmd)
                     && (self.conns.get_mut(&id)).is_none_or(|c| c.journal.take())
                 {
-                    let j = views::journal_view(&self.world, player);
-                    self.send_player(player, &ServerMsg::Journal(Box::new(j)));
+                    let j = Arc::new(views::journal_view(&self.world, player));
+                    for c in self.conns.values().filter(|c| c.player == Some(player)) {
+                        c.tx.send_journal(Arc::clone(&j));
+                    }
                 }
                 // Предсказанный путь своего корабля после приказа движения.
                 // Отказанный прыжок снимает прежний приказ — пути больше нет.
@@ -6147,7 +6324,22 @@ impl Party {
         }
     }
 
+    /// Квест поменял казну `was` не командой: новый кошелёк — всем, иначе товарищи видят потраченное.
+    fn wallet_news(&self, was: Option<i64>) {
+        let w = &self.world;
+        if w.private_treasury || w.treasury == was {
+            return;
+        }
+        for p in self.online() {
+            if let Some(s) = w.players.get(&p).and_then(|x| w.ships.get(&x.ship)) {
+                let (money, debt) = (s.ai.money, w.debt_of(p));
+                self.send_player(p, &ServerMsg::Wallet { money, debt });
+            }
+        }
+    }
+
     fn quest_step(&mut self) {
+        let treasury = self.world.treasury;
         // Квест начался (взят игроком или начат скриптом) — участники по правилам хоста.
         if self.world.tq_active() && !self.quest_on {
             self.quest_on = true;
@@ -6195,6 +6387,7 @@ impl Party {
             self.quest_on = false;
             self.close_ask(true);
         }
+        self.wallet_news(treasury);
         let screen = views::quest_screen(&self.world).or_else(|| {
             was.then(|| mv_proto::QuestScreen {
                 closed: true,
@@ -6331,6 +6524,11 @@ impl Party {
         self.exchange_news(None);
         // Партия останавливающегося сервера уже записана: сутки больше не идут.
         if self.stopping.is_some() {
+            return;
+        }
+        if self.waiting_for_return() {
+            self.deadline = None;
+            self.auto_at = None;
             return;
         }
         if self.game_over() {
@@ -6484,6 +6682,8 @@ impl Party {
             private_maps: self.world.private_maps,
             private_survey: self.world.private_survey,
             private_probes: self.world.private_probes,
+            private_clan_side: self.world.private_clan_side,
+            private_clan_story: self.world.private_clan_story,
             battle_pvp: self.battle_pvp(),
             max_players: self.max_players,
             settings: self.settings.clone(),
@@ -6557,12 +6757,13 @@ impl Party {
             .get(&dead)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-        let names: Vec<(ConnId, String)> = self
+        let names: Vec<(ConnId, PlayerId, String)> = self
             .conns
             .iter()
             .filter_map(|(cid, c)| {
-                let name = self.world.players.get(&c.player?)?.name.clone();
-                Some((*cid, name))
+                let old = c.player?;
+                let name = self.world.players.get(&old)?.name.clone();
+                Some((*cid, old, name))
             })
             .collect();
         // То же, что загрузка партии из файла: ход стоит, скрипты модов при чтении исполняются.
@@ -6588,7 +6789,11 @@ impl Party {
         }
         // Звезда хоста — у первого вошедшего заново (самый ранний в сети), как у нового имени при `Hello`.
         let mut host_star: Option<mv_world::StarId> = None;
-        for (cid, name) in names {
+        // Вошедшие после снимка могут получить другие номера. Их бездействие
+        // сохраняется за подключением, как и время последнего действия.
+        let away = std::mem::take(&mut self.away);
+        let told = std::mem::take(&mut self.away_told);
+        for (cid, old, name) in names {
             let known = self.world.players.values().any(|p| p.name == name)
                 || self.world.free_ship_named(&name).is_some();
             if !known && let Some((np, c)) = self.joiners.get(&name).cloned() {
@@ -6604,6 +6809,12 @@ impl Party {
                 info!("откат: рейнджер «{name}» заново в звезде {star:?}: корабль {born:?}");
             }
             let pid = self.world.join(&name);
+            if away.contains(&old) {
+                self.away.insert(pid);
+            }
+            if told.contains(&old) {
+                self.away_told.insert(pid);
+            }
             host_star = host_star.or_else(|| {
                 self.world
                     .players
@@ -6613,6 +6824,7 @@ impl Party {
             });
             if let Some(c) = self.conns.get_mut(&cid) {
                 c.player = Some(pid);
+                c.wait_world = Some(self.turn_serial);
             }
         }
         self.deadline = None;
@@ -6702,12 +6914,15 @@ impl Party {
             }
         }
         self.robot_guest = None;
+        self.robot_seats.clear();
         self.robot_votes.clear();
         self.robot_gone.clear();
         self.robot_left.clear();
         self.robot_owner_end = None;
         self.robot_due = None;
         self.held_day = None;
+        self.held_players.clear();
+        self.ordered_players.clear();
         self.close_ask(false);
         self.close_ask(true);
         let closed = mv_proto::QuestScreen {
@@ -6926,6 +7141,18 @@ impl Party {
         false
     }
 
+    fn protect_absent(&mut self, away: &[PlayerId]) {
+        if self.held_day.replace(self.world.day) != Some(self.world.day) {
+            self.held_players.clear();
+            self.ordered_players.clear();
+        }
+        for &p in away {
+            if self.ordered_players.insert(p) {
+                self.world.guard_away(&[p], self.held_players.insert(p));
+            }
+        }
+    }
+
     /// Расчёт суток; `false` — окно скрипта ждёт ответа посреди суток (`mv_world::modal`): мир как до них, таймер хода
     /// заведён снова.
     fn run_day(&mut self) -> bool {
@@ -6976,9 +7203,7 @@ impl Party {
             .filter(|p| !online.contains(p) || busy.contains(p) || idle.contains(p))
             .collect();
         // Окно скрипта прервало сутки — они начинаются заново: сроки заданий сдвигаются один раз за сутки.
-        if !away.is_empty() && self.held_day.replace(self.world.day) != Some(self.world.day) {
-            self.world.hold_away(&away);
-        }
+        self.protect_absent(&away);
         if !busy.is_empty() && self.world.tq_active() {
             self.world.tq_others_played();
         }
@@ -7093,6 +7318,7 @@ impl Party {
         }
         // Стазис: номер суток прежний, но следующий «конец хода» — новый, и сохранение хода перед ним — тоже.
         self.turn_serial += 1;
+        self.ordered_players.clear();
         let still = self.world.day == r.day;
         if still {
             self.turn_saved = None;
@@ -7203,10 +7429,14 @@ impl Party {
                 .clone();
             if let Some((was, gear)) = items_before.get(&fstar) {
                 star.gone = views::items_gone(was, &star.items, &film);
+                let mut fallen = views::fallen_info(world, fstar, &r.fallen);
+                fallen.retain(|i| !was.iter().any(|w| w.id == i.id));
+                (star.gone).extend(views::items_gone(&fallen, &star.items, &film));
                 if let Some(viewer) = world.ships.get(&me.ship) {
                     for item in &mut star.gone {
                         if let Some(info) = &mut item.info
-                            && let Some(g) = gear.iter().find(|g| g.id == item.id)
+                            && let Some(g) = (gear.iter().chain(r.fallen.iter().map(|f| &f.2)))
+                                .find(|g| g.id == item.id)
                         {
                             views::viewer_marks(world, viewer, g, info);
                         }

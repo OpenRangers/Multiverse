@@ -27,7 +27,7 @@ struct Fix {
 pub struct RepairCost {
     pub eq: i64,
     pub art: i64,
-    pub nodes: u16,
+    pub nodes: i64,
 }
 
 fn rnd(x: f64) -> i64 {
@@ -159,7 +159,7 @@ impl World {
         let node_sum: i64 = plan.iter().map(|f| f.node_base).sum();
         let nodes = if node_sum > 0 {
             ((node_sum as f64 * self.rules.balance.factors.workshop.nodes).round_ties_even() as i64)
-                .clamp(1, i64::from(u16::MAX)) as u16
+                .max(1)
         } else {
             0
         };
@@ -173,6 +173,13 @@ impl World {
     /// Скидка пиратской базы, проценты: `Round(пиратская карьера / 1,3) + 1`.
     pub(super) fn pirate_discount(&self, s: &Ship) -> i64 {
         rnd(f64::from(s.ai.career[1]) / self.rules.balance.station_service.discount) + 1
+    }
+
+    /// Сколько снимает скидка `pct` % с цены `price`: `Round(f32(f32(Ц /
+    /// 100) · Р))`.
+    pub(crate) fn pirate_cut(price: i64, pct: i64) -> i64 {
+        let r = |x: f64| f64::from(x as f32);
+        rnd(r(r(price as f64 / 100.0) * pct as f64))
     }
 
     /// Ремонт на станции: `RepairAsk` → `RepairCost` → `RepairYes` / `RepairNo`; у пиратской базы цена
@@ -192,7 +199,7 @@ impl World {
         let total = c.eq + c.art;
         let pct = if pb { self.pirate_discount(&s) } else { 0 };
         let pay = if pb {
-            (total - rnd(total as f64 / 100.0 * pct as f64)).max(1)
+            (total - Self::pirate_cut(total, pct)).max(1)
         } else {
             total
         };
@@ -204,8 +211,7 @@ impl World {
             } else {
                 t
             };
-            let can =
-                pay <= i64::from(s.ai.money) && i64::from(c.nodes) <= w.service_nodes(sid, (1, st));
+            let can = pay <= i64::from(s.ai.money) && c.nodes <= w.service_nodes(sid, (1, st));
             // «Да» — только если денег и узлов хватает, иначе строки нет; «нет» — всегда.
             let mut answers = Vec::new();
             if can {
@@ -324,11 +330,11 @@ impl World {
 
     /// Ремонт станцией: деньги − `pay`, узлы − нужные (протоплазма трюма и склада у станции), починено то, что чинит станция (корпус цел, состояние
     /// 100, «сломан» снят). `false` — денег или узлов не хватает.
-    fn station_repair(&mut self, sid: ShipId, st: ShipId, pay: i64, nodes: u16) -> bool {
+    fn station_repair(&mut self, sid: ShipId, st: ShipId, pay: i64, nodes: i64) -> bool {
         let Some(s) = self.ships.get(&sid) else {
             return false;
         };
-        if pay > i64::from(s.ai.money) || i64::from(nodes) > self.service_nodes(sid, (1, st)) {
+        if pay > i64::from(s.ai.money) || nodes > self.service_nodes(sid, (1, st)) {
             return false;
         }
         let plan = self.repair_plan(s, st);
@@ -350,7 +356,7 @@ impl World {
             }
         }
         // Узлы — после починки: списание убирает стопки протоплазмы и сдвигает номера предметов плана.
-        self.spend_service_nodes(sid, (1, st), i64::from(nodes));
+        self.spend_service_nodes(sid, (1, st), nodes);
         true
     }
 }

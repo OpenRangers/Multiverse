@@ -11,6 +11,10 @@ pub fn film_path(dir: &Path, file: &str) -> Option<PathBuf> {
         .then(|| parts.iter().fold(dir.to_path_buf(), |d, p| d.join(p)))
 }
 
+/// Сколько окно ждёт открытия ролика и его первого кадра. Декодер — чужой: зависнет он — ролик пропускается, а не
+/// стоит вся программа.
+const START: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Открытое видео: кадры читаются только вперёд.
 pub struct Video {
     frames: std::sync::mpsc::Receiver<Rgba>,
@@ -30,6 +34,7 @@ impl Video {
             // упреждение двумя кадрами, чтение возобновляется по такту ролика.
             let (opened, ready) = std::sync::mpsc::sync_channel(1);
             let (tx, frames) = std::sync::mpsc::sync_channel(2);
+            let file = path.display().to_string();
             let path = path.to_owned();
             std::thread::Builder::new()
                 .name("mv-video".into())
@@ -47,13 +52,11 @@ impl Video {
                     }
                 })
                 .ok()?;
-            ready.recv().ok()?;
-            Some(Self {
-                frames,
-                next: 0,
-                last: None,
-                ended: false,
-            })
+            let v = Self::start(&ready, frames, START);
+            if v.is_none() {
+                eprintln!("ролик {file}: не открылся или первого кадра нет");
+            }
+            v
         }
         #[cfg(not(windows))]
         {
@@ -62,10 +65,30 @@ impl Video {
         }
     }
 
+    /// Ролик начинается с готового первого кадра: `ready` — файл открыт. Нет его за `wait` или декодер кончился раньше —
+    /// ролика нет, и показанным он не считается.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn start(
+        ready: &std::sync::mpsc::Receiver<()>,
+        frames: std::sync::mpsc::Receiver<Rgba>,
+        wait: std::time::Duration,
+    ) -> Option<Self> {
+        let until = std::time::Instant::now() + wait;
+        ready.recv_timeout(wait).ok()?;
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let first = frames.recv_timeout(left).ok()?;
+        Some(Self {
+            frames,
+            next: 1,
+            last: Some(first),
+            ended: false,
+        })
+    }
+
     fn advance(&mut self, k: u32, wait: bool) {
         use std::sync::mpsc::TryRecvError::*;
         while !self.ended && self.next <= k {
-            let r = if wait || self.next == 0 {
+            let r = if wait {
                 self.frames.recv().map_err(|_| Disconnected)
             } else {
                 self.frames.try_recv()
@@ -82,7 +105,6 @@ impl Video {
     }
 
     /// Сохраняем на экране предыдущую текстуру, если декодер пока занят.
-    /// Первый кадр ждём, чтобы при открытии не мелькнул пустой фон.
     pub fn take_frame(&mut self, k: u32) -> Option<(u32, Rgba)> {
         self.advance(k, false);
         self.last.take().map(|im| (self.next - 1, im))

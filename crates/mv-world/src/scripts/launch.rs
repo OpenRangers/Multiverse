@@ -273,7 +273,7 @@ impl World {
         (grun, r.err().map(|e| e.to_string()))
     }
 
-    fn script_binding(&self, name: &str) -> (i32, String) {
+    pub(crate) fn script_binding(&self, name: &str) -> (i32, String) {
         self.cfg_main
             .block("Data.Script")
             .and_then(|b| b.get(name))
@@ -368,7 +368,7 @@ impl World {
         let prev = self.start_background.replace(class);
         let speaker = self.script_speaker.replace(id);
         self.global_launch_except(star, 0, joining.then_some(NAME));
-        if joining && !self.script_run_inner(star, 0, NAME, true) {
+        if joining && !self.script_run_inner(star, 0, NAME, true, false) {
             self.script_log
                 .push(format!("GRun {NAME}: не запустился для корабля {id}"));
         }
@@ -396,6 +396,7 @@ impl World {
             .filter(|t| t.active < 0)
             .map(|t| t.name.clone())
             .collect();
+        let guest = script_player(self).is_some_and(|s| self.story_guest(s));
         let n = cand.len() as u32;
         if n >= 2 {
             let g = self.ai.seed as u32;
@@ -409,8 +410,8 @@ impl World {
             }
         }
         for name in cand {
-            // Порядок перемешивания остальных шаблонов остаётся тем же.
-            if Some(name.as_str()) == skip {
+            // Порядок перемешивания остальных шаблонов остаётся тем же. Сюжет клана гостю запускает `clan_story.rs`.
+            if Some(name.as_str()) == skip || guest && crate::clan_story::chapter(&name).is_some() {
                 continue;
             }
             let (_, file) = self.script_binding(&name);
@@ -549,7 +550,7 @@ impl World {
     }
 
     /// Список кандидатов звезды: корабли списка звезды без запрещённых и (кроме игрока и боссов) по строгим
-    /// проверкам; затем воины гарнизонов её планет.
+    /// проверкам; затем списки своих военных её планет — где бы те ни были и без строгих проверок.
     fn scr_candidates(&self, z: StarId) -> Vec<Cand> {
         let Some(star) = self.stars.get(&z) else {
             return Vec::new();
@@ -600,7 +601,12 @@ impl World {
             });
         }
         for pid in &star.planets {
-            for g in self.garrison.get(pid).into_iter().flatten() {
+            for &id in self.military_order.get(pid).into_iter().flatten() {
+                let home = self.garrison.get(pid);
+                let guard = home.and_then(|l| l.iter().find(|s| s.id == id));
+                let Some(g) = guard.or_else(|| self.ships.get(&id)) else {
+                    continue;
+                };
                 let hull = g
                     .gear
                     .equipment
@@ -617,7 +623,7 @@ impl World {
                 }
                 out.push(Cand {
                     ship: g.id,
-                    garrison: Some(*pid),
+                    garrison: guard.map(|_| *pid),
                 });
             }
         }
@@ -809,6 +815,24 @@ impl World {
         let mut cmap: Vec<Option<u32>> = vec![None; consts.clamp(0, 256) as usize];
         let constellation = |z: StarId| self.stars.get(&z).map_or(0, |s| s.ai.constellation);
         let first = stars.first()?;
+        if stars.len() > self.stars.len() || stars.len() > 256 {
+            return None;
+        }
+        // Не расходовать бюджет на перестановки, если нет кандидата даже без связей с соседями.
+        let mut budget = 1_000_000usize;
+        for sp in stars.iter().skip(1) {
+            let mut found = false;
+            for &z in self.stars.keys().filter(|&&z| z != anchor) {
+                budget = budget.checked_sub(1)?;
+                if self.scr_star_fits(sp, z, &[], None).is_some() {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
         if let Some(c) = usize::try_from(first.constellation)
             .ok()
             .filter(|c| *c < cmap.len())
@@ -819,7 +843,7 @@ impl World {
         p.stars.push(anchor);
         p.planets.push(pl);
         let table = self.scr_star_table(anchor);
-        self.scr_pick_from(stars, 1, &mut p, &mut cmap, &table)
+        self.scr_pick_from(stars, 1, &mut p, &mut cmap, &table, &mut budget)
             .then_some(p)
     }
 
@@ -830,6 +854,7 @@ impl World {
         p: &mut Picked,
         cmap: &mut Vec<Option<u32>>,
         table: &[StarId],
+        budget: &mut usize,
     ) -> bool {
         let Some(sp) = stars.get(k) else {
             return true;
@@ -856,6 +881,10 @@ impl World {
                 .collect(),
         };
         for z in list {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
             if p.stars.contains(&z) || (sp.no_enemies && self.scr_enemies(z)) {
                 continue;
             }
@@ -866,7 +895,7 @@ impl World {
             p.stars.push(z);
             if let Some(pl) = self.scr_star_fits(sp, z, &p.stars, None) {
                 p.planets.push(pl);
-                if self.scr_pick_from(stars, k + 1, p, cmap, table) {
+                if self.scr_pick_from(stars, k + 1, p, cmap, table, budget) {
                     return true;
                 }
                 p.planets.pop();
@@ -1094,6 +1123,7 @@ impl World {
                 let it = s.gear.equipment.remove(i);
                 let r = crate::ai::buy::residual_with(&v.w.rules.balance.factors, &it, trade);
                 s.ai.money = (i64::from(s.ai.money) + r).clamp(0, i64::from(u32::MAX)) as u32;
+                crate::ai::buy::note_sale(&v, s, &it);
             };
             if let Some(hid) = hook_id {
                 if let Some(i) = s
@@ -1158,11 +1188,13 @@ impl World {
         s.ai.rng = rng.0;
         World::sync_hull_look(&mut s);
         s.speed = self.formula_speed(&s);
+        let log = std::mem::take(&mut s.ai.wear_log);
         if in_ships {
             self.ships.insert(id, s);
         } else if let Some(x) = self.garrison.values_mut().flatten().find(|x| x.id == id) {
             *x = s;
         }
+        self.sale_events(id, &log);
     }
 
     /// Один корабль группы `g`: первый годный из кандидатов `cand` (звезды планеты группы `pid`), иначе
@@ -1296,6 +1328,9 @@ impl World {
             let Some((gi, g)) = pick else {
                 break;
             };
+            if ships.len() >= mv_script::file::MAX_GROUP_SHIPS {
+                return false;
+            }
             let pid = planet_of(&g.planet);
             let star = pid.and_then(|p| self.planets.get(&p)).map(|p| p.star);
             let mut cand = star.map_or_else(Vec::new, |z| self.scr_candidates(z));
@@ -1361,7 +1396,7 @@ impl World {
     /// Запуск скрипта `name` в звезде `star` с планетой-якорем `planet`. Нет файла
     /// или подбор не удался — `false`, записи скрипта нет.
     pub(crate) fn script_run(&mut self, star: StarId, planet: PlanetId, name: &str) -> bool {
-        self.script_run_inner(star, planet, name, false)
+        self.script_run_inner(star, planet, name, false, false)
     }
 
     /// Запуск с записью у шаблона: удача — после всего запуска число
@@ -1373,10 +1408,15 @@ impl World {
         planet: PlanetId,
         name: &str,
         personal: bool,
+        bind: bool,
     ) -> bool {
         // Та же проверка, что при подборе места ниже: запущенный скрипт с этим ключом файла.
         let known = !personal && self.ai.scripts.scripts.iter().any(|s| s.file == name);
-        let ok = self.script_launch(star, planet, name, personal);
+        let mut binding = None;
+        let ok = self.script_launch(star, planet, name, personal, 0, &mut binding);
+        if bind && binding.is_some() && self.current_script.is_some() {
+            self.current_script = binding;
+        }
         let day = self.day as i32;
         let templates = &mut self.ai.scripts.templates;
         if let Some(t) = templates.iter_mut().find(|t| t.name == name) {
@@ -1390,12 +1430,32 @@ impl World {
         ok
     }
 
+    /// Запуск за одного игрока `owner`: запись шаблона — про общий запуск, её он не трогает.
+    /// `Player()` на время запуска — уже он.
+    pub(crate) fn script_run_for(
+        &mut self,
+        star: StarId,
+        planet: PlanetId,
+        name: &str,
+        owner: ShipId,
+        bind: bool,
+    ) -> bool {
+        let mut binding = None;
+        let ok = self.script_launch(star, planet, name, true, owner, &mut binding);
+        if bind && binding.is_some() && self.current_script.is_some() {
+            self.current_script = binding;
+        }
+        ok
+    }
+
     fn script_launch(
         &mut self,
         star: StarId,
         planet: PlanetId,
         name: &str,
         personal: bool,
+        owner: ShipId,
+        binding: &mut Option<usize>,
     ) -> bool {
         let (launch_class, file) = self.script_binding(name);
         // Предыстория имеет собственные переменные и привязку к игроку.
@@ -1415,12 +1475,19 @@ impl World {
             return false;
         };
         let f = &c.file;
+        if !mv_script::file::group_sizes_valid(&f.groups) {
+            self.script_log
+                .push(format!("ScriptRun {name}: неверное число кораблей групп"));
+            return false;
+        }
         let mut init_vars = f.locals.clone();
         if let Err(e) = super::libraries::auto(&self.cfg_main, &file, &mut init_vars) {
             self.script_log
                 .push(format!("ошибка загрузки скрипта {file}: {e}"));
             return false;
         }
+        // Подбор уже начался. При неудаче функции больше не относятся к вызвавшему скрипту.
+        *binding = Some(usize::MAX);
         let anchor = (planet != 0).then_some(planet);
         // П. 2: звёзды и планеты.
         let Some(picked) = self.scr_pick_stars(&f.stars, f.constellations, star, anchor) else {
@@ -1528,6 +1595,7 @@ impl World {
                 })
                 .collect(),
             ships: ships.clone(),
+            owner,
             ..Default::default()
         };
         if replace.is_some() {
@@ -1540,6 +1608,7 @@ impl World {
         // день — после всего запуска ([`World::script_run_inner`]).
         let templates = &mut self.ai.scripts.templates;
         match templates.iter_mut().find(|t| t.name == name) {
+            _ if owner != 0 => {}
             Some(t) if replace.is_none() => t.active = index as i32,
             Some(_) => {}
             None => templates.push(Template {
@@ -1555,13 +1624,16 @@ impl World {
         // П. 11: предметы.
         self.launch_items(index, &f.item_defs);
         // П. 12: начальные состояния — с конца списка привязок: код входа, затем код дня состояния.
+        // Код входа видит ещё предыдущий корабль обхода, у первого — 0.
+        let mut cur = 0;
         for s in ships.iter().rev() {
             let Ok(i) = usize::try_from(s.state) else {
                 continue;
             };
             if let Some(enter) = c.enter.get(i) {
-                self.run_block(index, enter, s.ship, None);
+                self.run_block(index, enter, cur, None);
             }
+            cur = s.ship;
             if i < f.states.len()
                 && self
                     .ships
@@ -1569,6 +1641,7 @@ impl World {
                     .is_some_and(|ship| !ship.human && ship.player.is_none())
             {
                 self.apply_state_order(s.ship);
+                self.state_guns(s.ship);
                 self.check_script_state(index, s.ship);
             }
             if let Some(day) = c.day.get(i) {
@@ -1583,6 +1656,7 @@ impl World {
         for z in guarded {
             self.launch_protect(z);
         }
+        *binding = Some(index);
         true
     }
 
@@ -1695,7 +1769,11 @@ impl Host<'_> {
                     Some(Value::Str(s)) => s.clone(),
                     _ => return Some(Value::Int(0)),
                 };
-                Value::Int(i32::from(self.w.script_run(star, planet, &n)))
+                let ran = match self.w.run_owner(self.script, &n) {
+                    0 => self.w.script_run_inner(star, planet, &n, false, true),
+                    owner => self.w.script_run_for(star, planet, &n, owner, true),
+                };
+                Value::Int(i32::from(ran))
             }
             _ => return None,
         })

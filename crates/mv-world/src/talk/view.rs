@@ -5,7 +5,7 @@
 //! станции, другой открывает свой экран, третий блок идёт уже для него — и первому мод отвечает пустым текстом. Поэтому то, что записал третий блок игрока, помнится до
 //! его следующего ответа и перед ответом возвращается. Перемены из любого другого кода (ответы, предметы, кнопки) — общее
 //! состояние мода: они уходят во все сведения и не теряются. На сутки сведения не переходят: после них разговор
-//! открывается заново.
+//! открывается заново. Страница, которая сутки пережила (непрерывные ходы, мостик), — со своими: [`World::pages_aged`].
 
 use crate::model::*;
 use crate::scripts::script_player;
@@ -19,10 +19,62 @@ use std::sync::Arc;
 pub(crate) struct TalkView {
     /// Третий блок для игрока уже шёл: сведения есть.
     seen: bool,
-    blocks: Vec<(usize, String, i32)>,
+    blocks: super::third::BlockRules,
     vars: BTreeMap<String, Vec<(String, Value)>>,
     /// Что посчитали ответы самого игрока: цена, выбранный предмет, услуга ([`TalkStep`]).
     said: Said,
+    /// Страница пережила сутки: её значения нужны только ей, новый разговор начинается без них.
+    aged: bool,
+}
+
+/// Переменные страниц скрипта, которые трогают и его сутки ([`World::pages_aged`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageVars {
+    /// Черновики: страница пишет их с чистого листа, и код суток прежнего в них не ищет — список на экране, временное
+    /// число. Заполнить список может и функция игры (`BuildListOfNewShips`), по коду записи не видно.
+    drafts: BTreeSet<String>,
+    /// Накопленное: ответы меняют его только от него самого (собранные деньги).
+    sums: BTreeSet<String>,
+}
+
+impl PageVars {
+    fn of(c: &crate::scripts::Compiled) -> Self {
+        let kinds = |blocks: Vec<&Vec<Stmt>>| {
+            let (mut drafts, mut rest) = (BTreeSet::new(), BTreeSet::new());
+            for t in blocks.into_iter().map(|b| touches(b, &c.init)) {
+                for n in t.written.iter().cloned() {
+                    if t.draft(&n, &c.counters) {
+                        drafts.insert(n);
+                    } else {
+                        rest.insert(n);
+                    }
+                }
+                drafts.extend(t.wiped.iter().cloned());
+                let whole = |n: &&String| !t.fresh.contains(*n) && !t.wiped.contains(*n);
+                rest.extend(t.mutated.iter().filter(whole).cloned());
+            }
+            (drafts, rest)
+        };
+        let (drafts, sums) = kinds(
+            (c.dialogs.iter())
+                .chain(&c.replies)
+                .chain(&c.answer_text)
+                .chain(&c.answer_choose)
+                .chain([&c.third])
+                .collect(),
+        );
+        let (_, kept) = kinds(
+            [&c.turn]
+                .into_iter()
+                .chain(&c.day)
+                .chain(&c.enter)
+                .collect(),
+        );
+        Self {
+            sums: sums.difference(&drafts).cloned().collect(),
+            drafts: drafts.difference(&kept).cloned().collect(),
+        }
+    }
 }
 
 /// Значения переменных по скрипту и имени.
@@ -44,6 +96,13 @@ pub(crate) struct TalkStep {
     written: BTreeSet<(String, String)>,
     /// Общее, которое ответ поменял: показанное другим по нему устарело ([`World::talk_outdated`]).
     changed: BTreeSet<(String, String)>,
+}
+
+/// Страницы модов на экранах игроков и общие переменные их скриптов перед сутками.
+#[derive(Default)]
+pub(crate) struct Pages {
+    who: Vec<(PlayerId, BTreeSet<String>, TalkView)>,
+    vars: BTreeMap<String, Vec<mv_script::Var>>,
 }
 
 /// Переменные, которые присваивает третий блок `third`, — и сам, и через функции скрипта из `init`; по имени.
@@ -177,9 +236,13 @@ pub(crate) struct Touches {
     always: BTreeSet<String>,
     /// Массивы, которые код меняет на месте.
     mutated: BTreeSet<String>,
+    /// Из них те, что он сперва опустошил (`ArrayClear`), не заглянув: прежнее содержимое ему не нужно.
+    wiped: BTreeSet<String>,
     read: BTreeSet<String>,
     writes_money: bool,
     takes_storage: bool,
+    /// Меняет запас товара на рынке.
+    pub trades_goods: bool,
 }
 
 impl Touches {
@@ -374,6 +437,13 @@ impl Walk<'_> {
                 self.expr(b);
             }
             Expr::Call(f, args) => {
+                if matches!(&**f, Expr::Name(n) if n == "ArrayClear")
+                    && let Some(n) = args.first().and_then(root)
+                    && !self.mine(n)
+                    && !self.seen(n)
+                {
+                    self.out.wiped.insert(n.into());
+                }
                 args.iter().for_each(|a| self.expr(a));
                 let Expr::Name(n) = &**f else {
                     return self.expr(f);
@@ -384,6 +454,8 @@ impl Walk<'_> {
                     }
                     self.out.writes_money |= n == "ShipMoney" && args.len() == 2;
                     self.out.takes_storage |= n == "GetItemFromStorage";
+                    self.out.trades_goods |= n == "PlanetSetGoods"
+                        || n == "GoodsAdd" && !matches!(args.last(), Some(Expr::Int(0)));
                     return;
                 };
                 if self.calls.contains(n) {
@@ -533,8 +605,9 @@ impl World {
         }
     }
 
-    /// Третий блок игрока скриптов кончился: запомнить, что он записал. В партии на одного помнить не для кого.
-    pub(super) fn view_save(&mut self) {
+    /// Третий блок игрока скриптов кончился: запомнить, что он записал; `guest` — шли только скрипты, которые говорят и с
+    /// гостем. В партии на одного помнить не для кого.
+    pub(super) fn view_save(&mut self, guest: bool) {
         let Some(me) = script_player(self).filter(|_| self.players.len() > 1) else {
             return;
         };
@@ -544,10 +617,17 @@ impl World {
             said: (self.talk_views.get_mut(&me))
                 .map(|v| std::mem::take(&mut v.said))
                 .unwrap_or_default(),
+            // Тот же разговор, что и до суток: новый начинается с [`World::page_over`].
+            aged: self.talk_views.get(&me).is_some_and(|v| v.aged),
             ..TalkView::default()
         };
         let mut twins = BTreeSet::new();
-        for r in &self.ai.scripts.scripts {
+        // Чужие скрипты этому игроку ничего не показали: вернуть их прежние значения с его ответом — откатить чужой сюжет.
+        // Запуск за одного игрока (`clan_story.rs`) и так показывает только ему: помнить нечего.
+        for (i, r) in self.ai.scripts.scripts.iter().enumerate() {
+            if r.owner != 0 || !self.script_heard(i, me, guest) {
+                continue;
+            }
             let entry = self.script_code.get(&r.file).map(|c| &c.entry[..]);
             let Some(entry) = entry.filter(|e| !e.is_empty()) else {
                 continue;
@@ -564,11 +644,36 @@ impl World {
         self.talk_views.insert(me, view);
     }
 
+    /// Правила `AddDialogBlock` разговора игрока корабля `me` стали такими; в партии на одного помнить не для кого.
+    pub(super) fn blocks_store(&mut self, me: ShipId) {
+        if self.players.len() > 1 {
+            let blocks = self.dialog_blocks.clone();
+            if !blocks.is_empty() || self.talk_views.contains_key(&me) {
+                self.talk_views.entry(me).or_default().blocks = blocks;
+            }
+        }
+    }
+
+    /// Правила игрока скриптов — на место: код идёт вне ответа и третьего блока (кнопка мода, событие предмета), а
+    /// `dialog_blocks` остались от того, чьё меню собрано последним.
+    pub(crate) fn blocks_load(&mut self) {
+        if self.players.len() > 1
+            && self.script_flow.third_now.is_none()
+            && let Some(me) = script_player(self)
+        {
+            let view = self.talk_views.get(&me);
+            self.dialog_blocks = view.map(|v| v.blocks.clone()).unwrap_or_default();
+        }
+    }
+
     /// Перед ответом игрока корабля `me`: скрипты снова видят его, а не того, чей третий блок шёл последним.
     pub(crate) fn view_restore(&mut self, me: ShipId) {
+        if self.players.len() > 1 {
+            let view = self.talk_views.get(&me);
+            self.dialog_blocks = view.map(|v| v.blocks.clone()).unwrap_or_default();
+        }
         if let Some(view) = self.talk_views.get(&me).filter(|v| v.seen) {
-            self.dialog_blocks.clone_from(&view.blocks);
-            for r in &mut self.ai.scripts.scripts {
+            for r in (self.ai.scripts.scripts.iter_mut()).filter(|r| r.owner == 0) {
                 for (name, value) in view.vars.get(&r.file).into_iter().flatten() {
                     if let Some(v) = r.init_vars.iter_mut().find(|v| v.name == *name) {
                         v.value.clone_from(value);
@@ -595,7 +700,7 @@ impl World {
             .scripts
             .scripts
             .iter_mut()
-            .filter(|r| r.file == *file);
+            .filter(|r| r.file == *file && r.owner == 0);
         let rec = runs.next()?;
         if runs.next().is_some() {
             return None;
@@ -603,9 +708,11 @@ impl World {
         (rec.init_vars.iter_mut().find(|v| v.name == *name)).map(|v| &mut v.value)
     }
 
-    /// Ответ игрока корабля `me` начался. В партии на одного различать некого.
+    /// Ответ игрока корабля `me` начался. В партии на одного различать некого, кроме страницы, пережившей сутки.
     pub(crate) fn step_open(&mut self, me: ShipId) {
-        if self.players.len() < 2 || self.talk_step.is_some() {
+        let alone =
+            self.players.len() < 2 && (self.talk_views.get(&me)).is_none_or(|v| v.said.is_empty());
+        if alone || self.talk_step.is_some() {
             return;
         }
         let said = (self.talk_views.get_mut(&me))
@@ -656,6 +763,13 @@ impl World {
             }
             step.written.insert(key);
         }
+        // Список страницы, пережившей сутки: правка на месте — тоже запись.
+        for n in &t.mutated {
+            let key = (file.to_string(), n.clone());
+            if step.mine.contains(&key) {
+                step.written.insert(key);
+            }
+        }
         for v in was.into_iter().filter(|v| !own.contains(&v.name.as_str())) {
             let key = (file.to_string(), v.name);
             if !step.mine.contains(&key)
@@ -676,7 +790,10 @@ impl World {
         let mut said = Said::new();
         for key in &step.mine {
             let value = if step.written.contains(key) {
-                (self.script_var(key)).map(|v| v.clone()).filter(is_plain)
+                let list = step.said.get(key).is_some_and(|v| !is_plain(v));
+                (self.script_var(key))
+                    .map(|v| v.clone())
+                    .filter(|v| is_plain(v) || list)
             } else {
                 step.said.remove(key)
             };
@@ -703,41 +820,169 @@ impl World {
         }
     }
 
-    /// Ответ `act` — сделка по общим данным мода, которые другой игрок поменял, пока этот читал показанное: список
+    /// Страницы модов на экранах игроков перед сутками и общие переменные их скриптов ([`World::pages_aged`]).
+    pub(crate) fn pages_seen(&mut self) -> Pages {
+        let mut out = Pages::default();
+        for (id, p) in &self.players {
+            let Some(t) = p.station.as_ref().filter(|t| t.planet.is_none()) else {
+                continue;
+            };
+            let mut files = BTreeSet::new();
+            for line in &t.answers {
+                let (a, b) = match &line.act {
+                    super::Act::Inject(i) => (Some(i.script), i.code.as_ref().map(|c| c.0)),
+                    super::Act::Script { script, .. } | super::Act::Reply { script, .. } => {
+                        (Some(*script), None)
+                    }
+                    _ => (None, None),
+                };
+                for r in [a, b].into_iter().flatten() {
+                    let Some(r) = self.ai.scripts.scripts.get(r) else {
+                        continue;
+                    };
+                    if self.script_code.get(&r.file).is_none_or(|c| !c.from_mod) {
+                        continue;
+                    }
+                    files.insert(r.file.clone());
+                    (out.vars.entry(r.file.clone())).or_insert_with(|| r.init_vars.clone());
+                }
+            }
+            if !files.is_empty() {
+                let view = self.talk_views.get(&p.ship).cloned().unwrap_or_default();
+                out.who.push((*id, files, view));
+            }
+        }
+        for (id, ..) in &out.who {
+            self.talk_aged.entry(*id).or_default();
+        }
+        out
+    }
+
+    /// Сутки прошли, а страница мода осталась на экране (непрерывные ходы). Сведения её игрока и черновики, которые
+    /// затёр код суток, — прежние: моды держат список страницы и временный список дня в одной переменной, и ответ «третья
+    /// строка» брал бы чужое. Настоящие данные, которые сутки поменяли, на странице устарели: сбор «Слэпстартера»
+    /// кончился, на его месте другой — и пожертвование уходило другой организации. Накопленное не в
+    /// счёт: собранные деньги растут каждые сутки, а предложение то же. Страницу за сутки показали заново —
+    /// [`World::set_talk`] запись снял.
+    pub(crate) fn pages_aged(&mut self, seen: Pages) {
+        let mut moved = Vec::new();
+        for (file, vars) in &seen.vars {
+            let Some(code) = self.script_code.get(file).cloned() else {
+                continue;
+            };
+            let own = crate::scripts::own::own_names(file);
+            let kinds = code.pages.get_or_init(|| PageVars::of(&code));
+            // `CurShip` ставит движок перед каждым кодом.
+            let ours = |v: &&mv_script::Var| v.name != "CurShip" && !own.contains(&v.name.as_str());
+            for v in vars.iter().filter(ours) {
+                let key = (file.clone(), v.name.clone());
+                if self.script_var(&key).is_some_and(|now| *now != v.value)
+                    && !(kinds.sums.contains(&v.name) && is_plain(&v.value))
+                {
+                    moved.push((key, v.value.clone(), kinds.drafts.contains(&v.name)));
+                }
+            }
+        }
+        for (id, files, mut view) in seen.who {
+            let (Some(aged), Some(ship)) = (
+                self.talk_aged.get_mut(&id),
+                self.players.get(&id).map(|p| p.ship),
+            ) else {
+                continue;
+            };
+            for (key, was, draft) in moved.iter().filter(|m| files.contains(&m.0.0)) {
+                if *draft {
+                    view.said.entry(key.clone()).or_insert_with(|| was.clone());
+                } else {
+                    view.said.remove(key);
+                    aged.insert(key.clone());
+                }
+            }
+            view.aged = true;
+            self.talk_views.entry(ship).or_insert(view);
+        }
+    }
+
+    /// Разговор начинается заново: значения страницы, пережившей сутки, ему не нужны.
+    pub(crate) fn page_over(&mut self, me: ShipId) {
+        if let Some(v) = self.talk_views.get_mut(&me).filter(|v| v.aged) {
+            v.aged = false;
+            v.said.clear();
+        }
+    }
+
+    /// Страница устарела, вместо неё будет новая: значения прежней — долой, общее — на место.
+    pub(super) fn step_drop(&mut self) {
+        let Some(mut step) = self.talk_step.take() else {
+            return;
+        };
+        for (key, value) in std::mem::take(&mut step.shared) {
+            if let Some(v) = self.script_var(&key) {
+                *v = value;
+            }
+        }
+        step.said.clear();
+        step.mine.clear();
+        self.talk_step = Some(step);
+    }
+
+    /// Ответ `act` — сделка по общим данным мода, которые поменялись (`dirty`), пока игрок читал показанное: список
     /// хранилища `ExpRC` сдвинулся, и выдавался соседний микромодуль.
-    pub(super) fn talk_outdated(&self, player: PlayerId, act: &super::Act) -> bool {
+    pub(super) fn talk_outdated(
+        &self,
+        dirty: Option<&BTreeSet<(String, String)>>,
+        act: &super::Act,
+    ) -> bool {
         use super::Act;
-        let Some(dirty) = self.talk_dirty.get(&player).filter(|d| !d.is_empty()) else {
+        let Some(dirty) = dirty.filter(|d| !d.is_empty()) else {
             return false;
         };
-        let script = match act {
-            Act::Inject(i) => i.script,
-            Act::Script { script, .. } => *script,
-            _ => return false,
+        let mut deal = false;
+        let mut stale = false;
+        let mut check = |script: usize, injected: Option<&[mv_script::lang::Stmt]>| {
+            let Some(r) = self.ai.scripts.scripts.get(script) else {
+                return;
+            };
+            let Some(c) = self.script_code.get(&r.file) else {
+                return;
+            };
+            let code = injected.or_else(|| match act {
+                Act::Inject(i) => i.dialog.and_then(|d| c.dialogs.get(d)).map(Vec::as_slice),
+                Act::Script { answer, .. } => {
+                    c.answer_choose.get(*answer as usize).map(Vec::as_slice)
+                }
+                _ => None,
+            });
+            let Some(code) = code else { return };
+            let t = touches(code, &c.init);
+            deal |= t.writes_money
+                || t.takes_storage
+                || t.trades_goods
+                || t.shared(&c.counters).next().is_some();
+            stale |= t.read.iter().any(|n| {
+                let key = (r.file.clone(), n.clone());
+                !t.draft(n, &c.counters)
+                    && dirty.contains(&key)
+                    && !self
+                        .talk_step
+                        .as_ref()
+                        .is_some_and(|s| s.said.contains_key(&key))
+            });
         };
-        let Some(r) = self.ai.scripts.scripts.get(script) else {
-            return false;
-        };
-        let Some(c) = self.script_code.get(&r.file) else {
-            return false;
-        };
-        let code = match act {
-            Act::Inject(i) => i.dialog.and_then(|d| c.dialogs.get(d)),
-            Act::Script { answer, .. } => c.answer_choose.get(*answer as usize),
-            _ => None,
-        };
-        let Some(code) = code else {
-            return false;
-        };
-        let t = touches(code, &c.init);
-        let deal = t.writes_money || t.takes_storage || t.shared(&c.counters).next().is_some();
-        let mine = |key: &(String, String)| {
-            (self.talk_step.as_ref()).is_some_and(|s| s.said.contains_key(key))
-        };
-        deal && t.read.iter().any(|n| {
-            let key = (r.file.clone(), n.clone());
-            !t.draft(n, &c.counters) && dirty.contains(&key) && !mine(&key)
-        })
+        match act {
+            Act::Inject(i) => {
+                // Вставка может прочитать цену в одном скрипте и оплатить её в другом.
+                if let Some((caller, code)) = &i.code
+                    && let Ok(block) = mv_script::lang::compile(code)
+                {
+                    check(*caller, Some(&block));
+                }
+                check(i.script, None);
+            }
+            Act::Script { script, .. } => check(*script, None),
+            _ => {}
+        }
+        deal && stale
     }
 
     /// Код скрипта `file` не из третьего блока поменял `was` на `now` — перемена общая.

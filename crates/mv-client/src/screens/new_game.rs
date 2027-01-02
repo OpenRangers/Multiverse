@@ -164,6 +164,8 @@ pub struct NewGame {
     /// (с какого мс); строка партии для подсказки.
     probe: Option<(String, String, crate::net::Net)>,
     probe_want: Option<((String, String), u64)>,
+    /// При явном отказе хоста не повторяем запрос до смены полей.
+    probe_refused: Option<(String, String)>,
     lobby: String,
 }
 
@@ -299,6 +301,14 @@ fn file_path() -> Option<std::path::PathBuf> {
 
 impl NewGame {
     pub fn open(form: &mut Form, res: &mut Res, seed: u64) -> Self {
+        let text = file_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|d| d.iter().map(|&b| encoding_cp1251(b)).collect::<String>())
+            .unwrap_or_default();
+        Self::from_text(form, res, seed, &text)
+    }
+
+    fn from_text(form: &mut Form, res: &mut Res, seed: u64, text: &str) -> Self {
         let faces = face_counts(res);
         let names = (0..5)
             .map(|r| {
@@ -318,10 +328,6 @@ impl NewGame {
             })
             .collect();
         // Файл: «ключ=значение» построчно, блок `CustomRules ^{ … }` — как есть.
-        let text = file_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|d| d.iter().map(|&b| encoding_cp1251(b)).collect::<String>())
-            .unwrap_or_default();
         let file: Vec<(String, String)> = text
             .lines()
             .filter(|l| !l.starts_with('\t') && !l.trim().is_empty() && l.trim() != "}")
@@ -406,7 +412,7 @@ impl NewGame {
             ctrl: false,
             preset_click: None,
             iron: get("IronWill").is_some_and(|v| v.eq_ignore_ascii_case("true")),
-            custom: get("UseCustomRules").is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            custom: build::yes(get("UseCustomRules")),
             panel_y: PANEL_UP,
             open: false,
             last_tick: None,
@@ -420,6 +426,7 @@ impl NewGame {
             addr_focus: false,
             probe: None,
             probe_want: None,
+            probe_refused: None,
             lobby: String::new(),
         };
         if !g.name_edited {
@@ -781,20 +788,34 @@ impl NewGame {
     /// [`crate::net::start_probe`] к хосту — у хоста «Входят: имя», ход ждёт; смена адреса или имени — новое подключение
     /// через 0,7 с покоя. Сообщения партии — в строку подсказки.
     fn probe_tick(&mut self, now: u64) {
+        if !cfg!(test) {
+            self.probe_with(now, crate::net::start_probe);
+        }
+    }
+
+    fn probe_with(&mut self, now: u64, start: impl FnOnce(String, String) -> crate::net::Net) {
+        use std::sync::mpsc::TryRecvError;
+
         let Some(addr) = self.join.as_ref().map(|a| a.trim().to_string()) else {
             return;
         };
         let name = self.name.trim().to_string();
         let key = (addr, name);
-        let ok = !key.0.is_empty() && self.valid_name() && !cfg!(test);
+        if self.probe_refused.as_ref() == Some(&key) {
+            return;
+        }
+        self.probe_refused = None;
         let current = self
             .probe
             .as_ref()
             .is_some_and(|(a, n, _)| (a, n) == (&key.0, &key.1));
-        if !ok {
+        if !current {
             self.probe = None;
-            self.probe_want = None;
-        } else if !current {
+            if key.0.is_empty() || !self.valid_name() {
+                self.probe_want = None;
+                self.lobby.clear();
+                return;
+            }
             match &self.probe_want {
                 Some((k, t)) if *k == key => {
                     if now.saturating_sub(*t) >= 700 {
@@ -805,18 +826,29 @@ impl NewGame {
                             key.0,
                             ADDR_LABEL.trim_end_matches([':', ' '])
                         );
-                        let net = crate::net::start_probe(key.0.clone(), key.1.clone());
-                        self.probe = Some((key.0, key.1, net));
+                        let net = start(key.0.clone(), key.1.clone());
+                        self.probe = Some((key.0.clone(), key.1.clone(), net));
                     }
                 }
-                _ => self.probe_want = Some((key, now)),
+                _ => {
+                    self.lobby.clear();
+                    self.probe_want = Some((key, now));
+                    return;
+                }
             }
         }
         let Some((addr, _, net)) = self.probe.as_ref() else {
             return;
         };
         let addr = addr.clone();
-        while let Ok(ev) = net.rx.try_recv() {
+        loop {
+            let ev = match net.rx.try_recv() {
+                Ok(ev) => ev,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    crate::net::NetEvent::Lost("Связь с хостом потеряна.".into())
+                }
+            };
             match ev {
                 crate::net::NetEvent::Msg(m, _) => {
                     if let mv_proto::ServerMsg::Waiting {
@@ -831,8 +863,15 @@ impl NewGame {
                         self.lobby = lobby_line(day, &players, &joining, &free, &self.name);
                     } else if let mv_proto::ServerMsg::Error(e) = *m {
                         self.lobby = format!("Хост {addr}: {e}");
+                        self.probe = None;
+                        self.probe_refused = Some(key);
+                        return;
                     } else if let mv_proto::ServerMsg::PasswordNeeded { wrong } = *m {
                         self.lobby = format!("Хост {addr}: {}", crate::net::password_text(wrong));
+                        // Редактор входа не запрашивает пароль повторно.
+                        self.probe = None;
+                        self.probe_refused = Some(key);
+                        return;
                     }
                 }
                 // Хост не отвечает — и где вписать адрес.
@@ -840,7 +879,10 @@ impl NewGame {
                     self.lobby = format!(
                         "{e} Адрес хоста — строка «Хост» слева: щёлкните её и впишите IP:27215 (Tab — имя или \
                          адрес)."
-                    )
+                    );
+                    self.probe = None;
+                    self.probe_want = Some((key, now));
+                    return;
                 }
             }
         }
@@ -994,6 +1036,7 @@ impl NewGame {
         match code {
             "Enter" | "NumpadEnter" if !mods => return self.press(form, res, "Ok"),
             "Escape" if !mods => return self.press(form, res, "Cancel"),
+            _ if self.rules.shown => return None,
             // `Ctrl+Shift+→` / `←` — все восемь уровней +1 / −1. У входящего сложность — дело хоста.
             "ArrowRight" | "ArrowLeft" if self.ctrl_shift && self.join.is_none() => {
                 let up = code == "ArrowRight";
@@ -1078,7 +1121,9 @@ impl NewGame {
 
     /// Записать `newgame.txt`: известные ключи — на свои места, новые — в конец; блок `CustomRules` не трогается.
     fn save(&self) {
-        let Some(path) = file_path() else { return };
+        let Some(path) = file_path().filter(|_| !cfg!(test)) else {
+            return;
+        };
         let old = std::fs::read(&path).unwrap_or_default();
         let text: String = old.iter().map(|&b| encoding_cp1251(b)).collect();
         let name = if self.name_edited {

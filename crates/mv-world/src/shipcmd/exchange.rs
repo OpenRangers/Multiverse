@@ -43,8 +43,10 @@ pub struct Offer {
 }
 
 /// Запрос (`open` — нет) или идущий обмен двух игроков; первый — кто предложил.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Exchange {
+    /// Условия последней редакции, включая свойства предметов под теми же номерами.
+    shown: [Vec<LotView>; 2],
     pub who: [PlayerId; 2],
     pub offers: [Offer; 2],
     pub open: bool,
@@ -53,7 +55,7 @@ pub struct Exchange {
 }
 
 /// Строка предложения для окна: предмет (стопка — с предложенным числом) или товар, вес и цена.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LotView {
     pub lot: Lot,
     pub item: Option<GearItem>,
@@ -393,6 +395,7 @@ impl World {
                     return Some(self.peer_menu(player, k, text, false));
                 }
                 self.exchanges.push(Exchange {
+                    shown: Default::default(),
                     who: [player, other],
                     offers: Default::default(),
                     open: false,
@@ -593,8 +596,10 @@ impl World {
     }
 
     fn exchange_changed(&mut self, i: usize) {
+        let shown = [self.offer_lots(i, 0), self.offer_lots(i, 1)];
         let e = &mut self.exchanges[i];
-        e.rev += 1;
+        e.shown = shown;
+        e.rev = e.rev.wrapping_add(1);
         e.offers.iter_mut().for_each(|o| o.ok = false);
         self.exchange_told(i);
     }
@@ -617,7 +622,9 @@ impl World {
             let purse = self.ships.get(&sid).map_or(0, |s| s.ai.money);
             o.money = o.money.min(if self.private_treasury { purse } else { 0 });
         }
-        if e.offers != self.exchanges[i].offers {
+        if e.offers != self.exchanges[i].offers
+            || e.shown != [self.offer_lots(i, 0), self.offer_lots(i, 1)]
+        {
             self.exchanges[i] = e;
             self.exchange_changed(i);
         }
@@ -641,7 +648,8 @@ impl World {
                 let mut it = (s.gear.equipment.iter().chain(&s.gear.artifacts))
                     .find(|i| i.id == id)?
                     .clone();
-                if is_stack(it.kind) {
+                // Вся стопка переходит той же записью, со своим именем ([`World::exchange_take`]).
+                if is_stack(it.kind) && i64::from(count) < i64::from(it.stack_n()) {
                     let unit = self.unit_size(&it);
                     it = crate::countables::split(&mut it, count as i32, unit, id);
                 }
@@ -702,7 +710,8 @@ impl World {
         let ships = e.who.map(|p| self.players.get(&p).map_or(0, |p| p.ship));
         let mut gave = [String::new(), String::new()];
         let mut items: [Vec<GearItem>; 2] = Default::default();
-        let mut goods: [Vec<(usize, u32, i32, u32)>; 2] = Default::default();
+        // Учёт покупок («куплено» и сумма) остаётся у купившего, как при сдаче на склад: по нему считается торговый опыт.
+        let mut goods: [Vec<(usize, u32, i32)>; 2] = Default::default();
         for k in 0..2 {
             let mut words = Vec::new();
             for (lot, n) in &e.offers[k].lots {
@@ -715,12 +724,10 @@ impl World {
                         let c = &mut s.ai.cargo[g];
                         let n = (*n).min(c.count);
                         let cost = part(c.cost.into(), n, c.count) as i32;
-                        let paid = part(c.paid.into(), n, c.count) as u32;
                         c.count -= n;
                         c.cost = c.cost.wrapping_sub(cost);
-                        c.paid = c.paid.saturating_sub(paid);
                         s.gear.cargo = s.gear.cargo.saturating_sub(n);
-                        goods[k].push((g, n, cost, paid));
+                        goods[k].push((g, n, cost));
                         let name = self.lines_opt(&format!("Items.Goods.Name.{}", g + 1));
                         words.push(format!("{} — {n} ед.", name.unwrap_or_default()));
                     }
@@ -754,11 +761,10 @@ impl World {
                 s.ai.money = s.ai.money.saturating_sub(out).saturating_add(back);
             }
             if let Some(s) = self.ships.get_mut(&to) {
-                for (g, n, cost, paid) in &goods[k] {
+                for (g, n, cost) in &goods[k] {
                     let c = &mut s.ai.cargo[*g];
                     c.count = c.count.saturating_add(*n);
                     c.cost = c.cost.wrapping_add(*cost);
-                    c.paid = c.paid.saturating_add(*paid);
                     s.gear.cargo = s.gear.cargo.saturating_add(*n);
                 }
             }

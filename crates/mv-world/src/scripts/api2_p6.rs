@@ -244,9 +244,9 @@ impl Host<'_> {
                     return Some(Err("Error.Script WeaponAmmunition".into()));
                 }
                 let max = name == "WeaponMaxAmmunition";
-                let Some(it) = a
-                    .first()
-                    .and_then(|v| Self::obj(v, REF_ITEM))
+                // Ссылка на предмет или на запись предмета скрипта.
+                let Some(it) = self
+                    .item_ref(a.first())
                     .and_then(|id| self.item_mut(id))
                     .filter(|i| crate::shipcmd::is_weapon(i.kind))
                 else {

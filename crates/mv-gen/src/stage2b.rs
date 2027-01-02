@@ -61,7 +61,11 @@ impl Party {
 pub fn careers(g: &mut ShipRng, character: u8) -> [i32; 3] {
     careers_with(&Default::default(), g, character)
 }
-fn careers_with(cfg: &mv_world::balance::Generation, g: &mut ShipRng, character: u8) -> [i32; 3] {
+pub fn careers_with(
+    cfg: &mv_world::balance::Generation,
+    g: &mut ShipRng,
+    character: u8,
+) -> [i32; 3] {
     match character {
         1 | 2 => {
             let (lo, hi, d) = if character == 1 {

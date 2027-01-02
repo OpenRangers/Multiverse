@@ -2,7 +2,6 @@ use super::tutorial::REF_PLACE;
 use super::{Host, REF_ITEM, REF_MASK, REF_PLANET, REF_SHIP, REF_STAR, script_player};
 use crate::ai::view::LABEL_RANGER;
 use crate::model::*;
-use crate::shipcmd::store_cell::Rec;
 use mv_script::Value;
 use mv_script::lang::{FuncDef, Stmt};
 use mv_script::run::Ctx;
@@ -150,6 +149,10 @@ impl Host<'_> {
                 {
                     it.installed = false;
                     it.target = (0, 0);
+                    self.w.packed_master(&it, 0);
+                    if let Some(sat) = &mut it.satellite {
+                        sat.planet = 0;
+                    }
                     self.w.ai.vault.push((n, it));
                 }
                 Ok(Value::Empty)
@@ -169,14 +172,9 @@ impl Host<'_> {
             }
             "FindItemInStorage" => {
                 let id = a.first().and_then(|v| Self::obj(v, REF_ITEM));
-                let list = self.storages_all();
-                let of = |r: &Rec| match *r {
-                    Rec::Item(i) => self.w.stored_items[i].item.id,
-                    Rec::Goods(i) => self.w.storage[i].id,
-                };
-                let at =
-                    (id.filter(|&id| id != 0)).and_then(|id| list.iter().position(|r| of(r) == id));
-                Ok(Value::Int(at.map_or(-1, |p| p as i32)))
+                Ok(Value::Int(
+                    id.and_then(|id| self.find_storage_ref(id)).unwrap_or(-1),
+                ))
             }
             "CustomArtData" => {
                 let n = a.get(1).map_or(0, Value::as_i64);
@@ -313,8 +311,12 @@ impl Host<'_> {
                 let [id] = a else {
                     return Some(Err(format!("Error.Script {name}: ровно 1 аргумент")));
                 };
+                // Предмет вне всех списков — у скрипта или в руке игрока на открытом экране — не находится; прочие функции по ссылке на него работают.
                 let id = id.as_i64() as u32;
+                let hand = mv_core::ml::ShipHand::Item(id);
                 let found = id != 0
+                    && !self.w.ai.script_items.contains_key(&id)
+                    && (self.w.ui_hand.as_ref()).is_none_or(|h| h.hand != hand)
                     && (self.w.ai.space_gear.contains_key(&id)
                         || self.w.ai.vault.iter().any(|(_, i)| i.id == id)
                         || self.item_mut(id).is_some());
@@ -323,15 +325,16 @@ impl Host<'_> {
             "CreatePlanet" => self.create_planet(a),
             "PlanetOrbitRadius" => {
                 let id = a.first().and_then(|v| Self::obj(v, REF_PLANET));
-                if let Some(id) = id.filter(|_| a.len() > 1) {
+                let radius = a.get(1).and_then(super::finite_number);
+                if let Some(id) = id.filter(|_| radius.is_some()) {
                     self.w.keep_diameter_of(id);
                 }
                 let Some(p) = id.and_then(|id| self.w.planets.get_mut(&id)) else {
                     return Some(Ok(Value::Int(0)));
                 };
                 let old = p.orbit_r.round_ties_even() as i32;
-                if let Some(v) = a.get(1) {
-                    p.orbit_r = v.as_f64();
+                if let Some(v) = radius {
+                    p.orbit_r = v;
                 }
                 Ok(Value::Int(old))
             }
@@ -432,7 +435,8 @@ impl Host<'_> {
                 };
                 let old = s.ai.health.immunity;
                 if let Some(v) = a.first() {
-                    s.ai.health.immunity = v.as_i64().clamp(0, 255) as u8;
+                    // Младший байт, без зажима: −1 — 255.
+                    s.ai.health.immunity = v.as_i64() as u8;
                 }
                 Ok(Value::Int(i32::from(old)))
             }
@@ -513,7 +517,10 @@ impl Host<'_> {
                 };
                 let k = text(Some(k));
                 if let Some(s) = script_player(self.w).and_then(|id| self.w.ships.get_mut(&id)) {
-                    s.ai.messages.retain(|m| m.key != k);
+                    // Одно, первое; с пустым ключом — первое без ключа.
+                    if let Some(i) = s.ai.messages.iter().position(|m| m.key == k) {
+                        s.ai.messages.remove(i);
+                    }
                 }
                 Ok(Value::Empty)
             }
@@ -545,16 +552,29 @@ impl Host<'_> {
             return Some(it);
         }
         if let Some(i) = self.w.stored_items.iter().position(|s| s.item.id == id) {
-            return Some(self.w.stored_items.remove(i).item);
+            let row = self.w.stored_items.remove(i);
+            self.w.rebuild_storage(row.ship);
+            return Some(row.item);
         }
         if let Some(i) = (self.w.storage.iter()).position(|g| g.id == id && g.id != 0) {
             self.w.ai.stored_goods_items.remove(&id);
-            return Some(self.w.storage.remove(i).item());
+            let row = self.w.storage.remove(i);
+            self.w.rebuild_storage(row.ship);
+            return Some(row.item());
         }
         if let Some(it) = self.w.ai.space_gear.remove(&id) {
-            for st in self.w.stars.values_mut() {
+            let mut at = Vec::new();
+            for (z, st) in self.w.stars.iter_mut() {
+                if st.items.iter().any(|x| x.id == id) {
+                    at.push(*z);
+                }
                 st.items.retain(|x| x.id != id);
                 st.ai.items.retain(|x| x.id != id);
+            }
+            self.w.stop_flight(id);
+            // Посреди суток звезды бой его больше не видит.
+            for z in at {
+                self.w.detach_battle_item(z, id);
             }
             return Some(it);
         }
@@ -584,10 +604,10 @@ impl Host<'_> {
     ///
     /// - **Не игрок** — выброс, как выпадение в бою: точка — пары `I[0, 360]`, `I[100, 200]`
     ///   генератора корабля (до 17, близость к предметам звезды), событие 33 выброса, номер — в «недавно выброшенные»;
-    ///   цена — `Round(средняя цена груза · n)`. Отменённый событием выброс не летит и не привязывается к записи. Предмет долетает сразу (как сброс при
-    ///   перегрузе вне решения ИИ, [`World::overload_out`]).
-    /// - **Игрок** — звук `Sound.Drop`; товар сразу в космосе звезды в 100 от корабля, угол `I[0, 360]` своего
-    ///   генератора с зерном `товар · (день · зерно звезды)`; цена — средняя цена товара галактики · `n`.
+    ///   цена — `Round(средняя цена груза · n)`. Отменённый событием выброс не летит и не привязывается к записи. Предмет летит шаги суток звезды — идущих
+    ///   или следующих ([`World::let_fly`]).
+    /// - **Игрок** — звук `Sound.Drop`; товар сразу в космосе звезды в 100 от корабля, угол `Si[0, 360]` от
+    ///   `товар · (день · зерно звезды)` — остаток от деления, без генератора; цена — средняя цена товара галактики · `n`.
     ///
     /// Затем из трюма списывается `n` единиц у обоих; корабль не игрока пересчитывается.
     fn goods_drop(&mut self, a: &[Value]) -> Res {
@@ -629,7 +649,8 @@ impl Host<'_> {
             let seed = self.w.stars.get(&star).map_or(0, |st| {
                 (g as u32).wrapping_mul(day.wrapping_mul(st.seed as u32))
             });
-            let ang = f64::from(crate::ai::rng::ShipRng(seed).int(0, 360)).to_radians();
+            // Остаток от деления, без генератора.
+            let ang = f64::from(crate::news::si(0, 360, seed)).to_radians();
             (item.x, item.y) = (x + ang.sin() * 100.0, y - ang.cos() * 100.0);
             self.w.set_talk_sound(sid, "Sound.Drop");
             true
@@ -650,7 +671,9 @@ impl Host<'_> {
             }
             flies
         };
-        if landed && let Some(st) = self.w.stars.get_mut(&star) {
+        if landed && !player {
+            self.w.let_fly(star, item.clone(), (x, y));
+        } else if landed && let Some(st) = self.w.stars.get_mut(&star) {
             st.ai.items.push(item.clone());
             st.items.push(crate::look::SpaceItem {
                 id,

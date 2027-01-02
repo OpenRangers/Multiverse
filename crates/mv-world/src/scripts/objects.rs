@@ -63,7 +63,8 @@ impl Host<'_> {
                     .and_then(|star| {
                         let st = self.w.stars.get(&star)?;
                         let id = if what.as_i64() > 65536 {
-                            self.item_ref(Some(what))?
+                            // Запись предмета скрипта в списке звезды не находится.
+                            Self::obj(what, REF_ITEM)?
                         } else {
                             st.items.get(usize::try_from(what.as_i64()).ok()?)?.id
                         };

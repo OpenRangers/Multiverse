@@ -104,13 +104,45 @@ impl Host<'_> {
         })
     }
 
-    fn player_film(&self) -> Option<(u32, u16)> {
+    /// Звезда игрока сейчас пишет плёнку суток: она и кадр. Код дня идёт после неё — `None`; после
+    /// последнего шага — следующий кадр.
+    pub(super) fn player_film(&self) -> Option<(u32, u16)> {
         let (star, frame) = self.w.film_step?;
+        if frame == mv_film::TAIL_START || self.w.filming == Some((star, false)) {
+            return None;
+        }
+        let frame = if frame == mv_film::FRAMES - 1 {
+            mv_film::FRAMES
+        } else {
+            frame
+        };
         self.w
             .ships
             .get(&script_player(self.w)?)
             .filter(|s| s.star == star)
             .map(|_| (star, frame))
+    }
+
+    /// Объект звука плёнки — номер и точка: только стоящий на сцене звезды `star`. У ноля, севшего или ушедшего корабля и
+    /// предмета не в космосе объекта плёнки нет — звук молчит.
+    fn staged(&self, v: &Value, star: u32) -> Option<(u32, f32, f32)> {
+        let Dword(raw) = v else { return None };
+        let at = self.effect_point(v)?;
+        let st = self.w.stars.get(&star)?;
+        let here = match raw & REF_MASK {
+            REF_SHIP => {
+                (self.w.ships.get(&at.0))
+                    .is_some_and(|s| s.star == star && crate::targets::in_space(s))
+                    && !self.w.off_stage(star, at.0)
+            }
+            REF_PLANET => st.planets.contains(&at.0),
+            REF_STAR => at.0 == star,
+            REF_ASTEROID => st.asteroids.iter().any(|x| x.id == at.0),
+            REF_MISSILE => st.missiles.iter().any(|x| x.id == at.0),
+            REF_ITEM | super::tutorial::REF_SITEM => st.items.iter().any(|x| x.id == at.0),
+            _ => true,
+        };
+        here.then_some(at)
     }
 
     fn mod_call(&mut self, name: &str, a: &[Value]) -> Result<Value, String> {
@@ -263,8 +295,10 @@ impl Host<'_> {
                     "PlanetGov" => byte(&mut p.econ.government, next),
                     _ => {
                         let old = p.econ.invention_points;
-                        if let Some(v) = next {
-                            p.econ.invention_points = v.as_f64() as f32;
+                        if let Some(v) = next
+                            && let Some(n) = super::finite_single(v)
+                        {
+                            p.econ.invention_points = n;
                         }
                         Float(old.into())
                     }
@@ -514,14 +548,15 @@ impl Host<'_> {
                             && i64::from(it.installed) == Self::arg_i(a, 2)
                     }
                 };
-                let it = s
-                    .gear
-                    .equipment
-                    .iter()
-                    .chain(&s.gear.artifacts)
-                    .find(find)
-                    .ok_or_else(err)?;
-                let id = it.id;
+                let own = s.gear.equipment.iter().chain(&s.gear.artifacts).find(find);
+                let own = own.map(|it| it.id);
+                let (player, held) = (self.w.is_player_ship(s) || s.human, s.ai.no_drop);
+                // Предмета по ссылке у корабля нет: корабль игрока выкладывает и его.
+                let id = own.or(by_id).filter(|i| *i != 0).ok_or_else(err)?;
+                let hull = match self.item_mut(id) {
+                    Some(it) => it.kind == crate::speed::HULL,
+                    None => return Err(err()),
+                };
                 // Привязка — до выброса и при любом его исходе: прежний предмет записи и прежняя запись предмета
                 // отвязываются.
                 let binding = self.script_item_id(a.get(if by_id.is_some() { 2 } else { 3 }));
@@ -535,14 +570,29 @@ impl Host<'_> {
                         r.id = id;
                     }
                 }
-                self.w.script_drop(sid, id);
+                if own.is_some() {
+                    self.w.script_drop(sid, id);
+                } else if player {
+                    let item = self.take_anywhere(id).ok_or_else(err)?;
+                    self.w.script_drop_foreign(sid, item);
+                } else {
+                    // Запрет выброса предмета к этому времени уже снят.
+                    if let Some(it) = self.item_mut(id) {
+                        it.no_drop = false;
+                    }
+                    if !(held || hull) {
+                        return Err(err());
+                    }
+                }
                 Empty
             }
             "FilmSound" => {
                 let Str(key) = first else { return Err(bad()) };
-                if let Some((star, frame)) = self.player_film() {
-                    let obj = self.effect_point(&a[1]);
-                    let (id, x, y) = obj.unwrap_or_default();
+                // До шагов суток (`OnStep` 0) объектов в плёнке ещё нет — звука тоже.
+                let film = (self.player_film()).filter(|f| f.1 > 0 || self.w.fire_frame.is_some());
+                if let Some((star, frame)) = film
+                    && let Some((id, x, y)) = self.staged(&a[1], star)
+                {
                     self.w.film_fx.push((
                         star,
                         mv_film::ScriptFx {

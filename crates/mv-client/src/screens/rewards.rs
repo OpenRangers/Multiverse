@@ -314,29 +314,31 @@ impl RewardsWin {
         (self.form.find("PTable")).is_some_and(|id| self.form.nodes[id].rect.has(x, y))
     }
 
-    /// Клетка под точкой экрана: подставка или значок (прямоугольники) — номер клетки в списке.
-    fn cell_at(&self, x: i32, y: i32) -> Option<usize> {
-        let p = self
-            .form
-            .find("PTable")
-            .map(|id| self.form.nodes[id].rect)?;
-        if !p.has(x, y) {
-            return None;
-        }
-        let (dx, dy) = (x - p.x, y - p.y);
-        let (pw, ph) = self.platform;
-        self.shown().find(|&i| {
-            let (ax, ay) = self.anchor(i);
-            let on_platform = (dx - ax).abs() <= pw / 2 && (dy - ay).abs() <= ph / 2;
-            let on_icon =
-                self.list.get(i).is_some() && (dx - ax).abs() <= 24 && dy <= ay && dy >= ay - 60;
-            on_platform || on_icon
+    /// Награда, на значке 43×43 которой стоит точка экрана: `x` ±21, `y` −43…−1 от центра подставки. Место взятой
+    /// ловит мышь так же.
+    fn icon_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.reward_by(x, y, &|dx, dy| {
+            (-21..=21).contains(&dx) && (-43..=-1).contains(&dy)
         })
     }
 
-    /// Награда под точкой экрана: пустая подставка на мышь не отвечает.
+    /// Награда под точкой экрана: на подставке или на значке; пустая подставка на мышь не отвечает.
     fn reward_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.cell_at(x, y).filter(|&i| i < self.list.len())
+        let (pw, ph) = self.platform;
+        self.icon_at(x, y)
+            .or_else(|| self.reward_by(x, y, &|dx, dy| dx.abs() <= pw / 2 && dy.abs() <= ph / 2))
+    }
+
+    /// Награда видимой части сетки, у которой точка экрана от центра подставки подходит под `on`.
+    fn reward_by(&self, x: i32, y: i32, on: &dyn Fn(i32, i32) -> bool) -> Option<usize> {
+        let p = (self.form.find("PTable")).map(|id| self.form.nodes[id].rect)?;
+        if !p.has(x, y) {
+            return None;
+        }
+        self.shown().find(|&i| {
+            let (ax, ay) = self.anchor(i);
+            i < self.list.len() && on(x - p.x - ax, y - p.y - ay)
+        })
     }
 
     /// Наведение: на пустой подставке и между подставками остаётся последняя награда, всё гаснет за сеткой.
@@ -349,7 +351,8 @@ impl RewardsWin {
         }
     }
 
-    /// Нажатие: часть полосы прокрутки — шаг или страница сразу (дальше — повтор и таскание, [`Self::tick`]).
+    /// Нажатие: часть полосы прокрутки — шаг или страница сразу (дальше — повтор и таскание, [`Self::tick`]); значок
+    /// своей награды — взять, обменять, положить обратно.
     pub fn mouse_down(&mut self, res: &mut Res) -> Option<Out> {
         if let Some(d) = self
             .sb
@@ -364,9 +367,30 @@ impl RewardsWin {
         for n in self.form.press_clicks() {
             out = self.step(&n).or(out);
         }
-        if out.is_some() {
-            self.fill(res);
+        if out.is_none() && self.form.hover.is_none() {
+            out = self.icon_press();
         }
+        self.fill(res);
+        out
+    }
+
+    /// Нажатие на значок награды своего корабля: пустой рукой — взять; с взятой — обмен с этой, а на её же месте —
+    /// положить обратно, порядок прежний. Мимо значков — ничего, взятая остаётся на курсоре.
+    fn icon_press(&mut self) -> Option<Out> {
+        let (x, y) = self.form.mouse;
+        let i = self.icon_at(x, y).filter(|_| self.own)?;
+        let (sound, out) = match self.held.take() {
+            None => {
+                self.held = Some(i);
+                ("Sound.SlotGet", None)
+            }
+            Some(h) if h == i => ("Sound.SlotPut", None),
+            Some(h) => {
+                self.list.swap(h, i);
+                ("Sound.SlotPut", Some(Out::Swap(h as u32, i as u32)))
+            }
+        };
+        self.form.events.push(Event::Sound(sound.into()));
         out
     }
 
@@ -393,7 +417,7 @@ impl RewardsWin {
         super::textscroll::look(&mut self.form, SB, &self.sb);
     }
 
-    /// Отпускание: кнопки (`Add`, `Sub`, `ButExit`) и щелчок по сетке (взять, обменять, положить).
+    /// Отпускание: кнопки.
     pub fn mouse_up(&mut self, res: &mut Res) -> Option<Out> {
         if self.sb.up() {
             return None;
@@ -401,40 +425,12 @@ impl RewardsWin {
         self.form.mouse_up();
         let ev = std::mem::take(&mut self.form.events);
         let mut out = None;
-        let mut button = (self.form.hover).is_some_and(|b| self.form.acts_on_press(b));
         for e in ev {
             match e {
-                Event::Click(n) => {
-                    if n == "ButExit" {
-                        button = true;
-                        out = Some(Out::Close);
-                    }
-                }
+                Event::Click(n) if n == "ButExit" => out = Some(Out::Close),
+                Event::Click(_) => {}
                 s @ Event::Sound(_) => self.form.events.push(s),
             }
-        }
-        if button {
-            self.fill(res);
-            return out;
-        }
-        let (x, y) = self.form.mouse;
-        let cell = self.reward_at(x, y);
-        if !self.own {
-            return None;
-        }
-        match (self.held, cell) {
-            (None, Some(i)) => {
-                self.held = Some(i);
-                self.form.events.push(Event::Sound("Sound.SlotGet".into()));
-            }
-            (Some(h), Some(i)) if h != i => {
-                self.list.swap(h, i);
-                self.held = None;
-                self.form.events.push(Event::Sound("Sound.SlotPut".into()));
-                out = Some(Out::Swap(h as u32, i as u32));
-            }
-            (Some(_), _) => self.held = None,
-            (None, None) => {}
         }
         self.fill(res);
         out
@@ -473,6 +469,6 @@ impl RewardsWin {
             return self.list.get(h).map(|&r| icon_key(r));
         }
         let (x, y) = self.form.mouse;
-        (self.own && self.reward_at(x, y).is_some()).then(|| "Take".to_string())
+        (self.own && self.icon_at(x, y).is_some()).then(|| "Take".to_string())
     }
 }

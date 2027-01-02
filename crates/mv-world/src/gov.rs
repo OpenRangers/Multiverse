@@ -576,7 +576,13 @@ impl World {
         if up > 0 {
             self.player_relation_add(planet, sid, up);
         }
-        if pirate && let Some(m) = self.main_pirate_planet() {
+        if pirate {
+            self.reward_pirate_relations(sid);
+        }
+    }
+
+    pub(crate) fn reward_pirate_relations(&mut self, sid: ShipId) {
+        if let Some(m) = self.main_pirate_planet() {
             let on_m = self.ships.get(&sid).is_some_and(|s| s.planet == Some(m));
             for (from, to) in [
                 (0, self.rules.balance.quests.pirate_hostile),
@@ -694,6 +700,21 @@ impl World {
         sid: ShipId,
         cmd: &Command,
     ) -> Option<Result<(), Reject>> {
+        // За время разговора могли смениться карта или обстановка в звезде.
+        // Вместо ответа на чужое предложение показываем новое.
+        let cmd = if matches!(cmd, Command::RobotTake { .. } | Command::RobotClose)
+            && let Ok(planet) = self.gov_planet(sid)
+            && !self.players.get(&player).and_then(|p| p.talk.as_ref()).is_some_and(|t| {
+                t.planet == planet && matches!(
+                    (&t.talk, self.robot_offer(sid, planet)),
+                    (Some(Talk::Robot { map, .. }), Some(Talk::Robot { map: now, .. })) if *map == now
+                )
+            })
+        {
+            &Command::QuestAsk
+        } else {
+            cmd
+        };
         let r = match *cmd {
             Command::GovOpen => self.gov_open(player, sid),
             Command::QuestAsk => self.gov_planet(sid).and_then(|p| {
@@ -940,15 +961,7 @@ impl World {
         // Флаг «в тюрьме» без идущего квеста: тюремный квест заново —
         // новый срок, без шагов ареста, а не выход даром.
         if self.ships.get(&sid).is_some_and(|s| s.ai.in_prison) && !self.in_prison_quest(player) {
-            self.prison_quest(player, sid, planet);
-            return Ok(GovTalk {
-                planet,
-                handed: None,
-                greeting: None,
-                ceremony: None,
-                talk: None,
-                prison: None,
-            });
+            return Ok(self.prison_quest(player, sid, planet));
         }
         if self.prison_due(sid, planet) {
             return Ok(GovTalk {
@@ -1286,11 +1299,7 @@ impl World {
 
     /// Сдача первого готового задания на планете `planet` со всеми следствиями.
     pub(crate) fn hand_ready(&mut self, sid: ShipId, planet: PlanetId) -> Option<Handed> {
-        // Вид 2: предмет-доказательство в трюме — «выполнено».
-        self.tq_hand_in_item(sid, planet);
-        let handed = self
-            .hand_in(sid, planet)
-            .or_else(|| self.hand_in_kind(sid, planet));
+        let handed = self.hand_in(sid, planet);
         // Запись ушла в старый список — цели игрока для ИИ пересчитываются.
         if let Some(h) = &handed {
             self.refresh_aims(sid);
@@ -1322,33 +1331,54 @@ impl World {
         true
     }
 
-    /// Сдача: первое задание, у которого планета — цель и посылка того же блока в трюме. Деньги, опыт,
-    /// отношения, старый список, дополнительная награда по строке `GovernmentAward`.
+    /// Сдача: сперва выбираем одну запись по порядку списка, затем изымаем
+    /// только её посылку или доказательство и выдаём награду.
     pub(crate) fn hand_in(&mut self, sid: ShipId, planet: PlanetId) -> Option<Handed> {
         let letters = &self.rules.quests.letters;
         let s = self.ships.get(&sid)?;
-        let (qi, ii) = s.ai.quests.iter().enumerate().find_map(|(i, q)| {
-            let sys = &letters.get(usize::from(q.number))?.sys_name;
-            if q.kind != DELIVERY || q.done || q.target != planet {
-                return None;
-            }
+        self.planets.get(&planet)?;
+        let (qi, item) = s.ai.quests.iter().enumerate().find_map(|(i, q)| {
+            let name = match q.kind {
+                DELIVERY if q.target == planet && !q.done => {
+                    &letters.get(usize::from(q.number))?.sys_name
+                }
+                DELIVERY => return None,
+                _ if q.planet != planet => return None,
+                _ if q.done => return Some((i, None)),
+                crate::planet_quest::PLANET_QUEST => match self.tq_proof(q)? {
+                    Some(item) => item,
+                    None => return Some((i, None)),
+                },
+                _ => return None,
+            };
             let j = s
                 .gear
                 .equipment
                 .iter()
-                .position(|it| it.kind == USELESS && !it.installed && it.name == *sys)?;
-            Some((i, j))
+                .position(|it| it.kind == USELESS && !it.installed && it.name == name)?;
+            Some((i, Some(j)))
         })?;
+        if let Some(ii) = item {
+            self.ships.get_mut(&sid)?.gear.equipment.remove(ii);
+            // Изъятое сразу влияет на показатели, награда — после следующего пересчёта.
+            self.refresh_without_slots(sid);
+        }
+        let q = &mut self.ships.get_mut(&sid)?.ai.quests[qi];
+        if q.kind != DELIVERY {
+            q.done = true;
+            return self.hand_in_kind(sid, planet);
+        }
+        let number = q.number;
         let p = self.planets.get(&planet)?;
         let (seed, pirate) = (p.seed, p.owner == OWNER_PIRATES);
-        let to_race = letters
-            .get(usize::from(s.ai.quests[qi].number))
+        let to_race = self
+            .rules
+            .quests
+            .letters
+            .get(usize::from(number))
             .map(|l| l.to_race.clone())
             .unwrap_or_default();
         let points = self.quest_points(seed, self.rules.balance.delivery.points);
-        self.ships.get_mut(&sid)?.gear.equipment.remove(ii);
-        // Пересчёт — сразу после изъятия, до выплаты награды.
-        self.refresh_without_slots(sid);
         let s = self.ships.get_mut(&sid)?;
         let mut quest = s.ai.quests.remove(qi);
         quest.done = true;
@@ -1404,24 +1434,30 @@ impl World {
         self.galaxy_event("PlayerFinishesQuest", data, Vec::new());
     }
 
-    /// Провал по сроку: в суточном шаге после смены номера суток у кораблей игроков (и игрока сейва).
-    pub(crate) fn quest_failures(&mut self) {
-        // Экран текстового квеста открыт — задание вида 2 с целью на планете игрока ждёт, какой бы квест
-        // ни шёл.
-        let ships: Vec<(ShipId, Option<PlanetId>)> = self
-            .ships
-            .values()
-            .filter(|s| (s.human || s.player.is_some()) && !s.ai.quests.is_empty())
-            .map(|s| (s.id, s.planet.filter(|_| self.quest_screen_open(s))))
-            .collect();
-        for (sid, open) in ships {
-            self.quest_deadlines(sid, open, self.quest_day(sid));
-        }
+    /// Проход по заданиям в сутках игрока `sid`: сроки, затем сообщения. Номер суток — тот,
+    /// что идёт; в подготовке следующих у стоящего — прежний ([`Self::quest_day`]): так в партии последний день срока
+    /// такой же, как у одного игрока, у которого на стоянке подготовки нет.
+    pub(crate) fn quests_day(&mut self, sid: ShipId) {
+        let turning = self.preparing.is_some() || !self.has_player_day(sid);
+        let n = if turning {
+            self.quest_day(sid)
+        } else {
+            i64::from(self.day)
+        };
+        self.quest_deadlines(sid, self.quest_open(sid), n);
+        self.quest_messages(sid, n);
+    }
+
+    /// Экран текстового квеста открыт — задание вида 2 с целью на планете игрока ждёт, какой бы квест ни
+    /// шёл.
+    fn quest_open(&self, sid: ShipId) -> Option<PlanetId> {
+        let s = self.ships.get(&sid)?;
+        s.planet.filter(|_| self.quest_screen_open(s))
     }
 
     /// Номер суток, в которые после смены даты проверяются сроки корабля `sid`:
     /// у ждущего хода в космосе новые сутки уже прошли в подготовке; у стоящего на планете, у станции и у летящего в
-    /// гипере — ещё прежние, и весь последний день срока задание можно сдать. В партии на нескольких — так же.
+    /// гипере — ещё прежние, и весь последний день срока задание можно сдать.
     pub(crate) fn quest_day(&self, sid: ShipId) -> i64 {
         let stays = (self.ships.get(&sid)).is_some_and(|s| !crate::targets::in_space(s));
         i64::from(self.day) - i64::from(stays)
@@ -1438,38 +1474,37 @@ impl World {
     /// планета игрока, пока открыт экран текстового квеста.
     fn quest_deadlines(&mut self, sid: ShipId, open: Option<PlanetId>, n: i64) {
         let main = self.main_pirate_planet();
-        let mut failed = Vec::new();
-        let mut guarded = Vec::new();
-        if let Some(s) = self.ships.get_mut(&sid) {
-            for i in (0..s.ai.quests.len()).rev() {
-                let q = &mut s.ai.quests[i];
-                if q.done
-                    || n < i64::from(q.deadline)
-                    || (q.kind == crate::planet_quest::PLANET_QUEST && open == Some(q.target))
-                {
-                    continue;
-                }
-                // Охрана (виды 3, 4) по сроку — успех; прочие — провал.
-                if matches!(
-                    q.kind,
-                    crate::gov_kinds::DEF_SYSTEM | crate::gov_kinds::DEF_SHIP
-                ) {
-                    q.done = true;
-                    guarded.push(q.clone());
-                } else {
-                    failed.push(s.ai.quests.remove(i));
-                }
+        let count = self.ships.get(&sid).map_or(0, |s| s.ai.quests.len());
+        for i in (0..count).rev() {
+            let Some(s) = self.ships.get_mut(&sid) else {
+                return;
+            };
+            let Some(q) = s.ai.quests.get_mut(i) else {
+                continue;
+            };
+            if q.done
+                || n < i64::from(q.deadline)
+                || (q.kind == crate::planet_quest::PLANET_QUEST && open == Some(q.target))
+            {
+                continue;
             }
-        }
-        for q in guarded {
-            self.guard_success_news(sid, &q);
-            self.quest_message(sid, &q, 3);
-        }
-        for q in failed {
-            if q.kind == DELIVERY {
-                self.ach_add(sid, "POSTMAN", 1);
+            // При провале архивирование пересчитывает цели ИИ. Более ранняя охрана
+            // до своего шага ещё не выполнена и должна участвовать в этом пересчёте.
+            if matches!(
+                q.kind,
+                crate::gov_kinds::DEF_SYSTEM | crate::gov_kinds::DEF_SHIP
+            ) {
+                q.done = true;
+                let q = q.clone();
+                self.guard_success_news(sid, &q);
+                self.quest_message(sid, &q, 3);
+            } else {
+                let q = s.ai.quests.remove(i);
+                if q.kind == DELIVERY {
+                    self.ach_add(sid, "POSTMAN", 1);
+                }
+                self.fail_quest_news(sid, &q, main, FailNews::Time);
             }
-            self.fail_quest_news(sid, &q, main, FailNews::Time);
         }
     }
 

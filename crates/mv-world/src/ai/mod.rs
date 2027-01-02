@@ -166,6 +166,9 @@ pub struct Patch {
     pub partner_leave: Option<(ShipId, u32)>,
     /// Согласившиеся на просьбу о помощи этого хода: им — враг и следование «абсолютно».
     pub helpers: Vec<help::Helper>,
+    /// Корабль игрока под `ShipFreeFlight`: союзник согласился помочь — «атака с преследованием» этой цели
+    /// ([`help::hero_joins`]).
+    pub(crate) pursuit: Option<ShipId>,
     /// Товарищи по группе на точке ожидания, которым записан враг ходящего.
     pub alerted: Vec<help::Helper>,
     /// Обиды целей просьб о помощи этого рейнджера: цель (по разу за каждого спрошенного) и
@@ -234,6 +237,26 @@ impl Careers {
             *a = if self.late { 0 } else { a.saturating_sub(n) };
         }
         [s.ai.exp, s.ai.free_exp] = self.exp;
+    }
+}
+
+impl Patch {
+    /// До записи решения в слой один корабль может несколько раз получить или выбросить вещи.
+    pub(crate) fn next_item_id(&self, v: &View) -> u32 {
+        let mut next = v.next_item_id();
+        if let Some(b) = &self.bought {
+            next = next.max(b.next_item_id);
+        }
+        if let Some(o) = &self.overload {
+            next = next.max(o.next_id);
+        }
+        if let Some(p) = &self.progress {
+            next = next.max(p.next_item_id);
+        }
+        for item in self.extortions.iter().filter_map(|x| x.items.last()) {
+            next = next.max(item.id.wrapping_add(1));
+        }
+        next
     }
 }
 
@@ -471,7 +494,7 @@ fn near_draws(v: &View, s: &Ship, rng: &mut ShipRng) -> Vec<(ShipId, i32)> {
 /// у прочих — своя запись; `+2` — с обаянием рейнджера, зажим 0…100; при отношении < 10 и без врага (или враг в другой
 /// звезде) — враг := рейнджер. У рейнджера, чей напарник (лидер) — этот рейнджер, при новом отношении `≤ 30` —
 /// проверка ухода напарника до дерева. Оклик с сохранённой причиной выдаётся при записи решения.
-fn near_battle(v: &View, c: &mut Ship, near: &[(ShipId, i32)], patch: &mut Patch) {
+fn near_battle(v: &mut View, c: &mut Ship, near: &[(ShipId, i32)], patch: &mut Patch) {
     for &(rid, d0) in near {
         let Some(i) = v.w.ai.ranger_ids.iter().position(|x| *x == rid) else {
             continue;
@@ -488,15 +511,11 @@ fn near_battle(v: &View, c: &mut Ship, near: &[(ShipId, i32)], patch: &mut Patch
             }
         }
         let now = if c.look.label == LABEL_MILITARY {
-            let Some(old) =
-                v.w.planets
-                    .get(&c.ai.home)
-                    .and_then(|p| p.ai.relations.get(i))
-            else {
+            let Some(now) = v.change_home_attitude(c.ai.home, i, d) else {
                 continue;
             };
             patch.home_rel.push((i, d));
-            (i32::from(*old) + d).clamp(0, 100)
+            now
         } else {
             let Some(r) = c.ai.relations.get_mut(i) else {
                 continue;
@@ -641,11 +660,13 @@ pub(super) fn aim_at(v: &View, s: &Ship, enemy: ShipId, rng: &mut ShipRng, patch
     aim(v, &c, rng, patch);
 }
 
-/// Цели орудий корабля, который решения не проходит, на его месте списка звезды: дрон,
+/// Цели орудий корабля, который решения не проходит, на его месте списка звезды:
 /// станция и корабль под скриптом без общей части суток. Возвращает корабль с новыми целями и генератором; доминаторов
-/// (им нужны раскрытия серий) и игрока на автопилоте оставляет проходу после решений.
+/// (им нужны раскрытия серий) и игрока на автопилоте оставляет проходу после решений. Дрон назначает цели в своих сутках,
+/// после раскладки ([`World::drone_day`]).
 fn aim_in_place(v: &View, s: &Ship) -> Option<Ship> {
     if s.look.label == LABEL_DOMINATOR
+        || s.ai.drone.is_some()
         || s.player.is_some()
         || s.human
         || !crate::targets::in_space(s)
@@ -680,7 +701,7 @@ fn opening(v: &View, original: Ship) -> Opening {
     // суток того же корабля в те же сутки её
     // пропускает — остаётся решение по дереву вида.
     let day = i32::try_from(v.w.day).unwrap_or(i32::MAX);
-    let rerun = v.w.ai.decide_only.is_some() && s.ai.last_day >= day;
+    let rerun = s.ai.last_day >= day;
     patch.rerun = rerun;
     if !rerun {
         patch.last_day = Some(day);
@@ -772,7 +793,7 @@ fn opening(v: &View, original: Ship) -> Opening {
     } else if !rerun && s.player.is_none() && !s.human && s.ai.drone.is_none() && v.w.wear_codes() {
         // Севший, пристыкованный и доминатор раскладывают снаряжение в общей части так же, но
         // надевают то же: в мире остаются события «снял» и «надел». Место на планете меняет раскладка посадки.
-        patch.wear_log = crate::act_places::rewear(s);
+        patch.wear_log = crate::act_places::rewear(s).into();
     }
     // Раскладка общей части кончается полным пересчётом: надетое без мест
     // снимается, из списка подбора уходит то, что захват взять не может. У дрона раскладки в общей части нет.
@@ -971,7 +992,8 @@ fn finish_decision(
             && drops_friendly_follow(v, s)
             && !(s.look.label == LABEL_RANGER
                 && ranger::scripted(v, s) != ranger::Scripted::Free))
-            || drops_stuck_order(v, s));
+            || drops_stuck_order(v, s)
+            || (s.ai.script_absolute == 0 && v.in_space(s) && v.w.order_on_packed(&s.order)));
     if dropped {
         s.order = Order::none().keeping_point(&s.order);
         s.ai.absolute = false;
@@ -1229,7 +1251,7 @@ fn finish_decision(
         extort::demand(v, s, t, &mut rng, &mut patch);
     }
     let s = if let Some(t) = target.filter(|t| t.player.is_none())
-        && let Some(mut x) = extort::attempt(v, s, &t, &mut rng, v.next_item_id())
+        && let Some(mut x) = extort::attempt(v, s, &t, &mut rng, patch.next_item_id(v))
     {
         x.applied = true;
         v.apply_extortion(&x);
@@ -1272,6 +1294,7 @@ fn finish_decision(
     // Согласие хоть одного делает следование просящего абсолютным — дерево видит уже такой приказ. Обиду цели на
     // рейнджера видит и он сам дальше в этот ход.
     let mut helped_to = None;
+    let mut pursued = false;
     let helped;
     let s = if !repeats
         && !(s.look.label == LABEL_RANGER && ranger::scripted(v, s) != ranger::Scripted::Free)
@@ -1286,9 +1309,19 @@ fn finish_decision(
             s
         } else {
             patch.helpers.extend(got);
-            helped_to = Some(t.id);
             let mut c = s.clone();
-            c.ai.absolute = true;
+            match help::hero_joins(v, s, t.id, &mut patch) {
+                Some(true) => {
+                    pursued = true;
+                    c.order.clear();
+                    c.ai.absolute = false;
+                }
+                Some(false) => {}
+                None => {
+                    helped_to = Some(t.id);
+                    c.ai.absolute = true;
+                }
+            }
             helped = c;
             &helped
         }
@@ -1325,7 +1358,7 @@ fn finish_decision(
     if !patch.aimed {
         aim(v, s, &mut rng, &mut patch);
     }
-    if dropped && act == Act::Keep {
+    if (dropped || pursued) && act == Act::Keep {
         act = Act::Clear;
     }
     // Абсолютность, выданная согласием на просьбу в разговоре, держится, если дерево приказ не тронуло.
@@ -1367,6 +1400,11 @@ fn day_again(v: &mut View, c: &mut Ship, rng: &mut ShipRng, patch: &mut Patch) -
     patch.repeats += 1;
     c.order.clear();
     c.ai.absolute = false;
+    // settle уже наметил сброс давления по перемирию. Повтор и проверка отступления
+    // ещё видят прежнее давление, сброс идёт после повтора.
+    if c.ai.pressure != 0.0 {
+        patch.pressure = None;
+    }
     let again = finish_decision(v, c.clone(), *rng, true, std::mem::take(patch));
     *rng = ShipRng(again.rng);
     *patch = again.patch;
@@ -1681,20 +1719,30 @@ fn apply_outcome_with(rules: &crate::balance::Balance, s: &mut Ship, o: &Outcome
     s.ai.money = s.ai.money.saturating_add(o.patch.income);
     // Деньги и снаряжение прогресса — поверх покупки.
     if let Some(p) = &o.patch.progress {
+        // Комплект прогресса снят до обслуживания. Повторяем его только для предметов,
+        // бывших в комплекте до покупки и прогресса, даже если раскладка мест изменилась.
+        let previous = p
+            .equipment
+            .as_ref()
+            .map(|_| std::mem::take(&mut s.gear.equipment));
         p.apply_goods(s);
-        // Снаряжение прогресса снято до заправки — заправка на месте посадки сохраняется.
-        if p.equipment.is_some()
-            && o.patch.refuel
-            && let Some(t) = s
-                .gear
-                .equipment
-                .iter_mut()
-                .find(|i| i.kind == crate::speed::TANK && i.installed)
-        {
-            t.fuel = u32::from(t.cap);
-        }
-        if p.equipment.is_some() {
-            rearm_gear(s, &o.patch, &[]);
+        if let Some(previous) = previous {
+            for item in &mut s.gear.equipment {
+                if fresh.contains(&item.id) {
+                    continue;
+                }
+                if let Some(old) = previous
+                    .iter()
+                    .find(|x| x.id == item.id && x.kind == item.kind)
+                {
+                    if o.patch.refuel && item.kind == crate::speed::TANK && old.installed {
+                        item.fuel = u32::from(item.cap);
+                    }
+                    if o.patch.rearm || (o.patch.rearm_worn && old.installed) {
+                        stay::rearm(item);
+                    }
+                }
+            }
         }
     }
     if let Some(aims) = &o.patch.aims {
@@ -1940,8 +1988,8 @@ impl World {
         }
     }
 
-    /// Выброшенное при перегрузе вне решения ИИ (подбор в конце суток звезды, `hook.rs`): после последнего шага —
-    /// сразу в точку назначения, счётчик номеров.
+    /// Выброшенное при перегрузе вне решения ИИ (начало суток звезды, подбор на шаге, скрипт): летит по общему правилу
+    /// ([`World::let_fly`]), счётчик номеров.
     pub(crate) fn overload_out(&mut self, owner: ShipId, x: &overload::Overload) {
         // Номера уже в корабле ([`overload::Overload::apply`]) — каждый запишет заново его вылет.
         if let Some(s) = self.ships.get_mut(&owner) {
@@ -1952,12 +2000,72 @@ impl World {
             }
         }
         apply_overload(self, owner, x);
-        self.land_flying(x.star, |id| x.thrown.iter().any(|(i, _)| i.id == id));
+    }
+
+    /// Предмет `item` (в нём — точка назначения) полетел из точки `from`:
+    /// ближайшие шаги суток звезды ставят его в точку выброса и ведут до цели ([`crate::combat::Fight::script_items_step`]).
+    /// До них он лежит в «летящих» и попадает в сохранение; целью и добычей он станет, только встав в звезду.
+    pub(crate) fn let_fly(&mut self, star: StarId, item: crate::aidata::AiItem, from: (f64, f64)) {
+        let look = crate::look::SpaceItem {
+            x: from.0,
+            y: from.1,
+            ..thrown_look(&item, self.ai.space_gear.get(&item.id))
+        };
+        self.fly_as(star, item, look);
+    }
+
+    /// То же, когда вид предмета (с точкой выброса в нём) уже есть.
+    pub(crate) fn fly_as(
+        &mut self,
+        star: StarId,
+        item: crate::aidata::AiItem,
+        look: crate::look::SpaceItem,
+    ) {
+        if let Some(st) = self.stars.get_mut(&star) {
+            st.ai.flying.push(item);
+            self.ai.script_landing.entry(star).or_default().push(look);
+        }
+    }
+
+    /// Предмет `id` вынут из космоса: если он ещё летел, шаги суток не поставят его в звезду второй раз.
+    pub(crate) fn stop_flight(&mut self, id: u32) {
+        for st in self.stars.values_mut() {
+            st.ai.flying.retain(|x| x.id != id);
+        }
+        for v in self.ai.script_landing.values_mut() {
+            v.retain(|x| x.id != id);
+        }
+    }
+
+    /// Выпавшее вне суток звезды (гибель от кода скрипта): летит её следующие сутки.
+    pub(crate) fn launch_drops(&mut self, star: StarId, drops: Vec<crate::death::Dropped>) {
+        for d in drops.into_iter().filter(|d| !d.gone) {
+            if let Some(g) = &d.gear {
+                self.packed_master(g, 0);
+                self.ai.space_gear.insert(g.id, g.clone());
+            }
+            let it = d.item;
+            let item = crate::aidata::AiItem {
+                id: it.id,
+                kind: it.kind,
+                x: d.to.0,
+                y: d.to.1,
+                size: it.size,
+                price: d.price,
+                count: it.count,
+            };
+            let look = crate::look::SpaceItem {
+                x: d.from.0,
+                y: d.from.1,
+                ..it
+            };
+            self.fly_as(star, item, look);
+        }
     }
 
     /// Летящие звезды `star`, прошедшие `which`, — в её предметы в точку назначения. В конце суток звезды ложится всё, что
-    /// ещё летит, кроме выброшенного скриптом с целью: оно в [`crate::aidata::AiWorld::script_landing`]
-    /// и ложится своим шагом. Вид предмета собирается здесь же: список того, что долетит, вне мира терялся при загрузке и
+    /// ещё летит, кроме того, чья точка выброса известна: оно в
+    /// [`crate::aidata::AiWorld::script_landing`] и летит по шагам. Вид предмета собирается здесь же: список того, что долетит, вне мира терялся при загрузке и
     /// при повторе суток, и предмет летел вечно.
     pub(crate) fn land_flying(&mut self, star: StarId, which: impl Fn(u32) -> bool) {
         let scripted = self.ai.script_landing.get(&star);
@@ -2003,6 +2111,7 @@ fn thrown_look(
 /// Итог — вещи, которые не полетели: их судьбу решил код (уничтожил, оставил у скрипта, забрал).
 fn apply_overload(world: &mut World, owner: ShipId, x: &overload::Overload) -> Vec<u32> {
     let mut stopped = Vec::new();
+    let from = ship_point(world, owner);
     world.ai.next_item_id = world.ai.next_item_id.max(x.next_id);
     for &(from, to) in &x.splits {
         world.split_script_link(from, to);
@@ -2030,11 +2139,14 @@ fn apply_overload(world: &mut World, owner: ShipId, x: &overload::Overload) -> V
             world.ai.space_gear.insert(i.id, g);
         }
         remember_drop(world, owner, i.id, &x.dropped);
-        if let Some(st) = world.stars.get_mut(&x.star) {
-            st.ai.flying.push(i);
-        }
+        world.let_fly(x.star, i, from);
     }
     stopped
+}
+
+/// Точка корабля — отсюда вылетает выброшенное.
+fn ship_point(world: &World, id: ShipId) -> (f64, f64) {
+    world.ships.get(&id).map_or((0.0, 0.0), |s| (s.x, s.y))
 }
 
 /// Помнит ли корабль свой выброс в «недавно выброшенных»: игрок и доминатор с узлами — нет.
@@ -2195,6 +2307,7 @@ fn extortion_paid(world: &mut World, x: &extort::Extortion) {
 /// вылетевшее.
 fn extorted_goods(world: &mut World, x: &extort::Extortion) {
     let goods: Vec<_> = x.items.iter().map(|i| (i, None)).collect();
+    let from = ship_point(world, x.target);
     let mut aboard = put_aboard(world, x.target, &goods, &[]).into_iter();
     let mut kept = Vec::new();
     for i in &x.items {
@@ -2208,8 +2321,8 @@ fn extorted_goods(world: &mut World, x: &extort::Extortion) {
     for i in &kept {
         remember_drop(world, x.target, i.id, &x.after.dropped);
     }
-    if let Some(st) = world.stars.get_mut(&x.star) {
-        st.ai.flying.extend(kept);
+    for i in kept {
+        world.let_fly(x.star, i, from);
     }
     if let Some(last) = x.items.last() {
         world.ai.next_item_id = world.ai.next_item_id.max(last.id.wrapping_add(1));
@@ -2398,15 +2511,35 @@ impl AiBrain {
         let mut rest = turns.as_slice();
         while !pass.last {
             // Игрок партии проходит свои сутки на своём месте списка — тоже отдельным отрезком.
-            let hero = |w: &World, id| full && w.has_player_day(id);
+            // Пока партия пуста, игроки — корабли людей сейва: на их месте корабли звезды «увидены».
+            let hero = |w: &World, id| {
+                full && (w.has_player_day(id)
+                    || w.players.is_empty() && w.ships.get(&id).is_some_and(|s| s.human))
+            };
             // Дрон решает на своём месте списка: приказ хозяина, стоящего в списке раньше, — ещё
             // вчерашний.
             let drone = |w: &World, id| full && w.ships.get(&id).is_some_and(open_drone);
             // Босс в гипере проходит сутки на своём месте: Келлер выбирает миссию по состоянию мира этого места.
             let away = |w: &World, id| full && boss_in_hyper(w, id);
+            // Ремонт, переодевание и уничтожение товара при такте могут выдать номер
+            // или изменить магазин. Коды самого магазина в цепочку корабля не входят.
+            let events = scripts && world.act_ready();
+            let with_events = |id| {
+                use crate::scripts::events::ON_ITEM_DESTROY;
+                let Some(s) = world.ships.get(&id).filter(|s| s.star == star) else {
+                    return false;
+                };
+                world.act_any_on(s)
+                    || ordered
+                        && world.station_due(s)
+                        && s.shop.iter().any(|it| {
+                            world.item_takes(it.kind, &it.name, it.id, ON_ITEM_DESTROY, 0)
+                        })
+            };
             let k = (rest.iter())
                 .position(|&id| {
                     hero(world, id)
+                        || (events && with_events(id))
                         || drone(world, id)
                         || away(world, id)
                         || (scripts && world.script_turn_of(star, id).is_some())
@@ -2419,7 +2552,7 @@ impl AiBrain {
                     if scripts {
                         pass.flush(world);
                     }
-                    world.player_day(id);
+                    world.player_turn(id);
                     // Последний шаг его суток — пересчёт силы.
                     self.decide_run(world, &mut pass, &[id]);
                 } else if scripts && world.script_turn_of(star, id).is_some() {
@@ -2427,9 +2560,20 @@ impl AiBrain {
                 } else if away(world, id) {
                     self.hyper_boss_day(world, id);
                 } else {
+                    // На обеих границах отрезка следующий View должен видеть сегодняшние
+                    // приказы. Отдельный вызов decide_star возвращает их как прежде.
+                    let event_turn = scripts && !drone(world, id);
+                    if event_turn {
+                        pass.flush(world);
+                    }
                     self.decide_run(world, &mut pass, &[id]);
-                    pass.flush(world);
-                    world.drone_day(id);
+                    let is_drone = drone(world, id);
+                    if event_turn || is_drone {
+                        pass.flush(world);
+                    }
+                    if is_drone {
+                        world.drone_day(id);
+                    }
                 }
                 rest = &rest[k + 1..];
             }
@@ -2542,7 +2686,7 @@ impl AiBrain {
         if s.is_station() {
             // Общая часть её суток уже прошла.
             if world.station_due(s) {
-                world.station_own_turn(id, None);
+                world.station_own_turn(id, None, true);
             }
             return;
         }
@@ -2791,6 +2935,13 @@ impl AiBrain {
             }
             #[cfg(feature = "rngtrace")]
             crate::ai::rng::trace::ctx(ctx_star);
+            // Корабль с обработчиком решает отдельно. Номера уже есть в его плане
+            // (например, выброшенный груз), а в мир он попадёт после события ремонта.
+            // У станции собственная проверка номера при применении плана.
+            if stations.is_empty() && !outcomes.is_empty() && world.act_ready() {
+                let next = v.next_item_id();
+                world.ai.next_item_id = world.ai.next_item_id.max(next);
+            }
         }
         handled.extend(outcomes.iter().map(|(id, _, _)| *id));
         if only.is_none() && last {
@@ -2917,11 +3068,12 @@ impl AiBrain {
                     world.npc_deal_events(id, b, planet, &t.log);
                 }
             }
-            let done =
+            let mut done =
                 (o.patch.overload.as_ref()).map_or_else(Vec::new, |x| apply_overload(world, id, x));
             if let Some(b) = &before
                 && let Some(now) = world.ships.get(&id).cloned()
             {
+                done.extend(o.patch.wear_log.sold_ids());
                 world.gone_events(b, &now, &done);
             }
             apply_dominator_patch(world, id, &o.patch);
@@ -3022,6 +3174,9 @@ impl AiBrain {
                     orders.push((h.ship, ord));
                 }
             }
+            if let Some(t) = o.patch.pursuit {
+                world.follow_targets.insert(id, t);
+            }
             // Враг, записанный товарищам по группе на точке ожидания: только поле, приказ каждый выдаст сам.
             for h in &o.patch.alerted {
                 if let Some(x) = world.ships.get_mut(&h.ship) {
@@ -3100,7 +3255,7 @@ impl AiBrain {
             // Общая часть суток — и в гипере; боссы прошли её на своём месте списка ([`Self::hyper_boss_day`]).
             let common: Vec<ShipId> = (world.ships.in_star(star))
                 .filter(|s| s.hyper && !s.human && s.player.is_none())
-                .filter(|s| s.ai.last_day < day || dominator::boss_series(world, s.id).is_none())
+                .filter(|s| s.ai.last_day < day)
                 .map(|s| s.id)
                 .collect();
             hyper_health(world, &common);

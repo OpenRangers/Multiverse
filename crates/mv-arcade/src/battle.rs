@@ -1374,7 +1374,8 @@ impl Battle {
         // Бонусы — в каждом такте вида боя, до роста `T`, и на паузе.
         self.bonuses();
         if self.paused {
-            // Стоят только объекты: клавиши боя и панель работают.
+            // Стоят только объекты: клавиши боя, подбор и панель работают.
+            self.collect_inputs(inputs);
             self.player_keys(input);
             self.look_around(input);
             return;
@@ -1454,10 +1455,12 @@ impl Battle {
         }
     }
 
-    /// Выход из боя партии: игрок жив и стоит в зоне вида 2, 3 или 4 — итог «выход», до победы и после неё.
+    /// Выход из боя партии: игрок жив и стоит в зоне вида 2, 3 или 4 — итог «выход», до победы и после неё. Когда
+    /// участников несколько, после победы бой кончает не всегда хозяин — его выход проверяет сервер.
     fn exit_check(&mut self) {
         let won = self.outcome.filter(|o| o.win && !o.exit);
-        if !self.party || self.outcome.is_some() && won.is_none() {
+        let ended = self.outcome.is_some() && (won.is_none() || self.multi.is_some());
+        if !self.party || ended {
             return;
         }
         if self.in_exit(self.player) {

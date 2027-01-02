@@ -160,6 +160,17 @@ fn build_index(vars: &[Var]) -> Vec<usize> {
     names
 }
 
+/// Переменная кода при совпадении имён ищется по тому же порядку, что и элемент массива.
+pub(crate) fn named_mut<'a>(vars: &'a mut [Var], name: &str) -> Option<&'a mut Value> {
+    let mut matches = vars.iter().enumerate().filter(|(_, v)| v.name == name);
+    let (mut i, _) = matches.next()?;
+    if matches.next().is_some() {
+        let index = build_index(vars);
+        i = index[position(vars, &index, name).ok()?];
+    }
+    Some(&mut vars[i].value)
+}
+
 impl From<Vec<Var>> for Array {
     fn from(vars: Vec<Var>) -> Self {
         let names = build_index(&vars);
@@ -174,6 +185,9 @@ impl FromIterator<Var> for Array {
 }
 
 impl Array {
+    /// Включая корень с рангом 0, как при записи.
+    pub(crate) const MAX_LEVELS: usize = NEST_MAX as usize + 1;
+
     fn own(cells: Arc<Cells>) -> Self {
         let new = Self(Arc::new(Mutex::new(Body {
             cells,
@@ -194,14 +208,16 @@ impl Array {
         if rank > NEST_MAX {
             return false;
         }
-        {
-            let mut b = self.0.lock().unwrap();
-            if b.rank >= rank {
-                return true;
-            }
-            b.rank = rank;
+        if self.0.lock().unwrap().rank >= rank {
+            return true;
         }
-        self.raise_cells(rank + 1)
+        // Не помечаем недопустимую вставку как проверенную при следующей попытке.
+        if !self.raise_cells(rank + 1) {
+            return false;
+        }
+        let mut b = self.0.lock().unwrap();
+        b.rank = b.rank.max(rank);
+        true
     }
 
     fn raise_cells(&self, rank: u8) -> bool {

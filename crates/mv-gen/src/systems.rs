@@ -36,6 +36,8 @@ pub struct Rules {
     pub planet_weights: (i32, i32, i32),
     /// `ExtraInventions`.
     pub extra_inventions: i32,
+    /// Сложность технологии (индекс 4).
+    pub tech_difficulty: u8,
     /// «Старт в центре».
     pub center_start: bool,
 }
@@ -46,6 +48,7 @@ impl Default for Rules {
             asteroid_mod: None,
             planet_weights: (1, 1, 1),
             extra_inventions: 0,
+            tech_difficulty: 0,
             center_start: false,
         }
     }
@@ -60,6 +63,7 @@ impl Rules {
             asteroid_mod: Some(i32::from(r[6])),
             planet_weights: (i32::from(r[13]), i32::from(r[14]), i32::from(r[15])),
             extra_inventions: i32::from(r[8]),
+            tech_difficulty: 0,
             center_start: r.get(28) == Some(&1),
         }
     }
@@ -166,6 +170,19 @@ pub struct GPlanet {
 }
 
 impl GPlanet {
+    /// Полный шаг прогресса изобретений.
+    fn extra_invention(&mut self, data: &Data, difficulty: u8, p: &mut ShipRng) {
+        let rate = mv_world::econ::tech_rate(
+            &data.economy,
+            f64::from(self.radius),
+            self.economy,
+            usize::from(self.race.min(4)),
+            i32::from(difficulty),
+        );
+        self.econ.invention_points = data.generation.invention_start;
+        mv_world::econ::tech_day_with(&data.economy, &mut self.econ, rate, p);
+    }
+
     fn inhabited(&self) -> bool {
         self.owner != OWNER_NONE
     }
@@ -239,6 +256,24 @@ fn put(p: &mut ShipRng, cells: i32) {
     p.int(1, cells.max(1));
     p.int(0, 13);
     p.int(0, 6);
+}
+
+/// Только транклюкатор тянет зерно дрона. Пустой пул не занимает клетки.
+fn put_treasure(
+    pool: &mv_world::loot::TreasurePool,
+    z: u32,
+    g: &mut ShipRng,
+    p: &mut ShipRng,
+    cells: i32,
+) -> bool {
+    let Some(drone) = pool.drone(z) else {
+        return false;
+    };
+    if drone {
+        g.int(100_000, i32::MAX);
+    }
+    put(p, cells);
+    drone
 }
 
 struct Gen<'a> {
@@ -411,20 +446,6 @@ impl Gen<'_> {
         e
     }
 
-    /// Шаг прогресса изобретений с очками 101.
-    fn extra_invention(&self, e: &mut PlanetEcon, p: &mut ShipRng) {
-        if e.inventions.iter().all(|&l| l >= 8) {
-            return;
-        }
-        let cur = usize::from(e.invention_current).min(19);
-        e.inventions[cur] = (e.inventions[cur] + 1).min(8);
-        e.invention_points = 0.0;
-        if e.inventions.iter().all(|&l| l >= 8) {
-            return;
-        }
-        next_invention_with(&self.inp.data.economy, e, p);
-    }
-
     /// Правление: `I[0, 4]`, затем `x = I[0, 100]` и пороги расы — наибольшее с порогом ≤ x.
     fn government(&self, p: &mut ShipRng, race: u8) -> u8 {
         let first = p.int(0, 4) as u8;
@@ -576,12 +597,10 @@ impl Gen<'_> {
             if dz(p) < cfg.art_skip {
                 continue;
             }
-            let v = p.int(1, cfg.treasure_roll);
-            if (767 + v) % 32 == 15 {
-                self.g.int(100_000, i32::MAX);
+            let z = (767 + p.int(1, cfg.treasure_roll)) as u32;
+            if put_treasure(&self.inp.data.treasures, z, &mut self.g, p, cells) {
                 self.tranclucators += 1;
             }
-            put(p, cells);
         }
         // Микромодули.
         let n = p.int(
@@ -810,8 +829,7 @@ impl Gen<'_> {
             });
         }
         for _ in 0..=self.inp.rules.extra_inventions {
-            pl.econ.invention_points = cfg.invention_start;
-            self.extra_invention(&mut pl.econ, p);
+            pl.extra_invention(self.inp.data, self.inp.rules.tech_difficulty, p);
         }
     }
 

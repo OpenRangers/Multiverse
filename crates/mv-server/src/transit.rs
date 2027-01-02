@@ -110,6 +110,19 @@ impl Trip {
         }
     }
 
+    /// Один исход при закрытии окна, потере связи и принудительном выходе с карты.
+    fn close_ship(&mut self, w: &mut World) {
+        self.ship_open = false;
+        let hull = w.arcade_hull(self.call.owner).map(|h| h.1);
+        w.arcade_ship_screen(self.call.owner, None);
+        match hull {
+            Some(..=0) if self.hull > 0 => self.wrecked = true,
+            Some(_) => self.hull_back(w),
+            None => {}
+        }
+        self.rearm(w);
+    }
+
     /// Экран корабля закрыт: орудия владельца собираются заново, до первого боя тоже.
     fn rearm(&mut self, w: &World) {
         if let Some(c) = self.carry.get_mut(&self.owner) {
@@ -436,23 +449,27 @@ impl Party {
             return;
         }
         let ship = t.call.owner;
-        let hull = self.world.arcade_hull(ship).map(|h| h.1);
-        t.ship_open = open;
         if open {
-            (t.hull, t.hull_day) = (hull.unwrap_or(0), self.world.day);
+            t.ship_open = true;
+            t.hull = self.world.arcade_hull(ship).map_or(0, |h| h.1);
+            t.hull_day = self.world.day;
             self.world.transit_ship_screen(ship);
         } else {
-            self.world.arcade_ship_screen(ship, None);
-            match hull {
-                Some(..=0) if t.hull > 0 => t.wrecked = true,
-                Some(_) => t.hull_back(&mut self.world),
-                None => {}
-            }
-            t.rearm(&self.world);
+            t.close_ship(&mut self.world);
             self.send_transit_panel();
         }
         if let Some(me) = super::views::me_view(&self.world, p) {
             self.send_me(p, me);
+        }
+    }
+
+    pub(super) fn transit_disconnect(&mut self, p: PlayerId) {
+        if let Some(t) = &mut self.transit
+            && t.owner == p
+            && t.ship_open
+            && !t.fight
+        {
+            t.close_ship(&mut self.world);
         }
     }
 
@@ -468,9 +485,10 @@ impl Party {
         match progress {
             Progress::Exit => {
                 if t.ship_open && !dead {
-                    t.hull_back(&mut self.world);
+                    t.close_ship(&mut self.world);
+                } else {
+                    self.world.arcade_ship_screen(t.call.owner, None);
                 }
-                self.world.arcade_ship_screen(t.call.owner, None);
                 if t.wrecked && !dead {
                     let (owner, call) = (t.owner, t.call.clone());
                     let lost = mv_world::arcade::ArcadeResult {

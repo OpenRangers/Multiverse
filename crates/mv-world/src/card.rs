@@ -39,10 +39,57 @@ fn stat(label: &'static str, value: f64, level: Option<f64>) -> Stat {
     }
 }
 
+/// Части составного числа карточки: метка, ключ бонуса и полное значение
+/// `З` предмета — прибавка обычного микромодуля в нём уже есть.
+fn parts(it: &GearItem) -> Vec<(&'static str, &'static str, i32)> {
+    match it.kind {
+        HULL => vec![("HitProtect", "bonHull", it.armor)],
+        TANK => vec![("Capacity", "bonFuel", it.cap.into())],
+        44 => vec![
+            ("Speed", "bonSpeed", it.speed),
+            ("Parsec", "bonJump", it.jump_range()),
+        ],
+        45 => vec![("Radius", "bonRadar", it.radar.into())],
+        46 => vec![("Percent", "bonScan", it.scan_level())],
+        47 => vec![("RecoverHitPoints", "bonDroid", it.droid.into())],
+        48 => vec![
+            ("PickUpSize", "bonHook", it.hook_power.into()),
+            ("Radius", "bonHookRadius", it.hook_range.into()),
+        ],
+        49 => vec![("Percent", "bonDef", defense_pct(it) as i32)],
+        _ => Vec::new(),
+    }
+}
+
+/// Защита генератора в процентах, `Round((1 − k) · 100)`.
+fn defense_pct(it: &GearItem) -> f64 {
+    ((1.0 - it.defense.unwrap_or(1.0)) * 100.0).round_ties_even()
+}
+
+/// Приписка обычного микромодуля к числу карточки: его бонус, а у двигателя и сканера — `max(0, З) − max(0, З − м)`.
+fn mm_add(v: &View, it: &GearItem, key: &str, full: i32) -> i32 {
+    let m = mm_bonus(v, it, key);
+    match it.kind {
+        44 | 46 => full.max(0) - (full - m).max(0),
+        _ => m,
+    }
+}
+
+/// Оранжевая приписка `О`: бонус особого и добавочных модулей предмета, у всех, кроме корпуса, — не меньше
+/// `−max(0, З)`; у бака её нет.
+fn special_add(v: &View, it: &GearItem, key: &str, full: i32) -> i32 {
+    match it.kind {
+        TANK => 0,
+        HULL => v.w.item_bonus(it, key),
+        _ => v.w.item_bonus(it, key).max(-full.max(0)),
+    }
+}
+
 /// Приписки «от корабля» к строкам карточки надетого предмета `it` корабля `s`: метка шаблона и готовый текст без цвета (клиент красит `255,167,84`). `Б` — суммарный бонус корабля вида
-/// ([`World::ship_bonus`], с магнитом), `О` — бонус особых модулей самого предмета:
+/// ([`World::ship_bonus`], с магнитом), `О` — оранжевая приписка модулей самого предмета ([`special_add`]):
 /// - двигатель `Speed` / `Parsec`, радар `Radius`, сканер `Percent`, дроид `RecoverHitPoints`, захват `PickUpSize` /
-///   `Radius`, генератор `Percent` — `X = max(Б − О, −(значение + О))`, вид `(+X)` / `(X)`; бака нет;
+///   `Radius`, генератор `Percent` — `X = max(Б − О, −(З + О))`, `З` — полное значение, вместе с прибавкой обычного
+///   микромодуля; вид `(+X)` / `(X)`; у бака нет;
 /// - орудие — в метке `Bonus`: `X = Б` класса урона, без вычитания;
 /// - ракетное и торпедное орудие `Radius` — `X = max(R + Б, Д) − max(R, Д)` (`R` — дальность с модулями орудия, `Д` —
 ///   дальность ракеты вида); при `Б < 0` и `X < 0` — `X)` без открывающей скобки, при `Б < 0` и `X = 0` — `(-0)`;
@@ -66,38 +113,17 @@ pub fn ship_adds(v: &View, s: &Ship, it: &GearItem) -> Vec<(&'static str, String
         }
     };
     let mut out = Vec::new();
-    let mut plain = |label: &'static str, key: &str, value: f64| {
-        let b = w.ship_bonus(s, key);
-        let o = w.item_bonus(it, key);
-        let x = (b - o).max(-(value.round_ties_even() as i32 + o));
-        if x != 0 {
-            out.push((label, paren(x)));
-        }
-    };
-    let card = card(v, it);
-    let val = |label: &str| {
-        card.stats
-            .iter()
-            .find(|s| s.label == label)
-            .map_or(0.0, |s| s.value)
-    };
     match it.kind {
-        44 => {
-            plain("Speed", "bonSpeed", val("Speed"));
-            plain("Parsec", "bonJump", val("Parsec"));
-        }
-        45 => plain("Radius", "bonRadar", val("Radius")),
-        46 => plain("Percent", "bonScan", val("Percent")),
-        47 => plain("RecoverHitPoints", "bonDroid", val("RecoverHitPoints")),
-        48 => {
-            plain("PickUpSize", "bonHook", val("PickUpSize"));
-            plain("Radius", "bonHookRadius", val("Radius"));
-        }
-        49 => plain("Percent", "bonDef", val("Percent")),
-        HULL => {
-            let x = w.ship_bonus(s, "bonHull") - w.item_bonus(it, "bonHull");
-            if x != 0 {
-                out.push(("HitProtect", paren(x)));
+        HULL | 44..=49 => {
+            for (label, key, full) in parts(it) {
+                let o = special_add(v, it, key, full);
+                let mut x = w.ship_bonus(s, key) - o;
+                if it.kind != HULL {
+                    x = x.max(-(full + o));
+                }
+                if x != 0 {
+                    out.push((label, paren(x)));
+                }
             }
         }
         k if (WEAPON_FIRST..=WEAPON_LAST).contains(&k) => {
@@ -138,29 +164,18 @@ pub fn ship_adds(v: &View, s: &Ship, it: &GearItem) -> Vec<(&'static str, String
     out
 }
 
+/// Приписки брони корпуса и приборов: метка, обычный микромодуль
+/// ([`mm_add`]) и особые ([`special_add`]). Микромодуль уже учтён в самой вещи при установке (`ai::buy`), особый — нет. У
+/// орудия приписки — [`Card::gun_add`].
 pub fn module_adds(v: &View, it: &GearItem) -> Vec<(String, i32, i32)> {
     if it.mm.is_none() && it.special.is_none() && it.extra.is_empty() {
         return Vec::new();
     }
-    let labels: &[(&str, &str)] = match it.kind {
-        43 => &[("Capacity", "bonFuel")],
-        44 => &[("Speed", "bonSpeed"), ("Parsec", "bonJump")],
-        45 => &[("Radius", "bonRadar")],
-        46 => &[("Percent", "bonScan")],
-        47 => &[("RecoverHitPoints", "bonDroid")],
-        48 => &[("PickUpSize", "bonHook"), ("Radius", "bonHookRadius")],
-        49 => &[("Percent", "bonDef")],
-        _ => return Vec::new(),
-    };
-    labels
-        .iter()
-        .filter_map(|&(label, key)| {
-            let mm = mm_bonus(v, it, key);
-            let special = if it.kind == TANK {
-                0
-            } else {
-                v.w.item_bonus(it, key)
-            };
+    parts(it)
+        .into_iter()
+        .filter_map(|(label, key, full)| {
+            let mm = mm_add(v, it, key, full);
+            let special = special_add(v, it, key, full);
             (mm != 0 || special != 0).then(|| (label.to_owned(), mm, special))
         })
         .collect()
@@ -171,11 +186,26 @@ fn signed(x: i32) -> String {
     format!("{x:+}")
 }
 
-/// Карточка предмета для игрока: у орудия и бака — свои правила чисел и цвета.
+/// Карточка предмета для игрока: у орудия и бака — свои правила чисел и цвета, у двигателя `max(0, З)`
+/// (без приписки микромодуля выходит `max(0, З − м)`), у захвата `SpeedMin` и `SpeedMax` — округлённые скорости по уровню
+/// цветом по умолчанию: записанные в предмете не показывают.
 pub fn view_card(v: &View, it: &GearItem) -> Card {
     let mut c = card(v, it);
     match it.kind {
         TANK => tank_tone(v, it, &mut c),
+        44 => {
+            for s in &mut c.stats {
+                s.value = s.value.max(0.0);
+            }
+        }
+        48 => {
+            for s in &mut c.stats {
+                if let ("SpeedMin" | "SpeedMax", Some(level)) = (s.label, s.level) {
+                    s.value = level.round_ties_even();
+                    s.tone = Some(0);
+                }
+            }
+        }
         WEAPON_FIRST..=WEAPON_LAST => gun_view(v, it, &mut c),
         _ => {}
     }
@@ -302,30 +332,26 @@ pub fn card(v: &View, it: &GearItem) -> Card {
             add("SpeedMax", |x| x.hook_max);
         }
         49 => {
-            let pct = |x: &GearItem| ((1.0 - x.defense.unwrap_or(1.0)) * 100.0).round_ties_even();
             let m = f64::from(mm_bonus(v, it, "bonDef"));
-            stats.push(stat("Percent", pct(it) - m, f.map(pct)));
+            stats.push(stat("Percent", defense_pct(it) - m, f.map(defense_pct)));
         }
         k if (WEAPON_FIRST..=WEAPON_LAST).contains(&k) => {
             add("MinDamage", |x| f64::from(x.dmg_min));
             add("MaxDamage", |x| f64::from(x.dmg_max));
             add("Radius", |x| f64::from(x.range));
-            let own = v.w.custom_of(it);
-            if let Some((count, max)) = it.ammo {
-                stats.push(stat("Count", f64::from(count), None));
-                stats.push(stat("MaxCount", f64::from(max), None));
+            // Боезапас и выстрелы — только у торпед и ракет, атаки — у любого орудия.
+            if v.w.missile_gun(it) {
+                if let Some((count, max)) = it.ammo {
+                    stats.push(stat("Count", f64::from(count), None));
+                    stats.push(stat("MaxCount", f64::from(max), None));
+                }
+                stats.push(stat("CntShots", gun_shots(v.w, it) as f64, None));
             }
-            // У обычных эти метки есть только в текстах ракет, у своих — и у прочих орудий.
-            if it.ammo.is_some() || own.is_some() {
-                use crate::ai::buy::Shot;
-                let shots = match crate::ai::buy::weapon_of(v.w, it).map(|w| w.0) {
-                    Some(Shot::Rocket(n) | Shot::Missile(n)) => n,
-                    _ => 1,
-                };
-                let attacks = own.map_or(1, |c| c.attacks.max(1));
-                stats.push(stat("CntShots", f64::from(shots), None));
-                stats.push(stat("CntAttacks", f64::from(attacks), None));
-            }
+            stats.push(stat(
+                "CntAttacks",
+                crate::combat::weapon_attacks(v.w, it) as f64,
+                None,
+            ));
         }
         _ => {}
     }
@@ -333,6 +359,28 @@ pub fn card(v: &View, it: &GearItem) -> Card {
         stats,
         fragility: v.w.item_fragility(it),
         ..Card::default()
+    }
+}
+
+/// Число выстрелов орудия для карточки и скриптов: число
+/// вида; у цепных и ракетных — с `bonShots` всех модулей, не меньше 1.
+pub(crate) fn gun_shots(w: &World, it: &GearItem) -> i64 {
+    use crate::ai::buy::Shot;
+    let custom = w.custom_of(it);
+    let shot = custom.map_or_else(
+        || w.rules.shop.guns.shot(it.kind),
+        |cw| Some(Shot::named(&cw.shot, cw.shots)),
+    );
+    let n = match (custom, shot) {
+        (Some(cw), _) => cw.shots.into(),
+        (_, Some(Shot::Rocket(n) | Shot::Missile(n) | Shot::Chain(n))) => n.into(),
+        _ => 1,
+    };
+    match shot {
+        Some(Shot::Rocket(_) | Shot::Missile(_) | Shot::Chain(_)) => {
+            (n + w.modules_sum(it, "bonShots")).max(1)
+        }
+        _ => n,
     }
 }
 

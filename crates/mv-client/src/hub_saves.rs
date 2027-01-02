@@ -45,39 +45,26 @@ pub fn room() -> Arc<Names> {
     Arc::clone(&g.get_or_insert_default().1)
 }
 
-/// Имя файла без знаков, которых Windows не примет, и без точки в начале; пустое — `None`.
-pub fn clean(name: &str) -> Option<String> {
-    let s: String = name
-        .chars()
-        .filter(|c| !"<>\"/\\:*?|".contains(*c) && !c.is_control())
-        .collect();
-    let s = s.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
-    let s = s.trim_end();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-/// Постоянные места: их файл заменяется всегда.
-fn fixed(name: &str) -> bool {
-    name == "AutoSave" || name == "TurnSave" || quick(name)
-}
-
-fn quick(name: &str) -> bool {
-    (1..=10).any(|k| name == mv_proto::quick_name(k))
-}
+pub use mv_server::clean_save_name as clean;
 
 /// Имена сохранений папки, кроме `but`.
-fn rows(dir: &Path, but: Option<&str>) -> Vec<String> {
+fn rows(dir: &Path, but: Option<&str>) -> std::io::Result<Vec<String>> {
     let but = but.map(str::to_lowercase);
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| {
-            (p.extension()).is_some_and(|x| x == savegame::EXT || x.eq_ignore_ascii_case("sav"))
-        })
-        .filter_map(|p| Some(p.file_stem()?.to_string_lossy().into_owned()))
-        .filter(|s| but.as_ref().is_none_or(|b| s.to_lowercase() != *b))
-        .collect()
+    std::fs::create_dir_all(dir)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case(savegame::EXT) || x.eq_ignore_ascii_case("sav"))
+            && let Some(stem) = p.file_stem()
+        {
+            let name = stem.to_string_lossy();
+            if but.as_ref().is_none_or(|b| name.to_lowercase() != *b) {
+                names.push(name.into_owned());
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn numbered(name: &str, rows: &[String]) -> String {
@@ -98,9 +85,14 @@ impl Names {
 
     /// Игрок сохраняет под именем `name`, выбрав заменить строку `replace`: что просить у сервера. Своей папки сервер не
     /// видит — заменять ему можно только то, что записано в этой же комнате.
-    pub fn ask(&self, name: &str, replace: Option<&str>, dir: &Path) -> (String, Option<String>) {
+    pub fn ask(
+        &self,
+        name: &str,
+        replace: Option<&str>,
+        dir: &Path,
+    ) -> std::io::Result<(String, Option<String>)> {
         let mut g = self.lock();
-        let mut taken = rows(dir, replace);
+        let mut taken = rows(dir, replace)?;
         // Ещё не дошедшие файлы этой комнаты.
         taken.extend(
             (g.local.values())
@@ -123,7 +115,7 @@ impl Names {
             local,
             replace: replace.map(str::to_string),
         });
-        (sent, old)
+        Ok((sent, old))
     }
 
     /// Сервер отказал: просьбы больше нет.
@@ -134,11 +126,16 @@ impl Names {
     /// Имя в папке игрока для записи `server` — по ответу «сохранено» или по пришедшему файлу, что раньше.
     pub fn local(&self, server: &str, dir: &Path) -> Option<String> {
         let name = clean(server)?;
-        if fixed(&name) {
-            return Some(name);
-        }
         let mut g = self.lock();
         let key = name.to_lowercase();
+        // Постоянное место — кроме просьбы ровно с этим именем: её место выбрал игрок.
+        if matches!(server, "AutoSave" | "TurnSave")
+            || server == name
+                && mv_server::fixed_save(&name)
+                && (g.asked.as_ref()).is_none_or(|a| clean(&a.sent).as_ref() != Some(&name))
+        {
+            return Some(name);
+        }
         // Своя просьба: ответ на неё — с той же основой имени.
         let base = |s: &str| {
             let s = clean(s).unwrap_or_default().to_lowercase();
@@ -153,7 +150,7 @@ impl Names {
             return Some(l.clone());
         }
         // Сохранил напарник: своё с тем же именем остаётся.
-        let mut taken = rows(dir, None);
+        let mut taken = rows(dir, None).ok()?;
         taken.extend(g.local.values().cloned());
         let free = !taken.iter().any(|t| t.to_lowercase() == key);
         let l = if free { name } else { numbered(&name, &taken) };
@@ -197,19 +194,6 @@ impl Names {
 }
 
 /// Прежние быстрые сохранения — на место дальше, с картинками: число мест — из своих настроек.
-fn shift_quick(dir: &Path) -> anyhow::Result<()> {
-    let slots = crate::screens::settings::live().quick_slots;
-    mv_server::shift_quick(dir, slots)?;
-    for k in (1..=slots.min(9)).rev() {
-        for ext in ["png", "map.png"] {
-            let to = dir.join(format!("{}.{ext}", mv_proto::quick_name(k + 1)));
-            let _ = std::fs::remove_file(&to);
-            let _ = std::fs::rename(dir.join(format!("{}.{ext}", mv_proto::quick_name(k))), to);
-        }
-    }
-    Ok(())
-}
-
 /// Сжатое сохранение — в файл `path`: сперва рядом и на диск, потом на место прежнего; занятый файл ждём. Не вышло —
 /// прежний остаётся.
 pub fn save_to(path: &Path, gz: &[u8]) -> Option<PathBuf> {
@@ -225,11 +209,12 @@ pub fn save_to(path: &Path, gz: &[u8]) -> Option<PathBuf> {
         f.write_all(&raw)?;
         f.sync_all()?;
         drop(f);
-        if path.file_stem().is_some_and(|s| s == "QuickSave") {
-            shift_quick(dir)?;
-        }
-        savegame::keep_foreign(path);
-        savegame::replace_file(&part, path)
+        let slots = if path.file_stem().is_some_and(|s| s == "QuickSave") {
+            crate::screens::settings::live().quick_slots
+        } else {
+            0
+        };
+        savegame::install_save(&part, path, slots, true)
     });
     match r {
         Ok(()) => {

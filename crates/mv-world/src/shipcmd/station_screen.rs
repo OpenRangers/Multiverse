@@ -721,15 +721,15 @@ impl World {
         let at = self.service_place(sid)?;
         let place = (at.kind, at.id);
         let have = self.service_nodes_of(st, sid, place);
-        if i64::from(need) > have {
-            let short = (i64::from(need) - have).clamp(0, i64::from(u16::MAX));
-            return Err(Reject::NeedNodes(short as u16));
+        if need > have {
+            let short = need.saturating_sub(have);
+            return Err(Reject::NeedNodes(short));
         }
         if need > 0 && !nodes {
             return Err(Reject::AskNodes(need, id));
         }
         self.st_repaired(sid, st, &[i], price);
-        self.spend_service_nodes_of(st, sid, place, i64::from(need));
+        self.spend_service_nodes_of(st, sid, place, need);
         self.wear_from_hand(st, id);
         Ok(())
     }
@@ -751,10 +751,7 @@ impl World {
         let mut total = 0i64;
         let mut fix = Vec::new();
         let (mut node_fix, mut node_sum) = (Vec::new(), 0i64);
-        for (i, it) in s.gear.equipment.iter().enumerate() {
-            if it.kind != HULL && Some(it.id) == hand {
-                continue;
-            }
+        for (i, it) in super::repair_equipment(&s.gear.equipment, hand) {
             let price = if it.kind == HULL {
                 hull_repair_price_with(factors, it)
             } else if (43..=WEAPON_LAST).contains(&it.kind)
@@ -789,7 +786,7 @@ impl World {
             let place = (at.kind, at.id);
             let need = ((node_sum as f64 * factors.workshop.nodes).round_ties_even() as i64).max(1);
             let short = need > self.service_nodes_of(st, sid, place);
-            let count = need.clamp(0, i64::from(u16::MAX)) as u16;
+            let count = need;
             match nodes {
                 None if short => return Err(Reject::AllNeedNodes(count)),
                 None => return Err(Reject::AskAllNodes(count)),

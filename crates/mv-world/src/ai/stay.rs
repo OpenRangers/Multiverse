@@ -217,30 +217,35 @@ pub(super) fn surrender_removed(v: &View, s: &mut Ship) -> bool {
 pub(super) fn sell_removed(v: &View, s: &mut Ship) -> Vec<u32> {
     let trade = super::buy::skill(v, s, 3);
     let nodes_kept = keeps_nodes(v, s);
-    let sells = |i: &GearItem, first: bool| {
-        !i.installed && !super::buy::protected(v.w, i) && !first && !(i.kind == 69 && nodes_kept)
+    let sells = |i: &GearItem| {
+        !i.installed && !super::buy::protected(v.w, i) && !(i.kind == 69 && nodes_kept)
     };
     let mut sold = Vec::new();
-    let mut money = i64::from(s.ai.money);
+    let mut sell = |s: &mut Ship, it: GearItem| {
+        let price = super::buy::residual_with(&v.w.rules.balance.factors, &it, trade);
+        s.ai.money = (i64::from(s.ai.money) + price).clamp(0, i64::from(u32::MAX)) as u32;
+        sold.push(it.id);
+        super::buy::note_sale(v, s, &it);
+    };
+    // Первый предмет трюма — корпус корабля, он не продаётся.
+    let mut k = 1;
+    while let Some(i) = s.gear.equipment.get(k) {
+        if sells(i) {
+            let it = s.gear.equipment.remove(k);
+            sell(s, it);
+        } else {
+            k += 1;
+        }
+    }
     let mut k = 0;
-    s.gear.equipment.retain(|i| {
-        let go = sells(i, k == 0);
-        k += 1;
-        if go {
-            money += super::buy::residual_with(&v.w.rules.balance.factors, i, trade);
-            sold.push(i.id);
+    while let Some(i) = s.gear.artifacts.get(k) {
+        if sells(i) {
+            let it = s.gear.artifacts.remove(k);
+            sell(s, it);
+        } else {
+            k += 1;
         }
-        !go
-    });
-    s.gear.artifacts.retain(|i| {
-        let go = sells(i, false);
-        if go {
-            money += super::buy::residual_with(&v.w.rules.balance.factors, i, trade);
-            sold.push(i.id);
-        }
-        !go
-    });
-    s.ai.money = money.clamp(0, i64::from(u32::MAX)) as u32;
+    }
     sold
 }
 
@@ -257,7 +262,7 @@ fn unbought(v: &View, s: &Ship) -> super::buy::Bought {
         bought: Vec::new(),
         sold: Vec::new(),
         taken: Vec::new(),
-        wear_log: Vec::new(),
+        wear_log: Default::default(),
     }
 }
 
@@ -362,7 +367,19 @@ fn buy_then(
             h.hp = hp;
         }
         if sets {
-            let (offers, bought) = super::buy::purchase_stored(v, &cur, seller, stored);
+            // Ранний прогресс (у станции до покупки) уже мог выдать опыт от генератора галактики.
+            let mut draws = seller.draws(v);
+            if let Some(g) = patch.progress.as_ref().and_then(|p| p.galaxy_rng) {
+                draws[2] = g;
+            }
+            let (offers, bought) =
+                super::buy::purchase_stored(v, &cur, seller, stored, patch.next_item_id(v), draws);
+            // Последнее состояние хранит набор. Если набора нет, остаётся состояние прогресса.
+            if !offers.is_empty()
+                && let Some(p) = &mut patch.progress
+            {
+                p.galaxy_rng = None;
+            }
             patch.offers = offers;
             if let Some(mut b) = bought {
                 patch.wear_log.append(&mut b.wear_log);
@@ -389,7 +406,7 @@ fn buy_then(
             patch.income = super::buy::income(v, &cur, p);
         }
     } else if sets {
-        let set = seller.offer_set(v, s, &seller.draws(v), v.next_item_id());
+        let set = seller.offer_set(v, s, &seller.draws(v), patch.next_item_id(v));
         patch.offers = set.into_iter().collect();
     }
     true
@@ -544,7 +561,7 @@ fn ranger_center(v: &View, s: &Ship, patch: &mut Patch) -> Option<Ship> {
             bought: Vec::new(),
             sold: Vec::new(),
             taken: Vec::new(),
-            wear_log: Vec::new(),
+            wear_log: Default::default(),
         });
     }
     Some(t)
@@ -634,7 +651,7 @@ fn mend(v: &View, s: &Ship, limit: f64, how: Mend, patch: &mut Patch) -> Option<
         bought: Vec::new(),
         sold: Vec::new(),
         taken: Vec::new(),
-        wear_log: Vec::new(),
+        wear_log: Default::default(),
     });
     Some(cur)
 }
@@ -765,7 +782,7 @@ fn lift(v: &View, s: &Ship) -> Act {
 }
 
 /// Военная база «в переходе»: звезда перелёта задана, а база ещё не в ней или не в обычном космосе.
-fn base_moves(v: &View, b: &Ship) -> bool {
+pub(crate) fn base_moves(v: &View, b: &Ship) -> bool {
     let z = b.ai.station_fly_to.0;
     b.is_station() && v.w.station_kind(b.id) == "WB" && z != 0 && (b.star != z || !v.in_space(b))
 }

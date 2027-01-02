@@ -44,7 +44,7 @@ impl World {
         if !ok_spot {
             return Err(Reject::NoItem);
         }
-        if matches!(op, StackOp::Drop | StackOp::Sell) && it.no_drop {
+        if matches!(op, StackOp::Drop | StackOp::Sell | StackOp::ToStorageAt(_)) && it.no_drop {
             return Err(Reject::NoDrop);
         }
         if op == StackOp::Sell {

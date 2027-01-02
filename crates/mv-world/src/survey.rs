@@ -186,6 +186,9 @@ impl World {
             if !crew.is_subset(taken) {
                 let mut item = self.planets[&pid].finds[seen.index].item.clone();
                 item.id = self.take_item_id();
+                if item.kind == crate::loot::TRANCLUCATOR {
+                    self.copy_packed_drone(id, item.id);
+                }
                 return Some(item);
             }
         }
@@ -207,7 +210,10 @@ impl World {
         let mut opened = 0;
         for (k, step) in speed.into_iter().enumerate() {
             let old = done[k];
-            let new = (old + i32::from(step)).min(p.surface[2 * k]).max(old);
+            let new = old
+                .saturating_add(i32::from(step))
+                .min(p.surface[2 * k])
+                .max(old);
             if new == old {
                 continue;
             }

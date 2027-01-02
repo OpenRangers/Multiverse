@@ -197,16 +197,27 @@ fn greetings(lang: &BlockPar) -> Vec<(u32, BTreeMap<String, String>)> {
         .get("CountGovGreetings")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(120);
-    (0..count)
-        .filter_map(|n| {
-            let b = g.block(&n.to_string())?;
+    // Даже у разреженного списка с ошибочно огромным Count перебираем
+    // только существующие номера. Как у поиска по имени, первый блок выигрывает.
+    let mut present = BTreeMap::new();
+    for (key, block) in g.blocks() {
+        if let Ok(n) = key.parse::<u32>()
+            && n < count
+            && key == n.to_string()
+        {
+            present.entry(n).or_insert(block);
+        }
+    }
+    present
+        .into_iter()
+        .map(|(n, b)| {
             let fields = b
                 .items
                 .iter()
                 .filter(|it| !it.name.starts_with("Text"))
                 .filter_map(|it| Some((it.name.clone(), it.value.as_param()?.trim().to_string())))
                 .collect();
-            Some((n, fields))
+            (n, fields)
         })
         .collect()
 }
@@ -221,18 +232,44 @@ const SKILL_NAMES: [&str; 6] = [
     "sLeadership",
 ];
 
-/// Таблицы заданий из `Lang.dat`; нет блока `Quest` — пусто.
-fn quest_cfg(lang: &BlockPar) -> QuestCfg {
-    let nums = |k: &str| -> Vec<i32> {
-        lang.get(&format!("Quest.{k}")).map_or_else(Vec::new, |v| {
-            v.split(',').map(|t| int(Some(t.trim()))).collect()
-        })
+/// Строгое целое: слева допустимы пробелы, внутри и справа — нет.
+fn strict_int(path: &str, text: &str) -> Result<i32> {
+    let err = || Error::Other(format!("Lang.dat: {path} = «{text}» — нужно целое число"));
+    let s = text.trim_start();
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if let Some(hex) = body
+        .strip_prefix('$')
+        .or_else(|| body.strip_prefix("0x"))
+        .or_else(|| body.strip_prefix("0X"))
+    {
+        if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(err());
+        }
+        let n = u32::from_str_radix(hex, 16).map_err(|_| err())?;
+        return Ok(if s.starts_with('-') {
+            n.wrapping_neg()
+        } else {
+            n
+        } as i32);
+    }
+    s.parse::<i32>().map_err(|_| err())
+}
+
+fn integers(lang: &BlockPar, path: &str) -> Result<Vec<i32>> {
+    let Some(value) = lang.get(path) else {
+        return Ok(Vec::new());
     };
+    value.split(',').map(|v| strict_int(path, v)).collect()
+}
+
+/// Таблицы заданий из `Lang.dat`; нет блока `Quest` — пусто.
+fn quest_cfg(lang: &BlockPar) -> Result<QuestCfg> {
+    let nums = |k: &str| integers(lang, &format!("Quest.{k}"));
     let mut q = QuestCfg {
-        turns: nums("QuestTurns"),
-        money_base: nums("QuestMoneyBase"),
-        money_perc: nums("QuestMoneyPerc"),
-        points: nums("QuestPoints"),
+        turns: nums("QuestTurns")?,
+        money_base: nums("QuestMoneyBase")?,
+        money_perc: nums("QuestMoneyPerc")?,
+        points: nums("QuestPoints")?,
         ..QuestCfg::default()
     };
     if let Some(info) = lang.block("Quest.Info") {
@@ -271,7 +308,7 @@ fn quest_cfg(lang: &BlockPar) -> QuestCfg {
         }
     }
     let Some(letters) = lang.block("Quest.SendLetter") else {
-        return q;
+        return Ok(q);
     };
     let count = counter("Quest.SendLetter.Count", letters.get("Count"));
     for n in 0..count {
@@ -300,7 +337,7 @@ fn quest_cfg(lang: &BlockPar) -> QuestCfg {
         }
         q.letters.push(l);
     }
-    q
+    Ok(q)
 }
 
 /// Больше записей в блоке `Lang.dat` не бывает: лишние нули в счётчике мода съедали всю память.
@@ -487,21 +524,16 @@ impl MotionCfg {
                 .collect(),
             ship_names: BTreeMap::new(),
             script_protect: BTreeMap::new(),
-            quests: quest_cfg(lang),
+            quests: quest_cfg(lang)?,
             skill_points: SKILL_NAMES
                 .iter()
-                .map(|n| {
-                    lang.get(&format!("Skills.{n}.Points"))
-                        .map_or_else(Vec::new, |v| {
-                            v.split(',').map(|t| int(Some(t.trim()))).collect()
-                        })
-                })
-                .collect(),
+                .map(|n| integers(lang, &format!("Skills.{n}.Points")))
+                .collect::<Result<Vec<_>>>()?,
             greetings: greetings(lang),
             robots: robots(lang),
             faces: Vec::new(),
         };
-        item_tables(lang, &mut cfg.item_levels, &mut cfg.item_avg_size);
+        item_tables(lang, &mut cfg.item_levels, &mut cfg.item_avg_size)?;
         if let Some(b) = lang.block("ShipName") {
             name_lists(b, "", &mut cfg.ship_names);
         }
@@ -518,8 +550,17 @@ impl MotionCfg {
             numbered.sort_by_key(|t| t.0);
             for (i, (_, name, b)) in numbered.into_iter().enumerate() {
                 let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                let p = |k: &str| b.get(k).map(str::trim);
-                let percent = |k: &str| p(k).map_or(100, |v| int(Some(v)));
+                let p = |k: &str| b.get(k).map(str::trim).filter(|s| !s.is_empty());
+                let flag = |k: &str| p(k).is_some_and(|v| digits(v) != 0);
+                let number = |k: &str| {
+                    b.get(k)
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|v| strict_int(&format!("MicroModuls.{name}.{k}"), v))
+                        .transpose()
+                };
+                let priority = number("Priority")?.unwrap_or(100);
+                let size = number("Size")?.unwrap_or(100);
+                let cost = number("Cost")?.unwrap_or(100);
                 let title = p("Name").unwrap_or("");
                 let title = title
                     .strip_prefix('"')
@@ -537,28 +578,27 @@ impl MotionCfg {
                     hash: crc32(&utf16),
                     name: title.to_string(),
                     text,
-                    special: int(p("Special")) != 0,
-                    block_imp: int(p("BlockImp")) != 0,
+                    special: flag("Special"),
+                    block_imp: flag("BlockImp"),
                     akrin: ["bonExtraAkrinEff", "bonExtraAkrinPenalty"]
                         .iter()
                         .filter_map(|k| p(k).map(by_digits))
                         .any(|x| x != 0.0),
-                    priority: percent("Priority"),
+                    priority,
                     equipments: list(p("Equipments")),
                     owners: list(p("Owner")),
-                    size: percent("Size"),
-                    cost: percent("Cost"),
+                    size,
+                    cost,
                     custom_tag: p("CustomTag").unwrap_or("").to_string(),
                     kind_graph: int(p("KindGraph")),
                     ruins: list(p("Ruins")),
-                    racial: int(p("RacialRestriction")) != 0,
-                    fragility: percent("Fragility"),
+                    racial: flag("RacialRestriction"),
+                    fragility: number("Fragility")?.unwrap_or(100),
                     fragility_by_class: [
-                        "FragilityEnergy",
-                        "FragilityMissile",
-                        "FragilitySplinter",
-                    ]
-                    .map(|key| p(key).map(|v| int(Some(v)))),
+                        number("FragilityEnergy")?,
+                        number("FragilityMissile")?,
+                        number("FragilitySplinter")?,
+                    ],
                     text_replace: b
                         .items
                         .iter()
@@ -566,15 +606,15 @@ impl MotionCfg {
                         .filter_map(|it| it.value.as_param())
                         .collect(),
                 });
-                if int(p("Special")) != 0 && int(p("OnPlanets")) != 0 {
+                if flag("Special") && flag("OnPlanets") {
                     cfg.planet_modules.push(PlanetModule {
                         index: i as i32 + 1,
                         hash: crc32(&utf16),
                         equipments: list(p("Equipments")),
                         owners: list(p("Owner")),
-                        priority: percent("Priority"),
-                        size: percent("Size"),
-                        cost: percent("Cost"),
+                        priority,
+                        size,
+                        cost,
                     });
                 }
                 let mut bon = BTreeMap::new();
@@ -588,8 +628,9 @@ impl MotionCfg {
                     };
                     if it.name.starts_with("bonExtraAkrin") {
                         bon.insert(it.name.clone(), akrin_bonus(v));
-                    } else if let Ok(x) = v.trim().parse::<f64>() {
-                        bon.insert(it.name.clone(), x.round() as i32);
+                    } else if !v.trim().is_empty() {
+                        let path = format!("MicroModuls.{name}.{}", it.name);
+                        bon.insert(it.name.clone(), strict_int(&path, v)?);
                     }
                 }
                 let mods = p("WeaponMods").unwrap_or("").to_string();
@@ -799,9 +840,13 @@ pub(super) fn hull_series(lang: &BlockPar) -> Vec<HullSeries> {
 /// Нужны и при подключении установки к партии со старой таблицей предметов.
 pub fn balance_tables(lang: &BlockPar) -> BTreeMap<String, Vec<f64>> {
     let mut levels = BTreeMap::new();
-    item_tables(lang, &mut levels, &mut BTreeMap::new());
+    if let Err(e) = item_tables(lang, &mut levels, &mut BTreeMap::new()) {
+        eprintln!("{e}");
+        return BTreeMap::new();
+    }
     levels.retain(|k, _| {
         k.starts_with("Hull.mFragilityBy")
+            || k == "GalaxyNews.MaxCntPlanetNews"
             || k.starts_with("Artefacts.")
             || k.ends_with(".TechLevel")
     });
@@ -831,7 +876,13 @@ fn item_tables(
     lang: &BlockPar,
     levels: &mut BTreeMap<String, Vec<f64>>,
     avg: &mut BTreeMap<String, f64>,
-) {
+) -> Result<()> {
+    if let Some(n) = lang
+        .get("GalaxyNews.MaxCntPlanetNews")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        levels.insert("GalaxyNews.MaxCntPlanetNews".into(), vec![f64::from(n)]);
+    }
     if let Some(b) = lang.block("Artefacts.NumericValues") {
         for key in [
             "MinTransmitterPower",
@@ -848,7 +899,7 @@ fn item_tables(
         }
     }
     let Some(items) = lang.block("Items") else {
-        return;
+        return Ok(());
     };
     for it in &items.items {
         let Some(b) = it.value.as_block() else {
@@ -913,19 +964,19 @@ fn item_tables(
             let real = p.name == "mDef"
                 || p.name.starts_with("mFragility")
                 || p.name.starts_with("mSpeed") && it.name == "CargoHook";
-            let read = |t: &str| {
-                if real {
-                    Some(by_digits(t))
-                } else {
-                    t.trim().parse::<f64>().ok()
-                }
+            let key = format!("{}.{}", it.name, p.name);
+            let nums = if real {
+                v.split(',').map(by_digits).collect()
+            } else {
+                let path = format!("Items.{key}");
+                v.split(',')
+                    .map(|t| strict_int(&path, t).map(f64::from))
+                    .collect::<Result<_>>()?
             };
-            let nums: Option<Vec<f64>> = v.split(',').map(read).collect();
-            if let Some(nums) = nums {
-                levels.insert(format!("{}.{}", it.name, p.name), nums);
-            }
+            levels.insert(key, nums);
         }
     }
+    Ok(())
 }
 
 impl Default for MotionCfg {

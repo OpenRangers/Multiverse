@@ -1,5 +1,5 @@
 use crate::forms::{build, res::Res};
-use crate::matrixnet::kit;
+use crate::matrixnet::{kit, prepare};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -218,7 +218,8 @@ pub fn parse_result(text: &str) -> Outcome {
 
 /// Комплекта нет — что сказать игроку.
 pub const NO_KIT: &str = "Не найден MatrixNet для планетарных боёв: он лежит в папке MatrixNet рядом с \
-                          Multiverse.exe — переустановите комплект Multiverse.";
+                          Multiverse.exe. Если папка на месте, MatrixNet.exe мог убрать антивирус: верните файл из \
+                          карантина или переустановите комплект Multiverse.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Engine {
@@ -227,7 +228,8 @@ struct Engine {
 }
 
 /// Найти движок (см. шапку): `MV_MATRIX_EXE` с рабочим каталогом `game`, иначе первый готовый комплект из
-/// [`kit::candidates`] (сохранённая папка — первой). Комплект есть, но не готов — его текст (что сделать игроку).
+/// [`kit::candidates`] (сохранённая папка — первой). Комплект есть, но не готов — его текст (что сделать игроку); свой
+/// готовится сам ([`prepare::ready`]), и чужого вместо него не берём: у партии один движок боя.
 fn find(saved: &str, game: Option<&Path>) -> Result<Engine, String> {
     if let Some(exe) = std::env::var_os("MV_MATRIX_EXE")
         .map(PathBuf::from)
@@ -243,8 +245,9 @@ fn find(saved: &str, game: Option<&Path>) -> Result<Engine, String> {
     let saved = (!saved.is_empty()).then(|| PathBuf::from(saved));
     let mut why = None;
     for root in kit::candidates(saved.as_deref(), game) {
-        match kit::ready(&root) {
+        match prepare::ready(&root, game) {
             Ok(exe) => return Ok(Engine { exe, cwd: root }),
+            Err(e) if prepare::running(&root) => return Err(e),
             Err(e) => {
                 why.get_or_insert(e);
             }
@@ -254,7 +257,7 @@ fn find(saved: &str, game: Option<&Path>) -> Result<Engine, String> {
 }
 
 /// Найденный движок (поиск обходит диски — не чаще раза в несколько секунд): ключ — сохранённая папка комплекта и
-/// папка игры; найденный держится, пока файл движка на месте, отказ — 5 с.
+/// папка игры; найденный держится, пока файл движка на месте, отказ — 5 с (комплект мог приготовиться).
 type Found = (String, Option<PathBuf>, Instant, Result<Engine, String>);
 static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 
@@ -368,17 +371,26 @@ pub fn start(
     res: &Res,
     game: &Path,
     lang: &str,
-    id: Option<&str>,
+    id: &str,
     map: &str,
     dif: i32,
 ) -> Result<Battle, String> {
+    let (id, number) = menu_map(id);
     launch(
         game,
         |result| task(res, id, map, dif, lang, result),
-        id.and_then(|n| n.trim().parse().ok()),
+        number,
         dif,
         Vec::new(),
         |_| {},
+    )
+}
+
+/// Для текстов нужно полное имя блока, для отметки — только его цифры. У карт с диска блока нет.
+fn menu_map(id: &str) -> (Option<&str>, Option<usize>) {
+    (
+        (!id.trim().is_empty()).then_some(id),
+        super::load_battle::number(id),
     )
 }
 
@@ -433,6 +445,23 @@ fn prepare_record(dir: &Path, net: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Каталог одного запуска. Создание атомарно и при общем профиле двух клиентов,
+/// и после повторного использования номера процесса.
+fn battle_dir(base: &Path) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(base)?;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("run-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Процесс боя: задание `task(файл итога)` в папке `Battle` пользователя, окно и графика — по настройкам боёв
 /// ([`super::settings::robot_ini`]); `prep(папка)` — до запуска (портреты мест рядом с ini).
 fn launch(
@@ -449,6 +478,7 @@ fn launch(
         .join("Battle");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     prepare_record(&dir, &net)?;
+    let dir = battle_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let result = dir.join("result.txt");
     drop_result(&result)?;
     let task_path = dir.join("task.txt");
@@ -553,7 +583,8 @@ pub fn save_win(number: usize, dif: i32, time: i64) -> std::io::Result<()> {
         return Ok(());
     };
     let path = dir.join("robotcomplate.dat");
-    let old = super::menu_quest::read_file(&path)?;
-    let ints = mark(&super::menu_quest::read_ints(&old), number, dif, time);
-    crate::safe_file::write(&path, &super::menu_quest::write_ints(&ints))
+    super::menu_quest::update_wins(&path, |old| {
+        let ints = mark(&super::menu_quest::read_ints(old), number, dif, time);
+        Some(super::menu_quest::write_ints(&ints))
+    })
 }

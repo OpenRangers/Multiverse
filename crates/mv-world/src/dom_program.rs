@@ -248,7 +248,7 @@ impl World {
     /// `Si[1, 3](N)`. Выбросил — полный пересчёт показателей, кроме корабля игрока.
     pub(crate) fn dom_drop_n(&mut self, k: ShipId, n: Option<i32>) {
         let count = n.unwrap_or_else(|| si(1, self.rules.balance.deployment.dropped, self.day));
-        let capital = self.ai.avg_capital;
+        let capital = f64::from(self.ai.avg_capital) * self.rule_mult(12);
         let Some(s) = self.ships.get_mut(&k) else {
             return;
         };
@@ -257,9 +257,8 @@ impl World {
         }
         let mut rng = ShipRng(s.ai.rng);
         let kind = s.look.dominator.map_or(0, |d| usize::from(d.0.min(7)));
-        let unit = f64::from(
-            (crate::combat::rd(f64::from(capital)) / self.rules.balance.deployment.unit).max(1),
-        );
+        let unit =
+            f64::from((crate::combat::rd(capital) / self.rules.balance.deployment.unit).max(1));
         // Каждый сброшенный вылетает тут же, как выпадение при гибели: точка — тяги того же генератора, 45 у
         // надетого и 33, прочие ещё в трюме.
         let (mut dropped, mut later) = (0, None);

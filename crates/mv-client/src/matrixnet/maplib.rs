@@ -165,10 +165,7 @@ pub fn content_problem(kind: Kind, ext: &str, d: &[u8]) -> Option<&'static str> 
     let le = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
     match (kind, ext) {
         (Kind::Mod, _) => None,
-        (Kind::Map, _) => match mapfile::sides_from(d) {
-            Some((s, _)) if s.len() >= 2 => None,
-            _ => Some("это не карта на две стороны"),
-        },
+        (Kind::Map, _) => (!mapfile::map_sane(d)).then_some("это не карта на две стороны"),
         (_, ".png") => {
             if d.len() < 24 || d[..8] != [0x89, b'P', b'N', b'G', 13, 10, 26, 10] {
                 Some("это не PNG")
@@ -497,6 +494,7 @@ impl ModLib {
 
     /// Чего карте не хватает — просить; итог — в `map_done` (`CloudEnsure`).
     pub fn map_ensure(&mut self, mods: &Mods, e: &LibMap, purpose: Purpose) {
+        self.replace_map_request(&e.path, &e.sha);
         let root = mods.root.clone();
         let mut g = MapGoal {
             map: e.clone(),
@@ -513,7 +511,7 @@ impl ModLib {
             None => g.failed = Some(format!("путь карты не по правилам: {}", e.path)),
             Some(local) if local.is_file() => {
                 if self.local_sha(&local) != e.sha {
-                    if self.ours_has(&root, &e.path) {
+                    if self.ours_has(&root, &e.path, &local) {
                         want = Some(local);
                     } else {
                         g.failed = Some(format!("у вас другая версия карты {}", e.name));

@@ -169,7 +169,7 @@ impl World {
             .iter()
             .find(|i| i.id == module && i.kind == MODULE && !i.installed)
             .cloned();
-        let (m, stored) = match in_hold {
+        let (m, mut stored) = match in_hold {
             Some(m) => (m, None),
             None => {
                 let Some(super::Spot::Store(i)) = self.find_held(me, sid, module) else {
@@ -202,8 +202,8 @@ impl World {
         if (in_hold && s.hyper) || !self.module_fits(&m, &it) {
             return Err(Reject::NoUse);
         }
-        let pos =
-            m.mm.and_then(|r| usize::try_from(r.index - 1).ok())
+        let mut pos =
+            m.mm.and_then(|r| usize::try_from(r.index.checked_sub(1)?).ok())
                 .ok_or(Reject::NoUse)?;
         // П. 1 «Да»: событие 42 — итог не читается; после кода предмет и модуль берутся заново.
         if self.act_codes_exist() {
@@ -220,17 +220,35 @@ impl World {
             let Some(k2) = s.gear.equipment.iter().position(|i| i.id == item) else {
                 return Ok(());
             };
-            let still = match stored {
-                Some(i) => self
-                    .stored_items
-                    .get(i)
-                    .is_some_and(|x| x.item.id == module),
-                None => s.gear.equipment.iter().any(|i| i.id == module),
+            it = s.gear.equipment[k2].clone();
+            // Событие могло сдвинуть ячейку склада или изменить сам модуль.
+            let actual = if stored.is_some() {
+                let Some(super::Spot::Store(i)) = self.find_held(me, sid, module) else {
+                    return Ok(());
+                };
+                stored = Some(i);
+                &self.stored_items[i].item
+            } else {
+                let Some(m) = s
+                    .gear
+                    .equipment
+                    .iter()
+                    .find(|i| i.id == module && !i.installed)
+                else {
+                    return Ok(());
+                };
+                m
             };
-            if !still {
+            if actual.kind != MODULE || !self.module_fits(actual, &it) {
                 return Ok(());
             }
-            it = s.gear.equipment[k2].clone();
+            let Some(current) = actual
+                .mm
+                .and_then(|r| usize::try_from(r.index.checked_sub(1)?).ok())
+            else {
+                return Ok(());
+            };
+            pos = current;
             k = k2;
         }
         let t = self

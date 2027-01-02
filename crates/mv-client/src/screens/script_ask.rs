@@ -299,11 +299,26 @@ fn icon(buttons: u32) -> Icon {
     }
 }
 
+/// Сдвиг задаёт сценарий. Рамка и кнопки должны остаться на экране.
+fn window_pos(size: (i32, i32), (w, h): (i32, i32), d: (i32, i32)) -> Rect {
+    let axis = |screen: i32, side: i32, delta: i32| {
+        let max = (i64::from(screen) - i64::from(side)).max(0);
+        (i64::from(screen / 2) - i64::from(side / 2) + i64::from(delta)).clamp(0, max) as i32
+    };
+    Rect::new(axis(size.0, w, d.0), axis(size.1, h, d.1), w, h)
+}
+
 /// Сдвиг окна-сообщения на `dx`, `dy` (все дети корня: окно и «лампа»).
 fn shift(f: &mut Form, dx: i32, dy: i32) {
     if (dx, dy) == (0, 0) {
         return;
     }
+    let Some(win) = f.find("MessageBox") else {
+        return;
+    };
+    let n = &f.nodes[win];
+    let at = window_pos(f.size, n.size, (dx, dy));
+    let (dx, dy) = (at.x - n.pos.0, at.y - n.pos.1);
     for id in 1..f.nodes.len() {
         if f.nodes[id].parent == Some(0) {
             f.nodes[id].pos.0 += dx;
@@ -420,7 +435,7 @@ fn text_win(
         .collect();
     let (w, h) = (round_frame(300, CORNERS.0), round_frame(100, CORNERS.1));
     let mut f = Form::blank("TextBox", size);
-    let at = Rect::new(size.0 / 2 + d.0 - w / 2, size.1 / 2 + d.1 - h / 2, w, h);
+    let at = window_pos(size, (w, h), d);
     let win = f.add_child(0, Kind::Window, at, 0.0);
     f.nodes[win].name = "MessageBox".into();
     let style = build::style(&res.cfg, "Style.Window.2MessageBox");
@@ -595,7 +610,7 @@ fn list_win(res: &Res, size: (i32, i32), title: &str, items: &[String], d: (i32,
     // Заданный размер — до раскладки углов и целых звеньев рамки.
     let (w, h) = (round_frame(250, CORNERS.0), round_frame(400, CORNERS.1));
     let mut f = Form::blank("ListBox", size);
-    let at = Rect::new(size.0 / 2 + d.0 - w / 2, size.1 / 2 + d.1 - h / 2, w, h);
+    let at = window_pos(size, (w, h), d);
     let win = f.add_child(0, Kind::Window, at, 0.0);
     f.nodes[win].name = "ListBox".into();
     let style = build::style(&res.cfg, "Style.Window.2MessageBox");
@@ -808,7 +823,15 @@ impl ScriptWin {
                 items,
                 dx,
                 dy,
-            } => Win::List(list_win(res, size, title, items, (*dx, *dy))),
+            } => {
+                let list = list_win(res, size, title, items, (*dx, *dy));
+                let win = list.form.find("ListBox")?;
+                let (w, h) = list.form.nodes[win].size;
+                if size.0 < w || size.1 < h {
+                    return None;
+                }
+                Win::List(list)
+            }
             ScriptAsk::Message {
                 text,
                 buttons,
@@ -954,6 +977,9 @@ impl ScriptWin {
             && !n.drag
         {
             n.step(-i64::from(lines.signum()));
+        }
+        if let Win::Msg { m, .. } = &mut self.win {
+            m.wheel(lines);
         }
         if let Win::List(l) = &mut self.win {
             l.wheel(lines);

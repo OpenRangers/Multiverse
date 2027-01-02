@@ -110,6 +110,10 @@ pub struct Live {
     /// индивидуальный и приватные — при создании или загрузке следующей партии.
     pub private_survey: bool,
     pub private_probes: bool,
+    /// «Переход на сторону пиратов» `MvPrivateClanSide` и «Прогресс сюжета пиратов» `MvPrivateClanStory`:
+    /// у каждого игрока свои — при создании или загрузке следующей партии.
+    pub private_clan_side: bool,
+    pub private_clan_story: bool,
     /// «Штраф за гибель» `MvDeathPenalty` 1…6, 6 — «спасательная капсула»: при создании или загрузке
     /// следующей партии ([`Live::death`]).
     pub death_penalty: u8,
@@ -172,6 +176,8 @@ pub const TURN_TIMER_MAX: i32 = 600;
 /// Таймер хода партии (вкладка «Мультиплеер»): ручка своего сервера у хоста; у вошедшего — признак и значение хоста.
 #[derive(Default)]
 struct PartyCfg {
+    /// Изменение пароля действительно только до сброса этого подключения.
+    pending_lock: Option<String>,
     knob: Option<Arc<AtomicU64>>,
     chat_knob: Option<Arc<std::sync::atomic::AtomicBool>>,
     joined: bool,
@@ -184,6 +190,7 @@ struct PartyCfg {
     host_private_maps: bool,
     host_private_survey: bool,
     host_private_probes: bool,
+    host_private_clan: (bool, bool),
     /// Правило гибели партии хоста, у вошедшего.
     host_death: Option<(u8, bool, u16)>,
     /// Ручка режима ходов своего сервера.
@@ -317,6 +324,11 @@ pub fn party_seen_maps(private: bool) {
 /// настройки не меняются.
 pub fn party_seen_survey(survey: bool, probes: bool) {
     let _ = party_with(|p| (p.host_private_survey, p.host_private_probes) = (survey, probes));
+}
+
+/// Переход на сторону пиратов и прогресс сюжета клана загруженной партии у вошедшего — значения хоста.
+pub fn party_seen_clan(side: bool, story: bool) {
+    let _ = party_with(|p| p.host_private_clan = (side, story));
 }
 
 /// Таймер хода партии от сервера (`Welcome`, `Waiting`).
@@ -603,6 +615,8 @@ pub fn live_from(own: Option<&str>, template: &str) -> Live {
         private_maps: val("MvPrivateMaps") != 0,
         private_survey: val("MvPrivateSurvey") != 0,
         private_probes: val("MvPrivateProbes") != 0,
+        private_clan_side: val("MvPrivateClanSide") != 0,
+        private_clan_story: val("MvPrivateClanStory") != 0,
         death_penalty: old_capsule(val("MvDeathPenalty"), text, template)
             .clamp(1, i32::from(DEATH_CAPSULE)) as u8,
         capsule_days: val("MvCapsuleDays").clamp(0, 365) as u16,
@@ -875,12 +889,17 @@ pub fn server() -> Option<String> {
     server_addr(&v)
 }
 
-/// Новый пароль партии после «Применить», ещё не отданный своей идущей партии.
-static PARTY_LOCK: Mutex<Option<String>> = Mutex::new(None);
+impl PartyCfg {
+    fn change_lock(&mut self, value: String) {
+        if self.knob.is_some() || (self.joined && self.owner) {
+            self.pending_lock = Some(value);
+        }
+    }
+}
 
 /// Пароль, который хозяин сменил в настройках: забирает идущая партия.
 pub fn take_party_lock() -> Option<String> {
-    PARTY_LOCK.lock().ok()?.take()
+    party_with(|p| p.pending_lock.take()).flatten()
 }
 
 /// Действующий пароль: включён и не пуст.
@@ -932,6 +951,9 @@ pub fn server_addr(v: &str) -> Option<String> {
     let v = v.trim();
     if v.is_empty() {
         return None;
+    }
+    if let Ok(ip) = v.parse::<std::net::IpAddr>() {
+        return Some(std::net::SocketAddr::new(ip, 27215).to_string());
     }
     let has_port = v
         .rsplit_once(':')
@@ -1278,6 +1300,8 @@ const MV_STORAGE: &[Opt] = &[(0, "MvStoreShared", ""), (1, "MvStorePersonal", ""
 const MV_MAPS: &[Opt] = &[(0, "MvMapsShared", ""), (1, "MvMapsPersonal", "")];
 const MV_SURVEY: &[Opt] = &[(0, "MvSurveyRace", ""), (1, "MvSurveyPersonal", "")];
 const MV_PROBES: &[Opt] = &[(0, "MvProbesShared", ""), (1, "MvProbesPersonal", "")];
+const MV_CLAN_SIDE: &[Opt] = &[(0, "MvClanSideAll", ""), (1, "MvClanSideOwn", "")];
+const MV_CLAN_STORY: &[Opt] = &[(0, "MvClanStoryShared", ""), (1, "MvClanStoryOwn", "")];
 const MV_DEATH: &[Opt] = &[
     (1, "MvDeath1", ""),
     (2, "MvDeath2", ""),
@@ -1727,6 +1751,22 @@ const MULTI: &[Def] = &[
         MV_PROBES,
         0,
     ),
+    // Пиратский клан: на его сторону переходит вся партия или каждый сам; сюжет, звание и очки — одни на
+    // партию или у каждого свои.
+    radio(
+        "MvPrivateClanSide",
+        "MvPrivateClanSide",
+        Conv::Num,
+        MV_CLAN_SIDE,
+        0,
+    ),
+    radio(
+        "MvPrivateClanStory",
+        "MvPrivateClanStory",
+        Conv::Num,
+        MV_CLAN_STORY,
+        0,
+    ),
     yn("MvChat", 1),
     yn("MvBattleLogs", 1),
     radio("MvDeathPenalty", "MvDeathPenalty", Conv::Num, MV_DEATH, 2),
@@ -1781,35 +1821,38 @@ const M_MAPS: usize = 4;
 /// Строки прогресса исследования планет и зондов с находками.
 const M_SURVEY: usize = 5;
 const M_PROBES: usize = 6;
-const M_CHAT: usize = 7;
-const M_LOGS: usize = 8;
+/// Строки перехода к пиратам и их сюжета.
+const M_SIDE: usize = 7;
+const M_STORY: usize = 8;
+const M_CHAT: usize = 9;
+const M_LOGS: usize = 10;
 /// Строки штрафа за гибель и срока капсулы.
-const M_DEATH: usize = 9;
-const M_RETURN: usize = 10;
+const M_DEATH: usize = 11;
+const M_RETURN: usize = 12;
 /// Строка штрафа за смерть в тюрьме.
-const M_PFINE: usize = 11;
+const M_PFINE: usize = 13;
 /// Строки режима ходов и скорости по умолчанию.
-const M_MODE: usize = 12;
-const M_SPEED: usize = 13;
+const M_MODE: usize = 14;
+const M_SPEED: usize = 15;
 /// Строки предела игроков и боёв партии.
-const M_MAXP: usize = 14;
+const M_MAXP: usize = 16;
 /// Строки пароля партии.
-const M_LOCK: usize = 15;
+const M_LOCK: usize = 17;
 
 /// Строки «Вход в партию по паролю».
 fn lock_row(d: &Def) -> bool {
     matches!(d.key, "MvPartyLock" | "MvPartyPassword")
 }
 
-const M_ROBOT: usize = 17;
-const M_REWARD: usize = 18;
-const M_ARCADE: usize = 19;
+const M_ROBOT: usize = 19;
+const M_REWARD: usize = 20;
+const M_ARCADE: usize = 21;
 /// Строки участия в планетарных боях, квестах и аркаде.
-const M_JROBOT: usize = 20;
-const M_JQUEST: usize = 21;
+const M_JROBOT: usize = 22;
+const M_JQUEST: usize = 23;
 /// Строка утверждения ответа в квестах.
-const M_QVOTE: usize = 22;
-const M_JARCADE: usize = 23;
+const M_QVOTE: usize = 24;
+const M_JARCADE: usize = 25;
 
 /// Деления «Скорости по умолчанию», мс на сутки: метки ползунка под картой; 0 — «Макс».
 pub const DAY_STEPS: [u64; 9] = [
@@ -1847,6 +1890,13 @@ const MV_TEXT: &[(&str, &str)] = &[
     ("MvPrivateProbes", "Зонды и находки:"),
     ("MvProbesShared", "общие"),
     ("MvProbesPersonal", "приватные"),
+    // Вторая строка подписи — короткой: рядом с ней кружок.
+    ("MvPrivateClanSide", "Переход на сторону<br>пиратов:"),
+    ("MvClanSideAll", "все игроки"),
+    ("MvClanSideOwn", "индивидуальный"),
+    ("MvPrivateClanStory", "Прогресс сюжета<br>пиратов:"),
+    ("MvClanStoryShared", "общий"),
+    ("MvClanStoryOwn", "индивидуальный"),
     // Строка карточки чужого зонда на орбите (`planet_no.rs`).
     ("MvProbeOwner", "Зонд игрока"),
     ("MvChat", "Чат партии:"),
@@ -2369,6 +2419,47 @@ pub(super) fn slider_repeat(next: &mut Option<u64>, now: u64) -> bool {
     }
 }
 
+/// Готовим обе записи до замены. Если язык заменить не удалось,
+/// восстанавливаем прежний CFG.TXT, пока его не изменила другая копия.
+fn save_profile(
+    file: &Path,
+    bytes: &[u8],
+    language: Option<&str>,
+    old: Option<&[u8]>,
+) -> Result<(), String> {
+    use crate::safe_file::{prepare, read, write};
+    use mv_server::savegame::BUSY;
+    let cfg_err = |e: std::io::Error| format!("CFG.TXT — {e}");
+    let cfg = prepare(file, bytes).map_err(cfg_err)?;
+    let lang = language
+        .map(|code| {
+            let text = format!("Lang={code}\r\n");
+            prepare(&file.with_file_name("Lang.txt"), text.as_bytes())
+                .map_err(|e| format!("Lang.txt — {e}"))
+        })
+        .transpose()?;
+    cfg.commit(BUSY).map_err(cfg_err)?;
+    if let Some(lang) = lang
+        && let Err(e) = lang.commit(BUSY)
+    {
+        let rollback = if read(file).is_ok_and(|data| data.as_deref() == Some(bytes)) {
+            match old {
+                Some(previous) => write(file, previous),
+                None => std::fs::remove_file(file),
+            }
+        } else {
+            Err(std::io::Error::other("CFG.TXT изменён или недоступен"))
+        };
+        if let Err(reason) = rollback {
+            return Err(format!(
+                "Lang.txt — {e}. CFG.TXT был записан, вернуть прежние настройки не удалось ({reason})"
+            ));
+        }
+        return Err(format!("Lang.txt — {e}"));
+    }
+    Ok(())
+}
+
 impl Settings {
     pub fn open(form: &mut Form, res: &mut Res, game: Option<(&Path, &str)>) -> Self {
         let template = cfg_template(game.map(|(dir, _)| dir));
@@ -2465,6 +2556,9 @@ impl Settings {
                 i32::from(party_with(|p| p.host_private_survey).unwrap_or_default());
             vals[G_MULTI][M_PROBES] =
                 i32::from(party_with(|p| p.host_private_probes).unwrap_or_default());
+            let (side, story) = party_with(|p| p.host_private_clan).unwrap_or_default();
+            vals[G_MULTI][M_SIDE] = i32::from(side);
+            vals[G_MULTI][M_STORY] = i32::from(story);
             vals[G_MULTI][M_CHAT] = i32::from(party_locked_chat().unwrap_or(true));
             let death = party_with(|p| p.host_death)
                 .flatten()
@@ -3702,6 +3796,10 @@ impl Settings {
         hit.is_some()
     }
 
+    pub(super) fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
     /// Клавиша у поля строки в работе: правка (стрелки, `Home`, `End`, `Backspace`, `Delete`, знаки, `Ctrl+V`),
     /// `Enter` / `Esc` / `Tab` — из работы. `true` — клавиша поля (дальше не идёт).
     pub fn edit_key(&mut self, form: &mut Form, code: &str, text: &str, ctrl: bool) -> bool {
@@ -3766,9 +3864,9 @@ impl Settings {
             Ok(true) => Out::Restart,
             Ok(false) => Out::Close,
             Err(e) => {
-                eprintln!("настройки не записаны: {e}");
+                eprintln!("ошибка сохранения настроек: {e}");
                 Out::Failed(super::msgbox::error_text(
-                    &format!("Настройки не сохранены: {e}"),
+                    &format!("Ошибка сохранения настроек. {e}"),
                     Some(
                         "Проверьте, есть ли место на диске и не занят ли файл другой программой, и нажмите «Применить» \
                          ещё раз.",
@@ -3784,20 +3882,14 @@ impl Settings {
         let file = dir.join("CFG.TXT");
         let lost = |e: std::io::Error| format!("CFG.TXT — {e}");
         // Свой файл — каким он стал сейчас: стиль квеста пишет в него и другой экран. Не читается — не трогаем.
-        let own = crate::safe_file::read(&file)
-            .map_err(lost)?
-            .map(|d| decode(&d));
+        let previous = crate::safe_file::read(&file).map_err(lost)?;
+        let own = previous.as_deref().map(decode);
         let text = put(own.as_deref().unwrap_or(&self.text), &vals);
         let bytes: Vec<u8> = text
             .chars()
             .flat_map(super::new_game::cp1251_byte)
             .collect();
-        crate::safe_file::write(&file, &bytes).map_err(lost)?;
-        if let Some(code) = lang.as_ref() {
-            let text = format!("Lang={code}\r\n");
-            crate::safe_file::write(&dir.join("Lang.txt"), text.as_bytes())
-                .map_err(|e| format!("Lang.txt — {e}"))?;
-        }
+        save_profile(&file, &bytes, lang.as_deref(), previous.as_deref())?;
         let restart = live_reload() || lang.is_some();
         party_apply();
         // Пароль партии сменился: своей идущей партии — сразу.
@@ -3809,11 +3901,8 @@ impl Settings {
             self.vals[G_MULTI][M_LOCK] != 0,
             self.texts.get("MvPartyPassword"),
         );
-        if (!self.locked(G_MULTI) || self.host_owner)
-            && was != now
-            && let Ok(mut g) = PARTY_LOCK.lock()
-        {
-            *g = Some(now);
+        if (!self.locked(G_MULTI) || self.host_owner) && was != now {
+            let _ = party_with(|party| party.change_lock(now));
         }
         // Журналы боёв выключены: очередь неотправленных стирается, как прежде строкой экрана боёв и у
         // лаунчера (`sendlogs`).

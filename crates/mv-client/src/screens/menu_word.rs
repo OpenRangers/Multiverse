@@ -123,6 +123,15 @@ pub fn compose(get: &dyn Fn(&str) -> Option<Rgba>, word: &str) -> Option<[Rgba; 
             get(&key(base, 'A'))?,
             get(&key(base, 'D'))?,
         ];
+        let (width, height) = (st[0].w, st[0].h);
+        let len = width.checked_mul(height)?.checked_mul(4)? as usize;
+        if height <= REF_Y
+            || st
+                .iter()
+                .any(|im| (im.w, im.h) != (width, height) || im.px.len() != len)
+        {
+            return None;
+        }
         let sg = letters(w, segments(&st[0]))?;
         let mut k = 0;
         for part in w.split(' ') {

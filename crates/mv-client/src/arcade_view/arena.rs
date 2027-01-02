@@ -42,6 +42,29 @@ pub(super) struct ArenaNet {
     pub caption: bool,
 }
 
+impl ArenaNet {
+    fn running(&self) -> bool {
+        !self.left
+            && self
+                .end
+                .as_ref()
+                .is_none_or(|(e, _)| mv_server::arena::free_flight(e))
+    }
+
+    fn limit_notice(&self, end: &ArenaEnd) -> String {
+        if let Some(winner) = end.winner
+            && let Some(p) = self.start.players.iter().find(|p| p.id == winner)
+        {
+            return format!("Время арены истекло. Победил {}", p.name);
+        }
+        if end.win {
+            "Время арены истекло. Победа!".into()
+        } else {
+            "Время арены истекло. Ничья.".into()
+        }
+    }
+}
+
 /// Подпись-строка формы боя.
 fn label(f: &mut crate::forms::Form, name: &str) -> NodeId {
     let root = f.nodes.iter().position(|n| n.parent.is_none()).unwrap_or(0);
@@ -166,7 +189,7 @@ impl ArcadeView {
             ..ArcadeInput::default()
         };
         once.pause = false;
-        if alive && a.end.as_ref().is_none_or(|(e, _)| e.win) && !a.left {
+        if alive && a.running() {
             let keys = ArcadeInput {
                 select: None,
                 swap_group: None,
@@ -200,10 +223,7 @@ impl ArcadeView {
                     tick,
                     inputs,
                     hash,
-                } if b == a.start.battle
-                    && tick >= a.step
-                    && a.end.as_ref().is_none_or(|(e, _)| e.win) =>
-                {
+                } if b == a.start.battle && tick >= a.step && a.running() => {
                     if tick == 0 {
                         println!(
                             "арена {b}: получен первый такт, участников {}",
@@ -236,7 +256,7 @@ impl ArcadeView {
                     self.sounds.extend(battle.sounds.iter().copied());
                     follow(a, battle, r, &held_now);
                 }
-                LinkEv::End(e) => {
+                LinkEv::End(e) if e.battle == a.start.battle => {
                     println!(
                         "бой арены {} кончился: победа {}, победитель {:?}, тактов {}; хэш сошёлся {}, пересборок {}, не сошёлся и после пересборки {}",
                         e.battle, e.win, e.winner, e.ticks, a.hash_ok, a.rebuilds, a.diverged
@@ -253,6 +273,15 @@ impl ArcadeView {
                 }
                 _ => {}
             }
+        }
+        // В предельный такт сервер сразу закрывает бой. Местного исхода
+        // может ещё не быть, а новых сетевых тактов даже после победы уже не будет.
+        if let Some((end, _)) = &a.end
+            && end.ticks >= mv_server::arena::MAX_TICKS
+        {
+            a.link.history.notice = Some(a.limit_notice(end));
+            self.quit = true;
+            return;
         }
         // После итога сервера — у себя по часам, без вводов (взрывы, панель, возврат).
         if let Some((end, at)) = &a.end
@@ -311,7 +340,9 @@ impl ArcadeView {
         let alive = a.ship.and_then(|s| battle.obj(s)).is_some_and(|o| o.hp > 0);
         match code {
             "Escape" | "Space" if shown => {
-                self.quit = true;
+                // Панель может открыться по последнему такту до отдельного ArenaEnd.
+                // Сообщить об уходе сразу, иначе сервер оставит нас в свободном полёте.
+                self.arena_leave();
                 true
             }
             "KeyP" | "Pause" | "KeyS" => true,
@@ -339,7 +370,7 @@ impl ArcadeView {
     /// «Да» на вопрос о выходе: выход из боя (корабль убирается у всех) и в лобби.
     pub(super) fn arena_leave(&mut self) {
         if let Some(a) = self.arena.as_mut() {
-            if a.end.as_ref().is_none_or(|(e, _)| e.win) && !a.left {
+            if a.running() {
                 let t = super::input_tick(a.step, a.sent_tick);
                 a.link.send(ClientMsg::ArcadeInput {
                     battle: a.start.battle,
@@ -439,7 +470,7 @@ impl ArcadeView {
         if self
             .arena
             .as_ref()
-            .is_some_and(|a| !a.left && a.end.as_ref().is_some_and(|(e, _)| e.win))
+            .is_some_and(|a| a.end.is_some() && a.running())
         {
             self.arena_leave();
         }

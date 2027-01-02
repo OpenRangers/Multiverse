@@ -73,10 +73,29 @@ pub fn save_win(number: usize) -> std::io::Result<()> {
         return Ok(());
     };
     let path = dir.join("QuestComplate.dat");
-    match mark(&read_file(&path)?, number, 0, 1) {
-        Some(d) => crate::safe_file::write(&path, &d),
-        None => Ok(()),
+    update_wins(&path, |old| mark(old, number, 0, 1))
+}
+
+/// Файл заменяется целиком. Блокируем постоянный соседний файл от чтения до замены,
+/// иначе два окна с одним профилем будут затирать победы друг друга.
+pub(super) fn update_wins(
+    path: &std::path::Path,
+    change: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_added_extension("lock"))?;
+    lock.lock()?;
+    if let Some(d) = change(&read_file(path)?) {
+        crate::safe_file::write(path, &d)?;
+    }
+    Ok(())
 }
 
 /// Файл прохождений `path` для дозаписи: нет — пусто; не читается — ошибка; испорчен (сумма не сошлась) — отложен, иначе

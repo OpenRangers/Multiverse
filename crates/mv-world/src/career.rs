@@ -154,23 +154,19 @@ fn add_exp(s: &mut Ship, n: i64) {
 }
 
 impl World {
-    /// Разбор активности игроков: раз в сутки, в конце суток галактики, по порядку списка
-    /// рейнджеров, затем игроки вне списка. NPC-рейнджеры разбираются в своих сутках ([`Self::careers_star`]).
-    pub(crate) fn careers_day(&mut self) {
-        let mut ids: Vec<ShipId> = self
-            .ai
-            .ranger_ids
-            .iter()
-            .copied()
-            .filter(|id| self.ships.get(id).is_some_and(|s| self.is_player_ship(s)))
-            .collect();
-        for p in self.players.values() {
-            if !ids.contains(&p.ship) {
-                ids.push(p.ship);
+    /// Люди, у которых нет своих суток ([`Self::player_day`]): люди сейва, пока партия пуста, — в конце суток галактики
+    /// разбор активности, затем сроки и сообщения заданий. NPC-рейнджеры
+    /// разбираются в своих сутках ([`Self::careers_star`]).
+    pub(crate) fn idle_people_day(&mut self) {
+        let ids = self.message_ships().into_iter();
+        for id in ids
+            .filter(|id| !self.has_player_day(*id))
+            .collect::<Vec<_>>()
+        {
+            if self.is_player_ship(&self.ships[&id]) {
+                self.career_analysis(id);
             }
-        }
-        for id in ids {
-            self.career_analysis(id);
+            self.quests_day(id);
         }
     }
 

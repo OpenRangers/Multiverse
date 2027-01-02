@@ -405,6 +405,7 @@ fn ship_ai(s: &Ship) -> Value {
         "prog_rewards": s.player.as_ref().map(|p| (p.prog_rewards, p.prog_day, p.dom_mass)),
         "chameleon_charges": s.chameleon_charges,
         "chameleon_revealed": s.chameleon_revealed,
+        "chameleon_logic": s.player.as_ref().map(|p| p.chameleon_logic),
         "exp_src": s.player.as_ref().map(|p| p.exp_src),
         "configs": s.player.as_ref().map(|p| p.configs.clone()),
         "config_sel": s.player.as_ref().map(|p| p.config_selected),
@@ -461,6 +462,8 @@ fn ship(s: &Ship, pos: usize, bosses: &[u32; 3]) -> Value {
         "standing": s.standing,
         "scratches": s.scratches,
         "swarm": (s.swarm.0 > 0).then_some([i64::from(s.swarm.0), i64::from(s.swarm.1)]),
+        "no_drop": s.no_drop,
+        "cargo_pact": s.cargo_pact,
         "target_limit": s.target_limit,
         "no_talk": s.no_talk,
         "no_scan": s.no_scan,
@@ -498,6 +501,7 @@ fn ship(s: &Ship, pos: usize, bosses: &[u32; 3]) -> Value {
         "sure_drop": s.drop.iter().map(gear).collect::<Vec<_>>(),
         "storage": s.player.as_ref().map(|p| p.storage.iter().enumerate().filter(|(_, x)| x.item.kind <= 7).map(|(order, x)| json!({
             "order": order,
+            "id": x.item.id,
             "place_kind": x.place_kind,
             "place": x.place,
             "cell": x.cell,
@@ -622,6 +626,10 @@ fn star(s: &Star, bosses: &[u32; 3]) -> Value {
         "items": s.items.iter().map(item).collect::<Vec<_>>(),
         "flying": s.flying.iter().map(|f| {
             let mut v = item(&f.item);
+            // Точка выброса — пока предмет не встал в звезду; `x`, `y` — назначения.
+            if !f.flag {
+                v["from"] = json!([v["x"].clone(), v["y"].clone()]);
+            }
             v["x"] = f64::from(f.x).into();
             v["y"] = f64::from(f.y).into();
             v["source"] = f.source.into();
@@ -781,7 +789,10 @@ pub fn to_p0_json_cfg(save: &Save, source: &str, cfg: &MotionCfg) -> Value {
                 "planet_kind":c.planet_kind,
             })).collect::<Vec<_>>(),
             "events": g.events.iter().map(|e| json!({"kind": e.kind, "day": e.day, "data": e.data, "texts": e.texts})).collect::<Vec<_>>(),
-            "ui": {"state": g.ui.state, "text": g.ui.text, "image": g.ui.image, "pos": g.ui.pos, "size": g.ui.size},
+            "ui": {"original": (g.ui.original != Default::default()).then(|| json!({
+                "state": g.ui.original.state, "text": g.ui.original.text, "image": g.ui.original.image,
+                "pos": g.ui.original.pos, "size": g.ui.original.size
+            })), "state": g.ui.state, "text": g.ui.text, "image": g.ui.image, "pos": g.ui.pos, "size": g.ui.size},
             "vault": g.vault.iter().map(|(n, it)| json!({"name": n, "item": gear(it)})).collect::<Vec<_>>(),
             "news": g.news,
             "news_days": g.news_days,

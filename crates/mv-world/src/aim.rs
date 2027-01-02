@@ -91,7 +91,7 @@ impl World {
 
     /// Проход «добыча»: рейнджер и пират — с годным крюком и не «абсолютным» приказом, астероиды с минералами
     /// не больше свободного места; транспорт, военный и доминатор — только в звезде игрока. Астероид не дальше 1000;
-    /// орудие — первое годное допустимое в дальности, с заменой цели.
+    /// орудие — первое годное допустимое в дальности, у дрона только свободное.
     pub(crate) fn pick_rocks(&self, v: &View, s: &Ship, players: &[&Ship], p: &mut Pick) {
         let Some(st) = self.stars.get(&s.star) else {
             return;
@@ -107,7 +107,8 @@ impl World {
             }
             let d = d2(s, a.pos());
             if d <= self.rules.balance.projectiles.rock2 && !(miner && a.minerals > free) {
-                p.one(d, (TARGET_ROCK, a.id), false, true);
+                let replace = s.look.label != crate::drone::LABEL_TRANCLUCATOR;
+                p.one(d, (TARGET_ROCK, a.id), false, replace);
             }
         }
     }

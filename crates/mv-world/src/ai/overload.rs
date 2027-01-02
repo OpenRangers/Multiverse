@@ -5,7 +5,6 @@ use super::view::*;
 use crate::aidata::AiItem;
 use crate::countables::{COUNTABLE, PROTOPLASM};
 use crate::drone_gear::Drop;
-use crate::econ::rd;
 use crate::model::*;
 
 /// Итог сброса: корабль после него и выброшенное (точка назначения — в `AiItem`).
@@ -61,7 +60,7 @@ pub(crate) fn sell_landed(v: &View, s: &mut Ship, prev: Option<&Trade>) -> Optio
 }
 
 /// Явное место продажи для гарнизона, чья планета в это время считается на копии.
-pub(super) fn sell_at(
+pub(crate) fn sell_at(
     v: &View,
     s: &mut Ship,
     seller: Seller,
@@ -86,6 +85,7 @@ pub(super) fn sell_at(
             break;
         };
         let skill = super::buy::skill(v, s, 3);
+        let mut item = None;
         let revenue = match drop {
             Drop::Goods(g, n) => {
                 let price = trade::sale_price_with(
@@ -95,8 +95,7 @@ pub(super) fn sell_at(
                 );
                 let c = &mut s.ai.cargo[g];
                 let keep = f64::from(c.count - n) / f64::from(c.count);
-                c.count -= n;
-                c.cost = (f64::from(c.cost) * keep).round_ties_even() as i32;
+                crate::death::take_cargo(c, n);
                 c.paid = (f64::from(c.paid) * keep).round_ties_even() as u32;
                 s.gear.cargo = s.gear.cargo.saturating_sub(n);
                 stock[g] = stock[g].saturating_add(n as i32);
@@ -113,7 +112,7 @@ pub(super) fn sell_at(
             }
             Drop::Art(i) => super::buy::residual_with(
                 &v.w.rules.balance.factors,
-                &s.gear.artifacts.remove(i),
+                item.insert(s.gear.artifacts.remove(i)),
                 skill,
             ),
             Drop::Item(i) => {
@@ -123,12 +122,15 @@ pub(super) fn sell_at(
                 }
                 super::buy::residual_with(
                     &v.w.rules.balance.factors,
-                    &s.gear.equipment.remove(i),
+                    item.insert(s.gear.equipment.remove(i)),
                     skill,
                 )
             }
         };
         s.ai.money = (i64::from(s.ai.money) + revenue).min(i64::from(u32::MAX)) as u32;
+        if let Some(it) = &item {
+            super::buy::note_sale(v, s, it);
+        }
         s.ai.speed_recalc = true;
     }
     sold_goods.then(|| Trade {
@@ -202,15 +204,8 @@ pub fn shed_any(v: &View, s: &Ship, rng: &mut ShipRng, next_id: u32) -> Option<O
         let (mut item, gear) = match d {
             Drop::Goods(g, n) => {
                 let cg = &mut c.ai.cargo[g];
-                let have = cg.count.max(1);
-                let price = rd(f64::from(cg.cost) / f64::from(have) * f64::from(n));
-                if n >= cg.count {
-                    cg.count = 0;
-                    cg.cost = 0;
-                } else {
-                    cg.cost = cg.cost.wrapping_sub(price);
-                    cg.count -= n;
-                }
+                let price = crate::death::drop_price(cg, n);
+                crate::death::take_cargo(cg, n);
                 c.gear.cargo = c.gear.cargo.saturating_sub(n);
                 let id = next;
                 next = next.wrapping_add(1);
@@ -297,15 +292,8 @@ pub fn dump_cargo(
         crate::death::cargo_dump_with(&v.w.rules.balance, &v.w.goods_mid(), &c.ai.cargo, goal)
     {
         let cg = &mut c.ai.cargo[usize::from(g)];
-        let have = cg.count.max(1);
-        let price = rd(f64::from(cg.cost) / f64::from(have) * f64::from(n));
-        if n >= cg.count {
-            cg.count = 0;
-            cg.cost = 0;
-        } else {
-            cg.cost = cg.cost.wrapping_sub(price);
-            cg.count -= n;
-        }
+        let price = crate::death::drop_price(cg, n);
+        crate::death::take_cargo(cg, n);
         c.gear.cargo = c.gear.cargo.saturating_sub(n);
         let id = next;
         next = next.wrapping_add(1);

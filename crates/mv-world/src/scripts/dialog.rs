@@ -24,6 +24,8 @@ pub struct DialogBuf {
     pub reply: i32,
     pub text: String,
     pub answers: Vec<DialogChoice>,
+    /// Правила `AddDialogBlock`, стоявшие в миг добавления каждого из `answers`.
+    pub rules: Vec<crate::talk::third::BlockRules>,
     pub current: u32,
     pub skip: bool,
 }
@@ -34,6 +36,7 @@ impl Default for DialogBuf {
             reply: -1,
             text: String::new(),
             answers: Vec::new(),
+            rules: Vec::new(),
             current: 0,
             skip: false,
         }
@@ -84,6 +87,13 @@ impl Host<'_> {
                 match self.w.lines_opt(&key) {
                     Some(t) => {
                         let t = t.replace("<Player>", &crate::talk::yellow(&self.player_name()));
+                        let t = if t.contains("<PlayerFull>") {
+                            let me = super::script_player(self.w);
+                            let full = me.map(|s| self.w.full_ship_name(s)).unwrap_or_default();
+                            t.replace("<PlayerFull>", &crate::talk::yellow(&full))
+                        } else {
+                            t
+                        };
                         Value::Str(t.replace("\n ", "\n"))
                     }
                     // Ключа нет — пустая строка: в таблицах модов она включает запасной вариант.
@@ -94,11 +104,17 @@ impl Host<'_> {
             "Name" => Value::Str(self.name_of(a.first(), true)),
             "ShortName" => Value::Str(self.name_of(a.first(), false)),
             "GroupToShip" => {
+                // Первый не игрок, в партии — не человек; только игроки — первый из них.
                 let g = Self::arg_i(a, 0) as i32;
-                let first = self
-                    .rec()
-                    .and_then(|r| r.ships.iter().find(|x| x.group == g))
-                    .map(|x| x.ship);
+                let list = self.rec().map_or_else(Vec::new, |r| {
+                    let of = r.ships.iter().filter(|x| x.group == g);
+                    of.map(|x| x.ship).collect()
+                });
+                let human = |id: &u32| {
+                    let s = self.w.ships.get(id);
+                    s.is_some_and(|s| s.human || self.w.is_player_ship(s))
+                };
+                let first = list.iter().find(|id| !human(id)).or(list.first());
                 first.map_or(Value::Dword(0), |id| Value::Dword(REF_SHIP | id))
             }
             "Ether" => self.ether(None, a),
@@ -135,7 +151,10 @@ impl Host<'_> {
             "DChange" => buf.reply = Self::arg_i(a, 0) as i32,
             "DText" => buf.text = colorize(&text),
             "DAddText" => buf.text.push_str(&colorize(&text)),
-            "DAnswer" => buf.answers.push(DialogChoice::Answer(buf.current, text)),
+            "DAnswer" => {
+                buf.answers.push(DialogChoice::Answer(buf.current, text));
+                buf.rules.push(self.w.dialog_blocks.clone());
+            }
             _ => {
                 let k = Self::arg_i(a, 0);
                 buf.current = k as u32;

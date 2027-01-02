@@ -535,7 +535,8 @@ fn retreat(
         k *= raider.quiet;
     }
     if base.is_none() {
-        k *= crate::econ::remap(s.ai.pressure, 0.0, raider.pressure, 1.0, raider.pressed);
+        let pressure = patch.pressure.unwrap_or(s.ai.pressure);
+        k *= crate::econ::remap(pressure, 0.0, raider.pressure, 1.0, raider.pressed);
     }
     if fear && !pirate_star {
         k *= raider.fear;

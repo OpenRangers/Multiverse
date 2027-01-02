@@ -517,6 +517,11 @@ impl Badge {
         }
     }
 
+    /// Окно выбора открыто или идёт ввод имени: клавиатура и мышь — виджету.
+    pub fn modal(&self) -> bool {
+        self.picker.is_some() || self.edit.is_some()
+    }
+
     /// Состояние для проверок без рук.
     pub fn state(&self) -> String {
         format!(
@@ -628,7 +633,7 @@ impl Badge {
             Hit::Tile(race, face) => {
                 self.prof.race = race;
                 self.prof.face = face;
-                self.save();
+                profile::update(|p| (p.race, p.face) = (race, face));
                 self.drop_tex("portrait");
                 self.picker = None;
             }
@@ -667,11 +672,7 @@ impl Badge {
         self.slide_at = Some(now);
         self.prof.folded = !self.prof.folded;
         self.edit = None;
-        self.save();
-    }
-
-    fn save(&mut self) {
-        profile::set(self.prof.clone());
+        profile::update(|p| p.folded = self.prof.folded);
     }
 
     /// Принять имя из поля (пустое — прежнее).
@@ -682,7 +683,7 @@ impl Badge {
         let n = profile::clean_name(&e.text);
         if !n.is_empty() && n != self.prof.name {
             self.prof.name = n;
-            self.save();
+            profile::update(|p| p.name.clone_from(&self.prof.name));
         }
     }
 

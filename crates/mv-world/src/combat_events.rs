@@ -159,6 +159,8 @@ pub enum Op {
     Remove,
     /// Новый элемент списка с номерами — в конец.
     Push(J),
+    /// Порядок списка с номерами: код его поменял.
+    Order(Vec<u64>),
 }
 
 pub type Patch = (Vec<Seg>, Op);
@@ -214,6 +216,14 @@ pub fn diff(a: &J, b: &J, path: &mut Vec<Seg>, out: &mut Vec<Patch>) {
                     p.push(Seg::Id(*id));
                     out.push((p, Op::Remove));
                 }
+                let left = x.iter().filter_map(id_of).filter(|id| iy.contains_key(id));
+                let now = y.iter().filter_map(id_of);
+                // Push выше идёт по номерам. Вставка внутрь списка или несколько
+                // новых предметов в ином порядке тоже требуют перестановки.
+                let added = iy.keys().filter(|id| !ix.contains_key(id)).copied();
+                if !left.chain(added).eq(now.clone()) {
+                    out.push((path.clone(), Op::Order(now.collect())));
+                }
             } else if x.len() == y.len() {
                 for (i, (va, vb)) in x.iter().zip(y).enumerate() {
                     path.push(Seg::Index(i));
@@ -246,6 +256,14 @@ pub fn apply(root: &mut J, (path, op): &Patch) {
     if let Op::Push(v) = op {
         if let Some(J::Array(a)) = walk(root, path) {
             a.push(v.clone());
+        }
+        return;
+    }
+    if let Op::Order(ids) = op {
+        if let Some(J::Array(a)) = walk(root, path) {
+            let at = |e: &J| ids.iter().position(|id| id_of(e) == Some(*id));
+            // Чего в порядке нет — в конце.
+            a.sort_by_key(|e| at(e).unwrap_or(usize::MAX));
         }
         return;
     }
@@ -313,12 +331,17 @@ impl Fight<'_> {
         run: impl FnOnce(&mut World) -> R,
     ) -> R {
         let k = self.step.get();
+        self.settle();
         let ids: Vec<ShipId> = self.work.keys().copied().collect();
         let mut pre = Vec::with_capacity(ids.len());
         for id in &ids {
-            // Погибший и разбитый стоят там, где разбиты.
+            // Погибший и разбитый стоят там, где разбиты, севший и ушедший раньше — в последнем узле своего пути.
             let at = (self.at(*id, k))
-                .or_else(|| self.place(*id, self.dead.get(id).copied().unwrap_or(k), false));
+                .or_else(|| self.place(*id, self.dead.get(id).copied().unwrap_or(k), false))
+                .or_else(|| {
+                    let s = self.work.get(id)?;
+                    crate::targets::in_space(s).then(|| self.last_pos(*id, k))
+                });
             let (Some(w), Some(c)) = (self.w.ships.get_mut(id), self.work.get_mut(id)) else {
                 continue;
             };
@@ -327,16 +350,24 @@ impl Fight<'_> {
             if let Some((x, y)) = at {
                 (w.x, w.y) = (x, y);
             }
+            if let Some(m) = self.moved.get_mut(id) {
+                m.swap(w);
+            }
             pre.push((*id, home, w.clone()));
         }
+        let aside = self.show_aside();
         // На время события передаём живые астероиды и их генератор.
         let positions: Vec<_> = self.rocks.list.iter().map(|a| a.pos()).collect();
         if let Some(st) = self.w.stars.get_mut(&self.star) {
             std::mem::swap(&mut st.asteroids, &mut self.rocks.list);
             std::mem::swap(&mut st.rng, &mut self.rocks.rng.0);
         }
-        let flying: Vec<crate::missile::Missile> =
-            self.flights.iter().map(|f| f.m.clone()).collect();
+        let flying: Vec<crate::missile::Missile> = self
+            .flights
+            .iter()
+            .filter(|f| !f.gone)
+            .map(|f| f.m.clone())
+            .collect();
         let missiles = self
             .w
             .stars
@@ -354,6 +385,7 @@ impl Fight<'_> {
         ) = (self.out.next_item, self.out.galaxy_rng, self.next_missile);
         let runs = self.w.act_runs;
         let fallen = self.dead.clone();
+        let roster = self.w.ships.ids_in(self.star);
         // Кадр плёнки шага боя — для эффектов скриптов (`World::film_step`).
         let film = self.w.film_step;
         let frame =
@@ -386,18 +418,21 @@ impl Fight<'_> {
             }
         }
         let ran = self.w.act_runs != runs;
-        let mut stopped = Vec::new();
+        self.hide_aside(aside);
+        let (mut stopped, mut turned) = (Vec::new(), Vec::new());
         for (id, home, before) in pre {
             let (Some(w), Some(c)) = (self.w.ships.get_mut(&id), self.work.get_mut(&id)) else {
                 // Код события уже убрал корабль. Устаревшая копия не участвует
                 // в следующих шагах и не должна попасть обратно в мир.
                 self.work.remove(&id);
+                self.moved.remove(&id);
                 self.dead.insert(id, k);
                 continue;
             };
             // Координаты подключённого корабля применит новый план, включая движение
             // после события. Не затираем его конец точкой появления в поздних правках.
             let mut before = before;
+            let was = (before.order, before.ai.absolute);
             if self.out.reconnected.contains_key(&id) {
                 (before.x, before.y) = (w.x, w.y);
             }
@@ -408,6 +443,9 @@ impl Fight<'_> {
             {
                 let mut out = Vec::new();
                 diff(&before, &after, &mut Vec::new(), &mut out);
+                if !self.out.reconnected.contains_key(&id) {
+                    out.extend(crate::combat::order_patches(was, (w.order, w.ai.absolute)));
+                }
                 if !out.is_empty() {
                     match self.out.patches.iter_mut().find(|(s, _)| *s == id) {
                         Some((_, list)) => list.extend(out),
@@ -418,10 +456,20 @@ impl Fight<'_> {
             if !crate::combat::broken(&before) && crate::combat::broken(w) {
                 stopped.push(id);
             }
+            if was.0 != w.order {
+                turned.push((id, was.0, w.order));
+            }
+            if let Some(m) = self.moved.get_mut(&id) {
+                m.swap(w);
+            }
             std::mem::swap(w, c);
             // Положение копии боя — её собственное (без плана по нему считается точка шага, [`Fight::at`]).
             (w.x, w.y) = home;
         }
+        for (id, was, order) in turned {
+            self.order_changed(id, was, order);
+        }
+        self.newcomers(&roster);
         // Убитых выстрелом или уроном из кода нашёл вложенный бой, а пути кораблей — у этого.
         let lost: Vec<ShipId> = (self.out.dead.iter().map(|d| d.0))
             .filter(|id| !fallen.contains_key(id))
@@ -431,8 +479,14 @@ impl Fight<'_> {
         }
         // Разбитый кодом (`HullHP`) дальше по пути не идёт.
         for id in stopped {
-            if !self.dead.contains_key(&id) {
+            if !self.dead.contains_key(&id) && !self.off_space(id) {
                 self.halt_from(id, k);
+            }
+        }
+        // Разбитый `HullHP` посреди плёнки: ссылки на него сняты, как при гибели.
+        for id in std::mem::take(&mut self.forgotten) {
+            if self.work.get(&id).is_some_and(crate::combat::broken) {
+                self.clear_refs(id);
             }
         }
         // Погибший раньше и оживлённый этим кодом остаётся на месте гибели ([`Self::rise`]).
@@ -442,6 +496,25 @@ impl Fight<'_> {
             }
         }
         r
+    }
+
+    /// Корабли, которых код привёл в список звезды посреди шага: дела кораблей
+    /// этого же шага и всех следующих их касаются. Пути без `ShipConnect` у них нет — стоят на месте.
+    fn newcomers(&mut self, was: &[ShipId]) {
+        let now = self.w.ships.ids_in(self.star);
+        if now.as_slice() == was {
+            return;
+        }
+        let mut new: Vec<&Ship> = (now.iter())
+            .filter(|id| !was.contains(id) && !self.work.contains_key(id))
+            .filter_map(|id| self.w.ships.get(id))
+            .filter(|s| crate::targets::in_space(s))
+            .collect();
+        new.sort_by_key(|s| (s.list_pos, s.id));
+        for s in new {
+            self.work.insert(s.id, s.clone());
+            self.order.push(s.id);
+        }
     }
 
     /// `OnStep` шага `step` посреди боя: корабли — копии боя, предметы — уничтоженные за сутки
@@ -515,12 +588,8 @@ impl Fight<'_> {
         } else {
             &s.gear.equipment
         };
-        let i = match list.get(i) {
-            Some(it) if it.id == id => i,
-            _ => match list.iter().position(|it| it.id == id) {
-                Some(i) => i,
-                None => return,
-            },
+        let Some(i) = crate::wear::item_index(list, i, id) else {
+            return;
         };
         self.w.apply_battle_wear(s, art, i, x);
     }
@@ -541,8 +610,16 @@ impl Fight<'_> {
             },
             rng,
         );
-        for (art, i, y) in list {
-            self.wear_item(t, art, i, y, ON_REDUCE_EQ_BATTLE);
+        for (art, i, id, y) in list {
+            let Some(s) = self.work.get(&t) else { return };
+            let items = if art {
+                &s.gear.artifacts
+            } else {
+                &s.gear.equipment
+            };
+            if let Some(i) = crate::wear::item_index(items, i, id) {
+                self.wear_item(t, art, i, y, ON_REDUCE_EQ_BATTLE);
+            }
         }
         if reduce {
             let eng = self.work.get(&t).and_then(|b| {

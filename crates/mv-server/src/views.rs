@@ -177,11 +177,11 @@ pub fn command(c: &Cmd) -> Command {
         Cmd::GoodsFromStorage { kind, count } => Command::GoodsFromStorage { kind, count },
         Cmd::SellStoredGoods { kind, count } => Command::SellStoredGoods { kind, count },
         Cmd::DropStoredGoods { kind, count } => Command::DropStoredGoods { kind, count },
-        Cmd::ProbeToOrbit { item, orbit } => Command::ProbeToOrbit { item, orbit },
+        Cmd::ProbeToOrbit { item, orbit, .. } => Command::ProbeToOrbit { item, orbit },
         Cmd::ProbeFromOrbit { orbit, .. } => Command::ProbeFromOrbit { orbit },
         Cmd::ProbeSwap { from, to, .. } => Command::ProbeSwap { from, to },
         Cmd::ProbeLay { item } => Command::ProbeLay { item },
-        Cmd::TakeFind { col, row } => Command::TakeFind { col, row },
+        Cmd::TakeFind { col, row, .. } => Command::TakeFind { col, row },
         Cmd::RepairAll { nodes, hand } => Command::RepairAll { nodes, hand },
         Cmd::GovOpen => Command::GovOpen,
         Cmd::QuestAsk => Command::QuestAsk,
@@ -280,9 +280,7 @@ pub fn command(c: &Cmd) -> Command {
         },
         Cmd::ExchangeMoney { money } => Command::ExchangeMoney { money },
         Cmd::ExchangeOk { rev, ok } => Command::ExchangeOk { rev, ok },
-        Cmd::HailAnswer { id } => Command::HailAnswer {
-            answer: id.min(255) as u8,
-        },
+        Cmd::HailAnswer { id } => Command::HailAnswer { answer: id },
     }
 }
 
@@ -426,6 +424,8 @@ pub fn scan_view(w: &World, player: PlayerId, id: ShipId) -> Option<mv_proto::Sc
     let viewer = w.ships.get(&me);
     let info = |it: &GearItem| {
         let mut i = item_info(&v, None, viewer, it, false);
+        // Бонусы цели — в приписках её надетых предметов и корпуса.
+        i.ship_add = ship_adds(&v, s, it);
         // Свой корпус корабля — всегда на месте схемы, и со снятым флагом.
         if mv_world::shipcmd::own_hull(&s.gear.equipment) == Some(i.id) {
             i.installed = true;
@@ -818,7 +818,7 @@ pub fn hail_info(w: &World, player: PlayerId) -> Option<mv_proto::HailInfo> {
             .into_iter()
             .enumerate()
             .map(|(i, a)| mv_proto::TalkLine {
-                id: i as u32,
+                id: u32::from(a.id(h.kind, i)),
                 text: a.text,
                 blocked: false,
                 snap: false,
@@ -881,6 +881,7 @@ pub fn talk_view(w: &World, t: &mv_world::talk::StationTalk) -> mv_proto::TalkVi
         exit: t.exit.clone(),
         gov_inject: t.overlay.as_ref().map(|o| mv_proto::GovInject {
             replace: o.replace.clone(),
+            rules: o.rules.clone(),
         }),
         // Цены экрана выбора лица ставит сервер — по кораблю игрока (отправка разговора в `lib.rs`).
         nation_prices: Vec::new(),
@@ -1301,7 +1302,7 @@ pub fn script_ui(e: mv_world::modal::ScriptUi) -> mv_proto::ScriptUiEvent {
 }
 
 /// Общий склад может изменить и скрипт произвольной команды. Сравниваем состав,
-/// количество, место, цену и состояние без копирования текстов предметов.
+/// количество, место, цену, состояние и имя, которое может заменить скрипт.
 pub(crate) fn storage_mark(w: &World) -> impl PartialEq + use<> {
     (!w.private_storage).then(|| {
         let items = w
@@ -1320,6 +1321,7 @@ pub(crate) fn storage_mark(w: &World) -> impl PartialEq + use<> {
                         i.condition.to_bits(),
                         i.hp,
                         i.broken,
+                        i.custom_name.clone(),
                     ),
                 )
             })
@@ -1336,6 +1338,14 @@ pub(crate) fn station_stock(w: &World, player: PlayerId) -> Option<(ShipId, Vec<
     ))
 }
 
+/// Оценка клада планеты посадки игрока: она в описании звезды, а меняют её и команды — взятая находка,
+/// надетый анализатор. `None` — игрок не на необитаемой планете.
+pub(crate) fn wild_grade(w: &World, player: PlayerId) -> Option<(u32, Option<u8>)> {
+    let ship = w.players.get(&player)?.ship;
+    let planet = w.wild_planet(ship).ok()?;
+    Some((planet, w.treasure_grade(planet, ship)))
+}
+
 /// Команда называет то, что игрок видел, а мир с тех пор другой: корпус продаётся иначе, на орбите уже другой зонд.
 pub fn stale(w: &World, player: PlayerId, c: &Cmd) -> Option<Reject> {
     match *c {
@@ -1347,12 +1357,32 @@ pub fn stale(w: &World, player: PlayerId, c: &Cmd) -> Option<Reject> {
                 .or_else(|| w.tq_view().map(|r| &r.screen))?;
             ((q.run, q.page) != (run, page)).then_some(Reject::NoAnswer)
         }
-        Cmd::BuyItem {
-            id,
-            swap: Some(swap),
-        } => (w.hull_deal(player, id))
-            .is_some_and(|now| now != swap)
-            .then_some(Reject::DealChanged),
+        Cmd::BuyItem { id, swap, price } => {
+            let other = |now: i64| price.is_some_and(|p| to_u32(now).max(1) != p);
+            let changed = (w.shop_price(player, id)).is_some_and(other)
+                || (w.hull_deal(player, id)).is_some_and(|now| swap.is_some_and(|s| s != now));
+            changed.then_some(Reject::DealChanged)
+        }
+        Cmd::TakeFind {
+            planet,
+            item,
+            col,
+            row,
+        } => {
+            let ship = w.players.get(&player)?.ship;
+            if w.wild_planet(ship).ok() != Some(planet) {
+                return Some(Reject::NoItem);
+            }
+            let first = w.finds_for(ship, planet).into_iter().find_map(|x| {
+                let f = &w.planets[&planet].finds[x.index];
+                (x.open.is_some() && (f.col, f.row) == (col, row)).then_some(f.item.id)
+            });
+            (first != Some(item)).then_some(Reject::NoItem)
+        }
+        Cmd::ProbeToOrbit { orbit, target, .. }
+        | Cmd::ProbeSwap {
+            to: orbit, target, ..
+        } if w.probe_at(player, orbit) != target => Some(Reject::NoItem),
         Cmd::ProbeFromOrbit { orbit, item }
         | Cmd::ProbeSwap {
             from: orbit, item, ..
@@ -1859,28 +1889,41 @@ pub(crate) fn items_and_gear(w: &World, star: StarId) -> (Vec<SpaceItemInfo>, Ve
     // Вид мира и записи предметов — одни на весь список: на каждый предмет они искались заново.
     let v = View::new(w);
     let gear = w.space_items_gear(star);
-    let items = s
-        .items
-        .iter()
-        .zip(&gear)
-        .map(|(i, g)| {
-            let mut pic = item_pic(i);
-            // В старых партиях при гибели корабля имя блока осталось лишь в полной записи.
-            if i.kind == mv_world::item_look::USELESS && pic.first.is_none() && !g.name.is_empty() {
-                pic.first = Some(g.name.clone());
-            }
-            SpaceItemInfo {
-                id: i.id,
-                kind: i.kind,
-                x: i.x as f32,
-                y: i.y as f32,
-                block: pic.block,
-                first: pic.first,
-                info: Some(item_info(&v, None, None, g, false)),
-            }
-        })
-        .collect();
-    (items, gear)
+    let items = s.items.iter().zip(&gear);
+    (
+        items.map(|(i, g)| space_item_info(&v, i, g)).collect(),
+        gear,
+    )
+}
+
+fn space_item_info(v: &View, i: &mv_world::look::SpaceItem, g: &GearItem) -> SpaceItemInfo {
+    let mut pic = item_pic(i);
+    // В старых партиях при гибели корабля имя блока осталось лишь в полной записи.
+    if i.kind == mv_world::item_look::USELESS && pic.first.is_none() && !g.name.is_empty() {
+        pic.first = Some(g.name.clone());
+    }
+    SpaceItemInfo {
+        id: i.id,
+        kind: i.kind,
+        x: i.x as f32,
+        y: i.y as f32,
+        block: pic.block,
+        first: pic.first,
+        info: Some(item_info(v, None, None, g, false)),
+    }
+}
+
+/// Предметы звезды `star`, выброшенные и пропавшие за одни сутки ([`mv_world::sim::DayResult::fallen`]): ни в начале их, ни
+/// в конце в звезде не лежали, а в плёнке летят.
+pub fn fallen_info(
+    w: &World,
+    star: StarId,
+    fallen: &[(StarId, mv_world::look::SpaceItem, GearItem)],
+) -> Vec<SpaceItemInfo> {
+    let v = View::new(w);
+    (fallen.iter().filter(|f| f.0 == star))
+        .map(|(_, i, g)| space_item_info(&v, i, g))
+        .collect()
 }
 
 /// Предмет, выброшенный на арену: вид — как в космосе, место считает бой.
@@ -1898,12 +1941,22 @@ pub fn thrown_info(w: &World, it: &GearItem) -> SpaceItemInfo {
 }
 
 /// См. [`items_mark`].
-pub type ItemsMark = Vec<(u32, i32)>;
+pub type ItemsMark = Vec<(u32, i32, String)>;
 
-/// Номера и количества предметов звезды: сменились — клиенту нужен новый список ([`mv_proto::ServerMsg::StarItems`]).
+/// Номера, количества и скриптовые имена предметов звезды: сменились — клиенту нужен новый список ([`mv_proto::ServerMsg::StarItems`]).
 pub fn items_mark(w: &World, star: StarId) -> ItemsMark {
     let items = w.stars.get(&star).map_or(&[][..], |s| &s.items);
-    items.iter().map(|i| (i.id, i.count)).collect()
+    items
+        .iter()
+        .map(|i| {
+            let name =
+                w.ai.space_gear
+                    .get(&i.id)
+                    .map(|it| it.custom_name.clone())
+                    .unwrap_or_default();
+            (i.id, i.count, name)
+        })
+        .collect()
 }
 
 /// Предметы из `before` (начало суток), которых к концу суток в звезде нет, а плёнка `film` их показывает: крюк втянул
@@ -1919,6 +1972,13 @@ pub fn items_gone(
         film.items.iter().any(|t| t.id == id)
             || film.events.iter().any(|e| match e.kind {
                 E::ItemTaken { item, .. } | E::ItemImpact { item, .. } => item == id,
+                // Сгорел у звезды.
+                E::Shot {
+                    to,
+                    to_kind: mv_film::TO_ITEM,
+                    killed: true,
+                    ..
+                } => to == id,
                 _ => false,
             })
     };
@@ -2292,6 +2352,7 @@ pub fn me_view(w: &World, player: PlayerId) -> Option<MeView> {
         in_prison: s.ai.in_prison,
         prison_exit: p.prison_exit.map(str::to_string),
         video: w.video_for(player).map(|v| mv_proto::VideoReq {
+            n: v.n,
             file: v.video.clone(),
             music: v.music.clone(),
         }),
@@ -2301,17 +2362,7 @@ pub fn me_view(w: &World, player: PlayerId) -> Option<MeView> {
         exp: s.ai.exp,
         // Панель доп. сведений — только у своего корабля.
         pilot: PilotInfo {
-            skill_prices: Some({
-                let level = mv_world::ai::buy::skill(&v, s, 3).clamp(0, 6) as usize;
-                let factors = &w.rules.balance.factors;
-                mv_proto::SkillPrices {
-                    next: std::array::from_fn(|i| {
-                        w.skill_price(i, s.ai.skills[i].saturating_add(1))
-                    }),
-                    trade: factors.trade[level],
-                    residual: factors.residual[level],
-                }
-            }),
+            skill_prices: Some(skill_prices(&v, s)),
             add_info: w
                 .add_info(s.id)
                 .into_iter()
@@ -2486,6 +2537,17 @@ fn score_record(w: &World, s: &Ship, win: bool, day: i32) -> mv_proto::ScoreReco
     }
 }
 
+/// На экране станции и транклюкатора уровень берётся у них, хотя расходуется опыт игрока.
+fn skill_prices(v: &View, s: &Ship) -> mv_proto::SkillPrices {
+    let level = mv_world::ai::buy::skill(v, s, 3).clamp(0, 6) as usize;
+    let factors = &v.w.rules.balance.factors;
+    mv_proto::SkillPrices {
+        next: std::array::from_fn(|i| v.w.skill_price(i, s.ai.skills[i].saturating_add(1))),
+        trade: factors.trade[level],
+        residual: factors.residual[level],
+    }
+}
+
 /// Пилот корабля игрока: из мира как есть.
 fn pilot_info(v: &View, s: &Ship) -> PilotInfo {
     PilotInfo {
@@ -2538,7 +2600,10 @@ fn station_ship_view(v: &View, me: &Ship) -> Option<mv_proto::ScanView> {
             kind: None,
             fixed_rank: scan_rank(s),
         }),
-        pilot: pilot_info(v, s),
+        pilot: PilotInfo {
+            skill_prices: Some(skill_prices(v, s)),
+            ..pilot_info(v, s)
+        },
         hull,
         hull_max,
         speed: s.speed as f32,
@@ -2693,9 +2758,13 @@ fn item_info(
             pierce: owner.is_some_and(|s| w.pierces_target(s, it)),
         });
     let own = owner.filter(|_| market);
-    // Корпус корабля — его, и со снятым флагом «надет».
-    let installed = it.installed
-        || owner.is_some_and(|s| mv_world::shipcmd::own_hull(&s.gear.equipment) == Some(it.id));
+    // Корпус корабля — его, и со снятым флагом «надет»; корпус склада и магазина — не
+    // надет, хотя флаг у него бывает.
+    let installed = if it.kind == HULL {
+        owner.is_some_and(|s| mv_world::shipcmd::own_hull(&s.gear.equipment) == Some(it.id))
+    } else {
+        it.installed
+    };
     // В полном ремонте корпус считают отдельно по потерянной прочности,
     // даже при состоянии 100 %.
     let repair = own.and_then(|_| {
@@ -2733,7 +2802,7 @@ fn item_info(
         weapon,
         sell: own
             .filter(|_| {
-                if it.kind == HULL && it.installed {
+                if it.kind == HULL && installed {
                     !it.no_drop && !w.script_item(it.id)
                 } else {
                     w.sale_slot(it)
@@ -2776,11 +2845,13 @@ fn item_info(
         name: if !it.custom_name.is_empty()
             || (it.kind == mv_world::drone::ART_TRANCLUCATOR
                 && w.drone_records.contains_key(&it.id))
-            || ((8..=68).contains(&it.kind) && (it.special.is_some() || it.mm.is_some()))
+            || (mv_world::storage_page::module_in_name(it.kind)
+                && (it.special.is_some() || it.mm.is_some()))
             || (matches!(it.kind, 8 | 9) && !it.name.is_empty())
             || ((43..=49).contains(&it.kind) && !it.faction.is_empty())
         {
-            Some(w.item_name(it)).filter(|n| !n.is_empty())
+            // Пустое имя особого модуля — пустое название, а не обычное.
+            Some(w.item_name(it)).filter(|n| !n.is_empty() || it.special.is_some())
         } else {
             w.item_look_name(it)
         },
@@ -2807,14 +2878,7 @@ fn item_info(
         unfit: false,
         no_repair: false,
         cell: None,
-        ship_add: owner
-            .map(|s| {
-                mv_world::card::ship_adds(v, s, it)
-                    .into_iter()
-                    .map(|(l, t)| (l.to_string(), t))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        ship_add: owner.map(|s| ship_adds(v, s, it)).unwrap_or_default(),
         stack: mv_world::countables::is_stack(it.kind).then(|| it.stack_n().max(0) as u32),
         amp: w.amp_kinds(it),
         tank: matches!(it.kind, 43 | 72).then_some((it.fuel, u32::from(it.cap))),
@@ -2837,6 +2901,13 @@ fn item_info(
         viewer_marks(w, s, it, &mut info);
     }
     info
+}
+
+/// Приписки «от корабля» `s` к строкам карточки его надетого предмета.
+fn ship_adds(v: &View, s: &Ship, it: &GearItem) -> Vec<(String, String)> {
+    (mv_world::card::ship_adds(v, s, it).into_iter())
+        .map(|(l, t)| (l.to_string(), t))
+        .collect()
 }
 
 /// Предмет для игрока корабля `me`: годен ли по технологии и умеет ли он его
@@ -3074,7 +3145,7 @@ fn personal_hull_bar(w: &World, player: PlayerId, ui: &mut mv_proto::UiOverrides
 
 /// Общие правки без личной надстройки можно сверить до копирования строк.
 pub(crate) fn ui_unchanged(w: &World, player: PlayerId, sent: &mv_proto::UiOverrides) -> bool {
-    w.ui_pending.is_none()
+    w.ui_pending(player).is_none()
         && !w.ai.player_ui.contains_key(&player)
         && sent.state == w.ai.interface_state
         && sent.pos == w.ai.interface_pos
@@ -3089,7 +3160,7 @@ pub(crate) fn ui_unchanged(w: &World, player: PlayerId, sent: &mv_proto::UiOverr
 /// Вход и последующие сообщения игроку используют один список изменений окон.
 pub(crate) fn ui_overrides(w: &World, player: PlayerId) -> mv_proto::UiOverrides {
     // Единица ждёт окно — вид окон на момент вопроса (`World::ui_pending`).
-    if let Some(p) = &w.ui_pending {
+    if let Some(p) = w.ui_pending(player) {
         let mut ui = mv_proto::UiOverrides {
             state: p.state.clone(),
             pos: p.pos.clone(),

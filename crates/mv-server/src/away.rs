@@ -149,6 +149,7 @@ impl Party {
             .filter(|(_, t)| self.away_rules.after.is_some_and(|d| *t >= d))
             .map(|(p, _)| *p)
             .collect();
+        let changed = self.away_told != gone;
         self.away_tell(&gone, online.len());
         // Отошли все — ждать некому, но и ходить некому: всё как без правила.
         let away = if gone.len() == online.len() {
@@ -157,7 +158,7 @@ impl Party {
             gone
         };
         let joining = self.joining_here();
-        if away == self.away && joining == self.joining_held {
+        if !changed && away == self.away && joining == self.joining_held {
             return;
         }
         let new: Vec<PlayerId> = away.difference(&self.away).copied().collect();

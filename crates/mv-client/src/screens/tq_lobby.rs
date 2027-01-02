@@ -298,10 +298,7 @@ impl TqLobby {
         let can_start = match &room {
             None => !connecting,
             Some(_) if list => host && self.lq.selected().is_some(),
-            Some(r) => {
-                r.run.is_some()
-                    || (r.quest.is_some() && (!host || r.players.iter().all(|p| p.host || p.ready)))
-            }
+            Some(r) => r.run.is_some() || (r.quest.is_some() && (!host || r.all_ready)),
         };
         form.set_disabled("ButStart", !can_start);
         form.set_disabled(
@@ -320,8 +317,8 @@ impl TqLobby {
         } else if r.quest.is_none() {
             "Создатель выбирает квест.".into()
         } else if host {
-            if r.players.iter().all(|p| p.host || p.ready) {
-                "Все готовы. Нажмите «Старт».".into()
+            if r.all_ready {
+                "Можно начинать. Нажмите «Старт».".into()
             } else {
                 "Ждём готовности игроков.".into()
             }
@@ -911,7 +908,9 @@ impl TqLobby {
             }
             "Escape" => return Some(Out::Back),
             "Enter" | "NumpadEnter" if self.list => {
-                return self.button(form, res, "ButStart");
+                let out = self.button(form, res, "ButStart");
+                self.refresh(form, res);
+                return out;
             }
             _ if self.list => {
                 let _ = self.lq.key(form, res, code);

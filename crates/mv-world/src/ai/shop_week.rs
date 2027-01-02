@@ -15,7 +15,6 @@ use super::shop::{
     main_pirate_special, maker_owner, ordinary_module, planet_base, weapon_special,
 };
 use super::view::{OWNER_PIRATES, View};
-use crate::custom_weapons::unnamed;
 use crate::model::*;
 use crate::shopdata::{ModuleItem, SpecialPlace, pick_series_with};
 use crate::speed::{WEAPON_FIRST, WEAPON_LAST, lerp_clamped};
@@ -86,38 +85,45 @@ fn target_with(
     c.clamp(cfg.minimum, cfg.maximum) as usize
 }
 
-/// Недельное обновление магазина планеты `p`; `rng` — генератор планеты, `n` — номер дня.
 /// Недельный день магазина: `(N + зерно) mod 7 = 0` по знаковой сумме —
 /// у беззнаковой `2³² mod 7 = 4` сдвигает день у планет с отрицательным зерном.
 fn weekly_day_with(period: i32, n: u32, seed: i32) -> bool {
     (n as i32).wrapping_add(seed) % period == 0
 }
 
-pub(crate) fn weekly_shop(w: &mut World, p: &mut Planet, n: u32, rng: &mut ShipRng) {
+/// Недельное обновление магазина планеты `p`; `rng` — генератор планеты, `n` — номер дня. Итог — убранные
+/// предметы: они уничтожены, событие 40 им шлёт вызывающий.
+pub(crate) fn weekly_shop(
+    w: &mut World,
+    p: &mut Planet,
+    n: u32,
+    rng: &mut ShipRng,
+) -> Vec<GearItem> {
+    let mut gone = Vec::new();
     let mode = p.ai.flags & 0b11;
     // Доминаторская (владелец 5) зовёт сюда сама после проб `U < 0,7` и `U < 0,2`, пиратская
     // (владелец 7) — после пробы `U < 0,5`.
     if (!(0..=5).contains(&p.owner) && p.owner != OWNER_PIRATES) || (mode != 0 && mode != 2) {
-        return;
+        return gone;
     }
     let seed = p.seed as u32;
     if !weekly_day_with(w.rules.balance.supply.period, n, p.seed) {
-        return;
+        return gone;
     }
     let main = p.ai.main_pirate;
     let cfg = &w.rules.balance.weekly;
     let c = target_with(&w.rules.balance.supply, p, n, cfg);
     if c <= p.shop.len() && (main || su_step(n.wrapping_add(seed).wrapping_add(17)) < cfg.remove) {
         let i = si(0, p.shop.len() as i32 - 1, n.wrapping_mul(seed)) as usize;
-        if p.shop.get(i).is_some_and(unnamed) {
-            p.shop.remove(i);
+        if p.shop.get(i).is_some_and(|x| !scripted(w, x)) {
+            gone.push(p.shop.remove(i));
         }
     }
     let add = (c >= p.shop.len() && su_step(n.wrapping_add(seed)) < cfg.supply)
         || rng.int(1, 100) < cfg.roll
         || main;
     if !add {
-        return;
+        return gone;
     }
     let r = p.race.clamp(0, 4) as usize;
     let mut t = OFFER_HULL;
@@ -138,7 +144,7 @@ pub(crate) fn weekly_shop(w: &mut World, p: &mut Planet, n: u32, rng: &mut ShipR
             "недельный магазин {}: предмет вида {t} не создан",
             p.id
         ));
-        return;
+        return gone;
     };
     item.installed = false;
     item.cell = 0;
@@ -150,15 +156,22 @@ pub(crate) fn weekly_shop(w: &mut World, p: &mut Planet, n: u32, rng: &mut ShipR
     for _ in 0..len {
         i = (i + 1) % len;
         let x = &p.shop[i];
-        if x.id != new_id && similar(x, new) {
-            p.shop.remove(i);
+        if x.id != new_id && similar(w, x, new) {
+            gone.push(p.shop.remove(i));
             break;
         }
     }
+    gone
 }
 
-pub(crate) fn similar(x: &GearItem, new: &GearItem) -> bool {
-    unnamed(x) && x.kind == new.kind && x.tech == new.tech
+/// Предмет магазина защищён от удаления именованной привязкой к скрипту; имя блока, безымянная привязка, запрет выброса и
+/// своя фракция не защищают.
+pub(crate) fn scripted(w: &World, it: &GearItem) -> bool {
+    it.id != 0 && crate::aim::named_script_item(w, it.id)
+}
+
+pub(crate) fn similar(w: &World, x: &GearItem, new: &GearItem) -> bool {
+    x.kind == new.kind && x.tech == new.tech && !scripted(w, x)
 }
 
 /// Корабль «игрока», от которого считается предмет.
@@ -242,7 +255,7 @@ fn player_item(w: &mut World, p: &Planet, t: u8, rng: &mut ShipRng) -> Option<Ge
         o.hull_type = x;
         o.level = level(&v.w.rules.balance.stock, rng, inv(0));
         o.size = super::shop::hull_size(rng, &v, &base, x, false, tech);
-        o.upgrade = rng.int(0, 100);
+        o.upgrade = super::shop::improve_roll(tables, rng, o.hull_special);
         if main_hull {
             o.mm = ordinary_module(
                 &v.w.rules.balance.stock,
@@ -283,7 +296,8 @@ fn player_item(w: &mut World, p: &Planet, t: u8, rng: &mut ShipRng) -> Option<Ge
             let (roll, pick) = super::shop::planet_special(v.w, rng, tokens, maker, false, inv(7));
             (roll, pick.map(|m| m as i32))
         });
-        o.upgrade = rng.int(0, 100);
+        let place = o.special.and_then(|(_, m)| m);
+        o.upgrade = super::shop::improve_roll(tables, rng, place.map(ModRef::at_place));
         o.mm = main
             .then(|| {
                 ordinary_module(
@@ -325,7 +339,8 @@ fn player_item(w: &mut World, p: &Planet, t: u8, rng: &mut ShipRng) -> Option<Ge
                 .then(|| weapon_special(v.w, rng, SpecialPlace::Planet, k, maker, inv(7)));
             (a, pick.flatten())
         });
-        o.upgrade = rng.int(0, 100);
+        let place = o.special.and_then(|(_, m)| m);
+        o.upgrade = super::shop::improve_roll(tables, rng, place.map(ModRef::at_place));
         let tokens = v.w.weapon_tokens(k);
         let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
         o.mm = main
@@ -349,19 +364,6 @@ fn player_item(w: &mut World, p: &Planet, t: u8, rng: &mut ShipRng) -> Option<Ge
     item
 }
 
-/// Доля звёзд коалиции, % (без звёзд со своей фракцией).
-fn coalition_percent(w: &World) -> f64 {
-    let live: Vec<&Star> = w.stars.values().filter(|s| !s.ai.faction).collect();
-    if live.is_empty() {
-        return 100.0;
-    }
-    let coal = live
-        .iter()
-        .filter(|s| s.ai.control[0] == crate::ai::view::SIDE_COALITION)
-        .count();
-    coal as f64 * 100.0 / live.len() as f64
-}
-
 /// Гарнизон планеты `p`: в звезде без враждебных — тяги и покупки воинов с конца списка планеты,
 /// затем взлёт в патруль; у флагмана сразу после него — выбор родной планеты ([`super::flag_home::rebind`]). У воина,
 /// севшего сегодня, `U1` и `U2` нет. Редкое событие `U2 < 0,02` — [`garrison_rare`].
@@ -380,7 +382,8 @@ pub(crate) fn garrison_day(w: &mut World, p: &mut Planet, n: u32, rng: &mut Ship
         return;
     }
     ids.reverse();
-    let pct = coalition_percent(w);
+    // Целый процент от всех звёзд, и со своей фракцией.
+    let pct = super::galaxy::coalition_percent(w);
     for id in ids {
         let today = w.garrisoned_today.remove(&id) == Some(w.day);
         if !today && rng.unit() < w.rules.balance.garrison.buy {
@@ -415,7 +418,6 @@ fn garrison_rare(w: &mut World, p: &mut Planet, id: ShipId, pct: f64, rng: &mut 
     let before = guard_codes(w, &s);
     let measures = w.measure_ship(&s);
     s.ai.measures = Some(measures);
-    let strength = f64::from(measures.strength_share);
     let to_avg = f64::from(measures.average_share);
     let wealth = f64::from(measures.wealth_share);
     let k = i64::from(w.ai.max_capital);
@@ -441,15 +443,23 @@ fn garrison_rare(w: &mut World, p: &mut Planet, id: ShipId, pct: f64, rng: &mut 
     }
     s.ai.money = (i64::from(s.ai.money) + money).clamp(0, i64::from(u32::MAX)) as u32;
     buy_garrison_equipment(w, p, &mut s, rng, true);
+    // Доля силы сейчас: её меняют покупка комплекта, лишнее орудие и микромодуль (раскладки снаряжения).
+    let share = |s: &Ship| s.ai.measures.map_or(0.0, |m| f64::from(m.strength_share));
+    let strength = share(&s);
     let extra = s.ai.sub_kind != 1
         && (strength < w.rules.balance.garrison.weak
             || rng.unit() < w.rules.balance.garrison.bonus);
     if extra {
         garrison_extra_weapon(w, p, &mut s, strength);
+        s.ai.measures = Some(w.measure_ship(&s));
     }
-    let improve = strength < w.rules.balance.garrison.upgrade
+    let improve = share(&s) < w.rules.balance.garrison.upgrade
         && rng.unit() < w.rules.balance.garrison.improve;
-    let exp = if strength < w.rules.balance.garrison.teach
+    // Само улучшение доли не меняет — только поставленный при нём микромодуль.
+    if improve && improve_guard(w, p, &mut s) {
+        s.ai.measures = Some(w.measure_ship(&s));
+    }
+    let exp = if share(&s) < w.rules.balance.garrison.teach
         && rng.unit() < w.rules.balance.garrison.training
     {
         i64::from(rng.int(
@@ -459,9 +469,6 @@ fn garrison_rare(w: &mut World, p: &mut Planet, id: ShipId, pct: f64, rng: &mut 
     } else {
         0
     };
-    if improve {
-        improve_guard(w, p, &mut s);
-    }
     if exp > 0 {
         s.ai.exp += exp;
         s.ai.free_exp += exp;
@@ -604,7 +611,8 @@ fn buy_garrison_equipment(
     if let Some(a) = b.artifacts {
         s.gear.artifacts = a;
     }
-    s.ai.wear_log.extend(b.wear_log);
+    let mut log = b.wear_log;
+    s.ai.wear_log.append(&mut log);
     World::sync_hull_look(s);
     s.ai.money = b.money;
     s.ai.wealth = b.wealth;

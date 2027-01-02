@@ -68,7 +68,7 @@ impl Known {
             .extend(g.constellations.0.iter().map(|c| c.id));
         k.holes.extend(g.black_holes.0.iter().map(|h| h.id));
         for (_, it) in &g.vault.0 {
-            k.items.insert(it.body.common.id);
+            k.item(it);
         }
         for st in &g.stars.0 {
             k.stars.insert(st.id);
@@ -352,6 +352,13 @@ pub fn fix_refs(s: &mut RawState) -> usize {
     }
     g.vault.0.iter_mut().for_each(|x| k.fix_item(&mut x.1.body));
     k.star(&mut g.keller_star);
+    // Цель исследования Келлера и место посадки Блазера.
+    let mut star = g.boss_turns[5] as u32;
+    let mut planet = g.boss_turns[6] as u32;
+    k.star(&mut star);
+    k.planet(&mut planet);
+    g.boss_turns[5] = star as i32;
+    g.boss_turns[6] = planet as i32;
     k.star(&mut g.player_star);
     k.a_ship(&mut g.player_follow);
     for b in &mut g.bosses {

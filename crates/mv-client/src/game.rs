@@ -44,7 +44,7 @@ use mv_proto::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Прокрутка вида системы: шаг `ScrollStep` точек каждые `ScrollTime` мс (оба — настройки,
@@ -243,13 +243,45 @@ fn join_offer_text(o: &mv_proto::JoinOffer, elapsed: std::time::Duration) -> Str
     line
 }
 
+/// Абсолютное состояние после нажатия. Следующее нажатие учитывает и команды в пути.
+#[derive(Clone, Copy)]
+enum ShipChange {
+    Order(u32, u8),
+    ClearOrder,
+    Burn(bool),
+}
+
+impl ShipChange {
+    fn from_cmd(c: &Cmd) -> Option<Self> {
+        Some(match *c {
+            Cmd::Afterburner { on } => Self::Burn(on),
+            Cmd::Pursue { ship } | Cmd::Follow { ship, mode: 2 } => Self::Order(ship, 1),
+            Cmd::Follow { ship, mode: 0 } => Self::Order(ship, 2),
+            Cmd::Follow { ship, mode: 1 } => Self::Order(ship, 3),
+            Cmd::MoveTo { .. }
+            | Cmd::MoveClick { .. }
+            | Cmd::Stop
+            | Cmd::Land { .. }
+            | Cmd::LandAt { .. }
+            | Cmd::Dock { .. }
+            | Cmd::Jump { .. }
+            | Cmd::Hole { .. }
+            | Cmd::PursueStop => Self::ClearOrder,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sent {
     Course(u64),
+    JournalAdd,
+    JournalDelete,
     Ready,
     Unready,
     Plain,
     StorageHull,
+    Goods(crate::screens::planet_ui::GoodsAction),
     TakeOff,
     /// Текстовый квест, сдача под арест: перед ними сервер пишет автосейв, снимок для превью уже заказан.
     AutoSave,
@@ -258,10 +290,16 @@ enum Sent {
     Quiet(Option<u64>),
     /// Разговор с кораблём по щелчку.
     Talk,
+    /// Ответ в окне оклика. Только его отказ снимает ожидание следующей реплики.
+    WindowAnswer,
     /// Щелчок или снятие режима своей цели: до ответа режим считается выключенным.
     Custom,
+    /// Одна проверка своей цели до получения ответа (событие 54).
+    CustomCheck,
     /// Предмет из руки экрана корабля: при отказе он в ней и остаётся.
     Hand(u32),
+    /// Перенос зонда на другую орбиту или в трюм.
+    Probe(u32),
     /// «Я берусь» за планетарный бой: отказ — ждать нечего.
     RobotTake,
     /// Голос в текстовом квесте: отказ — экран уже другой, он идёт следом.
@@ -272,6 +310,8 @@ enum Sent {
     /// и звук.
     Repair {
         sound: bool,
+        /// Предмет, исключённый при исходном расчёте полного ремонта.
+        hand: Option<u32>,
     },
     /// Чит-код `HOLE` с выбранной картой: дыра ответа появляется сразу.
     CheatHole,
@@ -785,6 +825,8 @@ pub struct Game {
     pub own_server: bool,
     /// Строка игроку при входе в партию: своя партия поднялась без сети.
     pub entry_note: Option<String>,
+    /// Она же при выключенном чате: ждёт вида системы, где рисуется крупная подсказка (вход бывает на планете).
+    entry_large: Option<String>,
     /// Размер кадра (прошлый кадр) — для экрана боя, открытого по сообщению сервера.
     frame_px: (f32, f32),
     /// Разговор на станции (протокол 19): последняя реплика, пока корабль пристыкован и разговор не кончился.
@@ -829,6 +871,8 @@ pub struct Game {
     /// Когда взялись за планетарный бой: участие «по желанию» — сервер до полуминуты ждёт ответа напарников, и бой ещё не
     /// начался ([`Game::robot_asking`]).
     robot_asked: Option<Instant>,
+    /// Ожидаем Gov после успешного ответа именно на RobotTake.
+    robot_gov_pending: bool,
     /// Чего ждёт заявка: хозяин чужого боя, если он ещё не окончен.
     robot_wait: Option<mv_proto::PlayerId>,
     /// У кого идёт планетарный бой (протокол 35, от `RobotStart` до `RobotEnd`) — табло: «в планетарном бою» и
@@ -888,7 +932,8 @@ pub struct Game {
     day_paced: bool,
     /// Активность идущей плёнки — начальная и конечная: тик 18 / 14 / 10 мс.
     activity: [u8; 2],
-    /// `FilmSpeed`, уже сообщённый серверу (протокол 93).
+    /// Скорость фиксируется в начале плёнки. Настройки меняются и посреди показа.
+    film_speed: u8,
     /// Посланные серверу `FilmSpeed` и `CountFilmSave` (протоколы 93, 136).
     film_speed_sent: Option<(u8, u8)>,
     /// Ход партии: режим, срок суток, пауза, хозяин — из `Welcome` и `Flow`.
@@ -985,11 +1030,15 @@ pub struct Game {
     /// Прыжок автоигры: звезда, из которой прыгаем, и день приказа — до ухода в гипер (не дольше 30 суток) новых
     /// приказов нет, иначе прыжок перебивается.
     autoplay_jump: Option<(mv_proto::StarId, u32)>,
+    /// Команды до отката на том же соединении: ответы на них идут перед ответами новой партии ([`Game::old_result`]).
+    old_sent: VecDeque<Sent>,
     /// Команды в пути — у каждой ровно один `CommandResult`, по порядку; `true` — взлёт: после его «ok» клиент сам
     /// жмёт «готов».
     inflight: std::collections::VecDeque<Sent>,
     /// Рядом с `inflight`: команда перестраивает экран корабля — номер его посещения ([`PlanetUi::ship_sent`]).
-    inflight_ship: std::collections::VecDeque<Option<u32>>,
+    inflight_ship: std::collections::VecDeque<(Option<u32>, Option<ShipChange>)>,
+    /// Между успешным CommandResult и следующим видом корабля.
+    ship_accepted: Option<ShipChange>,
     /// Этот номер — следующей отправленной команде.
     ship_cmd: Option<u32>,
     /// Стыковка пришла с итогом суток: разговор
@@ -1047,6 +1096,9 @@ pub struct Game {
     panels: bool,
     /// Игрок был на планете или станции в прошлом кадре (взлёт — переход в космос).
     was_landed: Option<bool>,
+    /// Плёнка последних суток — «взлёт», при котором скрипт удержал корабль на месте: она видна,
+    /// экран планеты или станции открывается после неё.
+    stay_film: bool,
     /// Панель взлёта на экране: с какого мгновения и сколько картинок ждала самое большее (строка журнала).
     takeoff_panel: Option<(u64, usize)>,
     /// Взлёт из ангара ждёт суток и закрытия шторок ([`TakeoffHold`]); текстура стоп-кадра ангара.
@@ -1092,7 +1144,10 @@ pub struct Game {
     save_wait: bool,
     /// Ждём автосейв перед своим действием — сутки действия; `None` при `save_wait` — своё сохранение.
     save_auto: Option<u32>,
-    manual_save: Option<Instant>,
+    /// Своя просьба о записи до ответа сервера: время и нужно ли окно подтверждения.
+    requested_save: Option<(Instant, bool)>,
+    /// Когда ушла последняя своя просьба о записи ([`Game::save_late`]).
+    save_from: Option<Instant>,
     /// Запись, чья копия в папку игрока не легла: сказано уже по приходу файла.
     failed_copy: Option<String>,
     /// Своё сохранение партии хаба записано сервером, а файл ещё идёт: имя и «сказать окном».
@@ -1631,6 +1686,31 @@ pub struct RobotKeep {
     spect: bool,
 }
 
+/// Кооператив MatrixNet. При отказе комнаты хозяин играет один, у прямой связи нет сведений о рассадке.
+fn robot_seats(
+    s: &mv_proto::RobotStart,
+    mine: bool,
+    role: Option<&crate::screens::robot_battle::NetRole>,
+    room_humans: Option<u8>,
+) -> Option<ClientMsg> {
+    use crate::screens::robot_battle::NetRole;
+    let net = s
+        .net
+        .as_ref()
+        .filter(|n| !n.pvp && !n.matrixnet.is_empty())?;
+    let humans = match role {
+        None if mine => 1,
+        Some(NetRole::Room { .. }) => room_humans?,
+        _ => return None,
+    };
+    (1..=net.players.len())
+        .contains(&usize::from(humans))
+        .then_some(ClientMsg::RobotSeats {
+            battle: s.battle,
+            humans,
+        })
+}
+
 /// После отказа комнаты бой могли запустить в одиночку. В таком окне отсутствие итога — вопрос игроку.
 fn robot_not_started(networked: bool, code: Option<i32>) -> bool {
     networked && code.is_none()
@@ -1792,6 +1872,7 @@ impl Game {
             transit_hidden: None,
             robot: None,
             robot_asked: None,
+            robot_gov_pending: false,
             robot_wait: None,
             robot_crash: None,
             robot_empty: None,
@@ -1803,6 +1884,7 @@ impl Game {
             server_addr: String::new(),
             own_server: false,
             entry_note: None,
+            entry_large: None,
             guest: false,
             frame_px: (1280.0, 720.0),
             station_talk: None,
@@ -1861,6 +1943,7 @@ impl Game {
             manual_day: false,
             day_paced: false,
             activity: [0, 0],
+            film_speed: film_cfg().0,
             film_speed_sent: None,
             flow: mv_proto::Flow::default(),
             options_sent: None,
@@ -1917,8 +2000,10 @@ impl Game {
             autoplay: autoplay.map(Rng::new),
             autoplay_day: 0,
             autoplay_jump: None,
+            old_sent: Default::default(),
             inflight: std::collections::VecDeque::new(),
             inflight_ship: std::collections::VecDeque::new(),
+            ship_accepted: None,
             ship_cmd: None,
             talk_after_film: false,
             pick_t0: None,
@@ -1951,6 +2036,7 @@ impl Game {
             takeoff_req: None,
             panels: true,
             was_landed: None,
+            stay_film: false,
             takeoff_panel: None,
             takeoff_hold: None,
             takeoff_tex: None,
@@ -1969,7 +2055,8 @@ impl Game {
             preview: None,
             save_wait: false,
             save_auto: None,
-            manual_save: None,
+            requested_save: None,
+            save_from: None,
             failed_copy: None,
             came_wait: None,
             came: None,
@@ -2039,7 +2126,9 @@ impl Game {
 
     /// Просьба сохранить ушла, ответа ещё нет: выход в главное меню ждёт.
     fn save_pending(&self) -> bool {
-        self.manual_save.is_some_and(|t| t.elapsed().as_secs() < 30) && self.lost.is_none()
+        self.requested_save
+            .is_some_and(|(t, _)| t.elapsed().as_secs() < 30)
+            && self.lost.is_none()
     }
 
     /// Из боя аркады или с карты перелёта сейчас не выйти: сохранение не подтверждено или этот клиент держит сервер
@@ -2140,32 +2229,58 @@ impl Game {
         }
         // Окно сохранения попросило записать партию (протокол 32).
         if let Some((name, replace)) = self.planet_ui.as_mut().and_then(|u| u.take_save()) {
-            self.log_line(&format!("→ сохранить «{name}», заменить {replace:?}"));
-            self.preview_wait(replace.clone());
-            // Партия хаба: занятые имена и заменяемую строку знает только своя папка.
-            let (name, replace) = match crate::screens::save_load::save_dir() {
-                Some(dir) if self.hub_party() => {
-                    crate::hub_saves::room().ask(&name, replace.as_deref(), &dir)
-                }
-                _ => (name, replace),
-            };
-            let msg = match self.save_view() {
-                Some(view) => ClientMsg::SaveWithView {
-                    name,
-                    replace,
-                    view,
-                },
-                None => ClientMsg::Save { name, replace },
-            };
-            if self.cmd.send(msg).is_ok() {
-                self.manual_save = Some(Instant::now());
-            }
+            self.manual_request(name, replace);
         }
+    }
+
+    fn manual_request(&mut self, name: String, replace: Option<String>) {
+        if self.save_busy() {
+            return;
+        }
+        self.log_line(&format!("→ сохранить «{name}», заменить {replace:?}"));
+        self.preview_wait(replace.clone());
+        // Партия хаба: занятые имена и заменяемую строку знает только своя папка.
+        let (name, replace) = match crate::screens::save_load::save_dir() {
+            Some(dir) if self.hub_party() => {
+                match crate::hub_saves::room().ask(&name, replace.as_deref(), &dir) {
+                    Ok(request) => request,
+                    Err(e) => {
+                        self.preview_drop();
+                        self.status = format!("Не удалось прочитать папку сохранений: {e}");
+                        let line = self.status.clone();
+                        self.log_line(&line);
+                        return;
+                    }
+                }
+            }
+            _ => (name, replace),
+        };
+        let msg = match self.save_view() {
+            Some(view) => ClientMsg::SaveWithView {
+                name,
+                replace,
+                view,
+            },
+            None => ClientMsg::Save { name, replace },
+        };
+        self.send_save(msg, true);
     }
 
     /// Партия комнаты хаба: сохранения сервер присылает каждому.
     fn hub_party(&self) -> bool {
         !self.own_server && !self.guest
+    }
+
+    /// Только успешная запись служебной копии обходится без уведомления.
+    pub fn save_stored(&mut self, s: crate::save_copy::Stored) {
+        match s.path {
+            Some(_) if s.name == "TurnSave" => {}
+            Some(p) => {
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                self.save_came(&stem);
+            }
+            None => self.copy_failed(&s.name),
+        }
     }
 
     /// Пришедшее сохранение `name` не записалось в папку игрока.
@@ -2174,9 +2289,11 @@ impl Game {
             "Сохранение «{name}» есть на сервере, но на этот компьютер не записалось: файл занят или нет места."
         );
         self.log_line(&line);
-        self.failed_copy = Some(name.to_string());
-        self.came_wait = None;
-        self.shot_wait = None;
+        if !matches!(name, "AutoSave" | "TurnSave") || !self.own_preview() {
+            self.failed_copy = Some(name.to_string());
+            self.came_wait = None;
+            self.shot_wait = None;
+        }
         self.status = line.clone();
         if name != "AutoSave"
             && let Some(ui) = self.planet_ui.as_mut()
@@ -2470,7 +2587,8 @@ impl Game {
         if self.film_fx_at.0 != key {
             self.film_fx_at = (key, 0);
         }
-        let frame = self.tick().min(u32::from(mv_film::TAIL_START)) as u16;
+        // Последний кадр хвоста — у звуков и эффектов гибели пристыкованных.
+        let frame = self.tick().min(u32::from(mv_film::TAIL_START) + 1) as u16;
         let due: Vec<mv_film::ScriptFx> =
             f.fx.iter()
                 .skip(self.film_fx_at.1)
@@ -2496,7 +2614,8 @@ impl Game {
             } else if let Some(id) = x.sound {
                 let (w, h) = gfx.size();
                 let (a, b) = self.to_screen(gfx, x.x, x.y);
-                if id == 0 || ((0.0..w).contains(&a) && (0.0..h).contains(&b)) {
+                // Без объекта звук молчит.
+                if id != 0 && (0.0..w).contains(&a) && (0.0..h).contains(&b) {
                     self.play_key(&x.name)
                 }
             } else {
@@ -2508,9 +2627,8 @@ impl Game {
     /// Телепорт и похищение в плёнке: на кадре события — эффект
     /// `Effect.<имя>` в точке; у станции со своими картинками перехода вместо эффекта — переход ([`scene::Trans`]).
     /// Кончившиеся переходы снимаются; после прихода — обычная анимация с кадра 0.
-    fn film_tele_fx(&mut self) {
+    fn film_tele_fx(&mut self, star: u32) {
         let now = self.now_ms;
-        let star = self.star.as_ref().map_or(0, |s| s.id);
         self.trans.retain(|t| t.star == star);
         let mut done = Vec::new();
         for (i, t) in self.trans.iter().enumerate() {
@@ -2612,7 +2730,7 @@ impl Game {
 
     fn send_script_answer(&mut self, id: u64, answer: mv_proto::ScriptAnswer) {
         self.script_asks.remove(&id);
-        self.log_line(&format!("→ ответ окну скрипта {id}: {answer:?}"));
+        self.log_line(&script_answer_log(id, &answer));
         let _ = self
             .cmd
             .send(ClientMsg::Command(Cmd::ScriptAnswer { id, answer }));
@@ -2657,7 +2775,7 @@ impl Game {
             click: true,
         });
         if let Some(ui) = self.planet_ui.as_mut() {
-            ui.custom_frame(false, None);
+            ui.custom_frame(false, None, false);
         }
     }
 
@@ -2733,21 +2851,24 @@ impl Game {
         }
         // Взлёт, текстовый квест и сдача под арест ведут к автосейву сервера: снимок экрана до них —
         // его превью, когда придёт `Saved` (протокол 110).
-        if matches!(c, Cmd::TakeOff | Cmd::QuestRun | Cmd::GoToPrison) {
+        if matches!(c, Cmd::TakeOff | Cmd::QuestRun | Cmd::GoToPrison) && !self.own_preview() {
             self.preview_wait(None);
             self.save_auto = Some(self.day);
         }
         if matches!(c, Cmd::Jump { .. } | Cmd::Hole { .. })
             && let Some(ui) = self.planet_ui.as_mut()
         {
-            ui.prepare_jump();
+            ui.prepare_jump((self.frame_px.0 as i32, self.frame_px.1 as i32));
         }
         let course = self.requested_course(&c);
-        self.inflight_ship.push_back(self.ship_cmd.take());
+        self.inflight_ship
+            .push_back((self.ship_cmd.take(), ShipChange::from_cmd(&c)));
         self.inflight.push_back(match c {
             Cmd::Ready(true) | Cmd::ReadyNoFlight => Sent::Ready,
             Cmd::Ready(false) => Sent::Unready,
             Cmd::TakeOff => Sent::TakeOff,
+            Cmd::JournalAdd { .. } => Sent::JournalAdd,
+            Cmd::JournalDelete { .. } => Sent::JournalDelete,
             Cmd::QuestRun | Cmd::GoToPrison => Sent::AutoSave,
             Cmd::BuyItem { id, .. }
                 if self
@@ -2757,6 +2878,12 @@ impl Game {
             {
                 Sent::StorageHull
             }
+            Cmd::GoodsOnItem { .. } => self
+                .planet_ui
+                .as_ref()
+                .map_or(Sent::Plain, |ui| Sent::Goods(ui.goods_action())),
+            Cmd::ProbeToOrbit { item, .. } | Cmd::ProbeFromOrbit { item, .. } => Sent::Probe(item),
+            Cmd::ProbeSwap { from, to, item, .. } if from != to => Sent::Probe(item),
             Cmd::UseItem { .. } => Sent::Use(0),
             Cmd::ShipTalk { .. } => Sent::Talk,
             // Предмет, который не взять, щелчок пропускает молча.
@@ -2764,8 +2891,11 @@ impl Game {
                 Sent::Quiet(course)
             }
             // У «Полного ремонта» и после вопроса об узлах звук уже был — при отправке.
-            Cmd::RepairItem { nodes, .. } => Sent::Repair { sound: !nodes },
-            Cmd::RepairAll { .. } => Sent::Repair { sound: false },
+            Cmd::RepairItem { nodes, .. } => Sent::Repair {
+                sound: !nodes,
+                hand: None,
+            },
+            Cmd::RepairAll { hand, .. } => Sent::Repair { sound: false, hand },
             Cmd::GovBuyMap { .. } | Cmd::GovBribe | Cmd::GovBail { .. } => Sent::GovPayment,
             Cmd::QuestAsk
             | Cmd::QuestAccept { .. }
@@ -2776,11 +2906,13 @@ impl Game {
             Cmd::RobotTake { .. } => Sent::RobotTake,
             Cmd::QuestVote { .. } => Sent::Vote,
             Cmd::TalkAnswer { .. } => Sent::Answer,
+            Cmd::WindowAnswer { .. } => Sent::WindowAnswer,
             // События экранов — не приказы: игра отказа на них не знает.
             Cmd::Form { .. } | Cmd::ShipForm { .. } | Cmd::Card { .. } | Cmd::GovMenu => {
                 Sent::Quiet(None)
             }
             Cmd::CustomTarget { click: true, .. } => Sent::Custom,
+            Cmd::CustomTarget { click: false, .. } => Sent::CustomCheck,
             Cmd::AimWeapon { .. } => Sent::Aim,
             Cmd::Cheat(ref k) if mv_core::cheat::find("HOLE") == Some(k.code) => Sent::CheatHole,
             _ => match hand_item(&c) {
@@ -2876,6 +3008,19 @@ impl Game {
             ui.drop_world();
         }
         self.path_day_start();
+    }
+
+    /// Ответ на приказ прежнего мира: действия у него нет, но замок журнала, который приказ поставил, он снимает.
+    /// `false` — таких приказов больше нет, ответ — новому миру.
+    fn old_result(&mut self, ok: bool) -> bool {
+        let Some(sent) = self.old_sent.pop_front() else {
+            return false;
+        };
+        if let (Sent::JournalAdd | Sent::JournalDelete, Some(ui)) = (sent, self.planet_ui.as_mut())
+        {
+            ui.journal_old(sent == Sent::JournalAdd, ok);
+        }
+        true
     }
 
     /// Окна оклика или разговора с кораблём больше нет, ответа по нему сервер не ждёт.
@@ -3323,7 +3468,7 @@ impl Game {
 
     /// Мс плёнки своей скоростью (без растяжки) с начала проигрывания и её параметры тика: активность и `FilmSpeed`.
     fn film_clock(&self) -> (f64, [u8; 2], u8) {
-        let fs = crate::screens::settings::live().film_speed.clamp(0, 3) as u8;
+        let fs = self.film_speed;
         let act = if self.fx.me_fight {
             [0, 0]
         } else {
@@ -3523,21 +3668,37 @@ impl Game {
         self.flow.owner.is_some() && self.flow.owner == self.me.as_ref().map(|m| m.player)
     }
 
-    /// Панель непрерывных ходов видна: режим включён, экран космоса без экрана планеты и повтора.
+    /// Панель непрерывных ходов видна: режим включён, экран космоса без повтора — или экран места, где стоит корабль.
     fn flow_bar_on(&self) -> bool {
-        self.flow.on
-            && self.me.is_some()
-            && self.screen == Screen::System
-            && !self.planet_active()
-            && self.replay.is_none()
-            && self.arcade.is_none()
+        let video = self
+            .planet_ui
+            .as_ref()
+            .is_some_and(|u| u.script_video_playing());
+        self.flow_bar_here(video)
     }
 
-    /// Панель под радаром: справа под рамкой радара, вровень с её правым краем.
+    /// Квест, обмен и ролик закрывают панель и в космосе, и в месте посадки.
+    fn flow_bar_here(&self, video: bool) -> bool {
+        self.flow.on
+            && self.screen == Screen::System
+            && self.me.as_ref().is_some_and(|m| {
+                !self.planet_active() || m.docked.is_some() || m.landed_on.is_some()
+            })
+            && self.replay.is_none()
+            && self.arcade.is_none()
+            && self.transit.is_none()
+            && self.quest.is_none()
+            && !self.exchange_open()
+            && !video
+    }
+
+    /// Панель непрерывных ходов: в космосе — под рамкой радара (при разговоре — слева от его окна), вровень с её правым краем, на экранах
+    /// планеты и станции — в правом верхнем углу ([`crate::screens::planet_ui::PlanetUi::flow_bar_at`]).
     fn draw_flow_bar(&mut self, gfx: &mut Gfx, out: &mut Vec<Draw>) {
         use crate::screens::flow_bar as fb;
         self.flow_at = None;
         if !self.flow_bar_on() || !self.flow_bar.ready() {
+            self.flow_bar.cancel();
             return;
         }
         let m = fb::Model {
@@ -3554,12 +3715,17 @@ impl Game {
         }
         let Some(t) = self.flow_tex else { return };
         let (sw, _) = gfx.size();
-        let frame = self
-            .planet_ui
-            .as_ref()
-            .and_then(|u| u.radar_frame())
-            .unwrap_or(crate::forms::Rect::new(sw as i32 - fb::W, 0, fb::W, 204));
-        let (x, y) = (frame.x + frame.w - fb::W, frame.y + frame.h + 2);
+        let ui = self.planet_ui.as_ref();
+        let (x, y) = match ui.filter(|_| self.planet_active()) {
+            Some(ui) => ui.flow_bar_at(sw as i32, fb::W),
+            None => (ui.filter(|_| self.hail_open()))
+                .and_then(|u| u.talk_bar_at(fb::W))
+                .unwrap_or_else(|| {
+                    let frame = (ui.and_then(|u| u.radar_frame()))
+                        .unwrap_or(crate::forms::Rect::new(sw as i32 - fb::W, 0, fb::W, 204));
+                    (frame.x + frame.w - fb::W, frame.y + frame.h + 2)
+                }),
+        };
         self.flow_at = Some((x, y));
         let (w, h) = gfx.tex_size(t);
         out.push(Draw {
@@ -3597,6 +3763,10 @@ impl Game {
     /// Отпускание на панели: пауза — любому, скорость — хозяину; `true` — съедено.
     pub(super) fn flow_bar_up(&mut self, mx: i32, my: i32) -> bool {
         use crate::screens::flow_bar::Act;
+        if !self.flow_bar_on() {
+            self.flow_bar.cancel();
+            return false;
+        }
         let Some((x, y)) = self.flow_at else {
             return false;
         };
@@ -4159,11 +4329,13 @@ impl Game {
         // Чат, пинг и состояние партии уже проходят мимо очереди.
         if matches!(m, ServerMsg::Welcome { .. }) {
             // Непоказанные сутки сервер ждал бы ещё 10 с, а конец прежнего квеста или боя второй раз не придёт.
+            let mut skipped = Vec::new();
             for (msg, stamp, at) in std::mem::take(&mut self.held) {
                 match msg {
                     ServerMsg::DayResult { day, .. } if self.flow.on => {
                         let _ = self.cmd.send(ClientMsg::FilmDone { day });
                     }
+                    ServerMsg::CommandResult { ok, .. } => skipped.push(ok),
                     msg if outlives_world(&msg) => self.show_message(msg, stamp, at),
                     _ => {}
                 }
@@ -4172,6 +4344,10 @@ impl Game {
             self.shared_ms = 0;
             self.cadence = Default::default();
             self.show_message(m, timing, now);
+            // Эти ответы уже прочитаны из TCP, но ждали конца плёнки и были отброшены.
+            for ok in skipped {
+                self.old_result(ok);
+            }
             return;
         }
         // Свой бой аркады, а напарники ходят дальше: плёнок их суток в бою не видно, и такты боя за ними не
@@ -4290,10 +4466,14 @@ impl Game {
                 private_maps,
                 private_survey,
                 private_probes,
+                private_clan_side,
+                private_clan_story,
                 flow,
                 battle_pvp,
                 max_players,
             } => {
+                // В тот же канал, что и приказы, перед всеми действиями нового мира.
+                let _ = self.cmd.send(ClientMsg::WorldSeen(turn));
                 self.turn_serial = turn;
                 self.entry_wait = None;
                 self.set_flow(*flow);
@@ -4302,9 +4482,10 @@ impl Game {
                 crate::screens::settings::party_seen_storage(private_storage);
                 crate::screens::settings::party_seen_maps(private_maps);
                 crate::screens::settings::party_seen_survey(private_survey, private_probes);
+                crate::screens::settings::party_seen_clan(private_clan_side, private_clan_story);
                 crate::screens::settings::party_seen_battle(battle_pvp, max_players);
                 crate::screens::settings::party_seen_death(snapshot.me.death_rule);
-                self.inflight.clear();
+                self.old_sent.append(&mut self.inflight);
                 self.inflight_ship.clear();
                 self.star_now = None;
                 self.items_now = None;
@@ -4325,6 +4506,7 @@ impl Game {
                 self.settings = Some(settings);
                 // Темп плёнки клиента (протокол 93) — сразу при входе.
                 let (speed, days) = film_cfg();
+                self.film_speed = speed;
                 self.film_speed_sent = Some((speed, days));
                 self.send(Cmd::FilmSpeed { speed, days });
                 // Новое подключение начинает с «классических» траекторий.
@@ -4344,6 +4526,10 @@ impl Game {
                     ui.script_reset();
                     ui.ui_over = snapshot.ui.clone();
                     ui.resume_gov = snapshot.resume_gov;
+                }
+                // Открытый журнал показывает записи прежнего мира: номер строки при удалении был бы чужим.
+                if self.planet_ui.as_ref().is_some_and(|ui| ui.journal_shown()) {
+                    self.send(Cmd::JournalOpen);
                 }
                 self.day = snapshot.day;
                 // Откат мог вернуть те же сутки: «готов» из гипера за них шлётся заново.
@@ -4378,7 +4564,8 @@ impl Game {
                 // Панель оружия — из сейва: экран системы сразу в этом положении.
                 self.weapons_open = snapshot.me.panel_up;
                 self.follow_from = None;
-                self.me = Some(crate::screens::messages::ether_to_player(snapshot.me));
+                self.ship_accepted = None;
+                self.me = Some(snapshot.me);
                 self.unready_at = None;
                 // Режим ходов пришёл раньше вида игрока: хозяин ли он, видно только теперь.
                 crate::screens::settings::party_seen_owner(self.owns_party());
@@ -4486,7 +4673,6 @@ impl Game {
                 self.camera_start = (self.camera.x, self.camera.y);
                 self.moving_anchor = camera::moving_anchor(&film, anchor_to);
                 self.path_next_day(film.star);
-                self.activity = activity;
                 self.anchor = anchor;
                 // `FilmSpeed` сменился в настройках — серверу (он ждёт конца плёнки такой длины).
                 let (speed, days) = film_cfg();
@@ -4593,11 +4779,15 @@ impl Game {
                     self.hist_push(&star, &film);
                 }
                 self.star = Some(star);
+                // Хвост предыдущих суток уже снят по их часам.
+                self.activity = activity;
+                self.film_speed = speed;
                 self.film = Some(film);
                 self.new_hole.film();
                 self.players = players;
                 let was = self.me.as_ref().and_then(|m| m.docked);
                 let now = me.docked;
+                self.stay_film = self.me.as_ref().is_some_and(|m| stays_after_takeoff(kept, m, &me));
                 // Сутки с открытым мостиком кончились посадкой: дальше — экран планеты.
                 if self.bridge
                     && me.landed_on.is_some()
@@ -4607,7 +4797,8 @@ impl Game {
                     self.station_talk = None;
                     self.leave_planet();
                 }
-                self.me = Some(crate::screens::messages::ether_to_player(me));
+                self.ship_accepted = None;
+                self.me = Some(me);
                 if (self.me.as_ref())
                     .is_some_and(|m| m.dead.is_some() || m.landed_on.is_some() || m.docked.is_some())
                 {
@@ -4634,6 +4825,12 @@ impl Game {
                 }
                 // Стыковка за сутки — разговор после плёнки (раньше её видел только ответ на команду).
                 self.docked_changed(was, now, true);
+                if self.stay_film {
+                    self.log_line("взлёт удержан скриптом — экран места после плёнки");
+                    self.station_talk = None;
+                    self.leave_planet();
+                    self.talk_after_film = now.is_some();
+                }
                 // Экран системы открылся сразу в плёнку (взлёт, выход из гипера и дыры) — выбор музыки; просто новые
                 // сутки в космосе дорожку не меняют.
                 let spot = self.music_spot();
@@ -4723,7 +4920,7 @@ impl Game {
                     let a = (t.keys.first()?.angle, t.keys.last()?.angle);
                     Some((t.from, last, t.keys.len(), a))
                 });
-                let fs = crate::screens::settings::live().film_speed.clamp(0, 3) as u8;
+                let fs = self.film_speed;
                 let [a0, a1] = self.activity;
                 let since = self.ready_at.take().map_or(String::new(), |t| {
                     format!(", через {} мс после «готов»", self.play_from - t)
@@ -4785,10 +4982,24 @@ impl Game {
             }
             ServerMsg::CommandResult { ok, reason, reject } => {
                 self.log_line(&format!("← ok {ok}, {reason:?}, {reject:?}"));
+                if self.old_result(ok) {
+                    return;
+                }
                 let sent = self.inflight.pop_front();
                 self.ready_word(false);
-                self.hail_sent &= ok;
-                if let Some(visit) = self.inflight_ship.pop_front().flatten()
+                if !ok && matches!(sent, Some(Sent::JournalAdd | Sent::JournalDelete))
+                    && let Some(ui) = self.planet_ui.as_mut()
+                {
+                    ui.journal_rejected(sent == Some(Sent::JournalAdd));
+                }
+                if !ok && sent == Some(Sent::WindowAnswer) {
+                    self.hail_sent = false;
+                }
+                let (visit, change) = self.inflight_ship.pop_front().unwrap_or_default();
+                if ok && change.is_some() {
+                    self.ship_accepted = change;
+                }
+                if let Some(visit) = visit
                     && let Some(ui) = self.planet_ui.as_mut()
                 {
                     ui.ship_result(visit, ok);
@@ -4825,7 +5036,12 @@ impl Game {
                         self.takeoff_forget();
                         self.station_resume();
                     },
-                    Some(Sent::RobotTake) if !ok && self.robot_wait.is_none() => self.robot_asked = None,
+                    Some(Sent::RobotTake) if !self.inflight.contains(&Sent::RobotTake) => {
+                        self.robot_gov_pending = ok;
+                        if !ok && self.robot_wait.is_none() {
+                            self.robot_asked = None;
+                        }
+                    }
                     Some(Sent::Vote) if !ok => self.quest_gate.open(),
                     Some(Sent::Answer) if !ok => {
                         if let Some(ui) = self.planet_ui.as_mut() {
@@ -4843,12 +5059,22 @@ impl Game {
                             t.on = false;
                         }
                     }
+                    Some(Sent::Goods(action)) if ok => {
+                        if let Some(ui) = self.planet_ui.as_mut() {
+                            ui.goods_accepted(action);
+                        }
+                    }
+                    Some(Sent::Probe(id)) => {
+                        if let Some(ui) = self.planet_ui.as_mut() {
+                            ui.wild.probe_result(id, ok);
+                        }
+                    }
                     Some(Sent::Hand(id)) => {
                         if let Some(ui) = self.planet_ui.as_mut() {
                             ui.hand_result(id, ok);
                         }
                     }
-                    Some(Sent::Repair { sound }) if ok => {
+                    Some(Sent::Repair { sound, .. }) if ok => {
                         // Починка предмета в месте ремонта.
                         if sound {
                             self.play_key("Sound.Repair");
@@ -4918,7 +5144,11 @@ impl Game {
                     if self.quest.is_none()
                         && let Some(ui) = self.planet_ui.as_mut().filter(ship)
                     {
-                        ui.refused(&reason, reject);
+                        if let Some(Sent::Repair { hand, .. }) = sent {
+                            ui.repair_reply(&reason, reject, hand);
+                        } else {
+                            ui.refused(&reason, reject);
+                        }
                         told = true;
                     }
                     // Отказ стыковки — строкой игры `Help.LandingCancel*`.
@@ -5000,14 +5230,20 @@ impl Game {
                 }
             }
             ServerMsg::PartyMods(_) => {}
+            // Ответ на выход слушает прощание (`leaving`): этой игры уже нет.
+            ServerMsg::Leaving { .. } => {}
             ServerMsg::Me(me) => {
+                if let Some(ui) = self.planet_ui.as_mut() {
+                    ui.wild.probe_snapshot();
+                }
                 let was = self.me.as_ref().and_then(|m| m.docked);
                 let now = me.docked;
                 if let Some(v) = &mut self.arcade {
                     v.set_scanner(&me.artifacts);
                     v.set_hull(&me);
                 }
-                self.me = Some(crate::screens::messages::ether_to_player(*me));
+                self.ship_accepted = None;
+                self.me = Some(*me);
                 crate::screens::shop::set_dom_look(self.me.as_ref());
                 crate::screens::shop::set_repair_limit(self.me.as_ref());
                 self.prison_exit_react();
@@ -5152,6 +5388,8 @@ impl Game {
                     self.space_ship = false;
                     self.scan = Some(v);
                     self.scan_new = true;
+                } else {
+                    self.send(Cmd::ScanClose { ship: v.ship });
                 }
             }
             // Рейтинг рейнджеров (протокол 47).
@@ -5183,7 +5421,7 @@ impl Game {
             }
             ServerMsg::AsteroidPath(a) => self.asteroid_reply(*a),
             // Куски сохранения собирает сеть клиента ([`crate::net`]) — сюда доходит целое.
-            ServerMsg::SavePart { .. } => {}
+            ServerMsg::SavePart { .. } | ServerMsg::JournalChunk { .. } => {}
             ServerMsg::FilmHistory(films) => self.hist_before(films),
             ServerMsg::BugSave { gz, error } => {
                 self.log_line(&format!(
@@ -5293,7 +5531,7 @@ impl Game {
             // Итог сохранения партии (протокол 32).
             // Гость: файл — у хоста, в своей папке ему делать нечего; сказать окном, где сохранение.
             ServerMsg::Saved { file, error } if self.guest && file != "AutoSave" => {
-                self.manual_save = None;
+                self.requested_save = None;
                 self.preview_drop();
                 let text = match error {
                     None => format!(
@@ -5428,8 +5666,13 @@ impl Game {
                 }
             }
             ServerMsg::Saved { file, error } => {
-                let manual = file != "AutoSave" && self.manual_save.take().is_some();
                 self.auto_came &= file != "AutoSave";
+                if file == "AutoSave" && self.own_preview() {
+                    self.log_line("← автосейв во время своей записи");
+                    return;
+                }
+                let manual = file != "AutoSave"
+                    && self.requested_save.take().is_some_and(|(_, show)| show);
                 // Файл обогнал ответ и не записался — об этом уже сказано.
                 if error.is_none() && self.failed_copy.as_ref() == Some(&file) {
                     self.failed_copy = None;
@@ -5448,10 +5691,6 @@ impl Game {
                         .and_then(|dir| crate::hub_saves::room().local(&file, &dir))
                         .unwrap_or(file)
                 };
-                if file == "AutoSave" && self.manual_save.is_some() && error.is_none() {
-                    self.log_line("← автосейв во время ручной записи");
-                    return;
-                }
                 if file == "AutoSave" && error.is_none() {
                     // Гость: файл — у хоста, превью без файла дало бы недоступную строку списка.
                     if self.guest {
@@ -5474,8 +5713,10 @@ impl Game {
                     self.save_auto = None;
                     if error.is_none() {
                         self.saved_stem = Some(file.clone());
+                        self.write_preview();
+                    } else {
+                        self.preview_drop();
                     }
-                    self.write_preview();
                 }
                 if file == "AutoSave" && error.is_none() {
                     self.log_line("← автосейв: превью");
@@ -5539,6 +5780,7 @@ impl Game {
                     self.trade_dirty = true;
                 } else if let Some(ui) = self.planet_ui.as_mut().filter(|u| u.is_ship_trade()) {
                     ui.close();
+                    ui.hail_return();
                 }
                 let answers: Vec<String> = h.answers.iter().map(|a| a.text.clone()).collect();
                 let text: String = h.text.chars().take(160).collect();
@@ -5708,6 +5950,13 @@ impl Game {
             }
             // Разговор с правительством (протокол 14): ответ — экрану правительства.
             ServerMsg::Gov(v) => {
+                // При смене карты приходит новое предложение или отказ вместо заявки.
+                if std::mem::take(&mut self.robot_gov_pending)
+                    && v.reply.is_some() && self.robot_wait.is_none()
+                    && !self.inflight.contains(&Sent::RobotTake)
+                {
+                    self.robot_asked = None;
+                }
                 let stars = self.stars.iter().map(|s| (s.id, s.name.clone())).collect();
                 if let Some(ui) = self.planet_ui.as_mut() {
                     ui.gov_reply(&v, &self.name, stars);
@@ -6428,7 +6677,7 @@ impl Game {
         // Предел кэша строк: строки с меняющимися числами копили текстуры весь запуск.
         if self.text.len() >= crate::forms::res::TEXT_KEEP {
             for (_, t) in self.text.drain() {
-                gfx.free(t);
+                crate::gfx::free_later(t);
             }
         }
         let t0 = Instant::now();
@@ -6849,6 +7098,7 @@ impl Game {
         if !ui.film_shown() {
             return;
         }
+        self.paths.enter_replay();
         self.replay = Some(Replay {
             sight: ReplaySight::open(self.live_blind()),
             idx: 0,
@@ -7258,7 +7508,7 @@ impl Game {
             m.debt,
             m.free_space,
         );
-        let jump = m.landed_on.is_none() && m.docked.is_none() && !m.no_jump;
+        let jump = m.landed_on.is_none() && m.docked.is_none();
         let no_jump = m.no_jump;
         let now = self.clock().max(0) as u64;
         let pics = std::collections::HashMap::new();
@@ -7273,6 +7523,7 @@ impl Game {
                 targets: &targets,
                 jump,
                 no_jump,
+                moving: m.speed > 0.,
                 jump_fuel,
                 jump_engine,
                 radar_map,
@@ -7611,6 +7862,10 @@ impl Game {
         let arcade = self.arcade.is_some() || self.transit.is_some();
         // Табло партии — поверх экрана перелёта.
         let board_last = self.jump_only();
+        if arcade {
+            self.flow_at = None;
+            self.flow_bar.cancel();
+        }
         if !arcade && !board_last {
             self.draw_board(gfx, &mut out);
             self.draw_flow_bar(gfx, &mut out);
@@ -7989,20 +8244,20 @@ impl Game {
     /// `shown: false` сразу. Прерван (любая клавиша, любая кнопка мыши) — как показан.
     fn script_video_screen(&mut self, now: u64) {
         let req = self.me.as_ref().and_then(|m| m.video.clone());
-        if req.is_none() {
-            self.video_for = None;
-        }
+        // Одна заявка видна много кадров. Запоминаем её и без форм, чтобы вернуть один отказ.
+        let fresh = req.is_some() && self.video_for != req;
+        self.video_for = req;
         let skip = std::mem::take(&mut self.video_skip);
         let Some(ui) = self.planet_ui.as_mut() else {
+            if fresh {
+                self.send(Cmd::VideoDone { shown: false });
+            }
             return;
         };
         let mut log = Vec::new();
         let mut done = false;
         let mut refused = false;
-        if let Some(r) = req.as_ref()
-            && self.video_for.as_ref() != Some(r)
-        {
-            self.video_for = Some(r.clone());
+        if fresh && let Some(r) = self.video_for.as_ref() {
             if ui.script_video_open(&r.file, &r.music) {
                 log.push(format!("ролик заявки: {} (музыка {})", r.file, r.music));
             } else {
@@ -8438,6 +8693,7 @@ impl Game {
     fn robot_take(&mut self, support: u8) {
         let going = self.robot.is_some() || self.robot_room.is_some();
         if !going && self.robot_asking().is_none() {
+            self.robot_gov_pending = false;
             self.robot_asked = Some(Instant::now());
             self.send(Cmd::RobotTake { support });
         }
@@ -8624,7 +8880,7 @@ impl Game {
         } else {
             seats.into_iter().filter(|p| p.name == name).collect()
         };
-        self.robot_launch(s, role, seats);
+        self.robot_launch(s, role, seats, None);
     }
 
     /// Почему планетарного боя не будет — окном: строки состояния в игре не видно, а вопрос правительства перед игроком
@@ -8642,7 +8898,8 @@ impl Game {
         s: Box<mv_proto::RobotStart>,
         role: Option<crate::screens::robot_battle::NetRole>,
         seats: Vec<crate::screens::robot_battle::Seat>,
-    ) {
+        room_humans: Option<u8>,
+    ) -> bool {
         let owner = self.player_name(s.owner);
         let mine = self.me.as_ref().map(|m| m.player) == Some(s.owner);
         let name = self.name.clone();
@@ -8660,14 +8917,19 @@ impl Game {
         };
         match started {
             Ok(b) => {
+                if let Some(msg) = robot_seats(&s, mine, role.as_ref(), room_humans) {
+                    let _ = self.cmd.send(msg);
+                }
                 // Вид фона перед планетарным боем — группа 3.
                 crate::screens::jump::note_style(3, 0);
                 self.status = "Планетарный бой: окно MatrixGame.".to_string();
                 self.robot = Some((s, b, role.is_some()));
+                true
             }
             Err(e) if mine => {
                 self.robot_result(s.battle, 0, [0; 6], &format!("бой не запустился: {e}"));
                 self.robot_notice(&format!("Планетарный бой не начался: {e}."));
+                false
             }
             Err(e) => {
                 self.log_line(&format!("планетарный бой: не вошёл в бой {owner}: {e}"));
@@ -8676,12 +8938,13 @@ impl Game {
                     "Войти в планетарный бой у игрока {owner} не вышло: {e}."
                 ));
                 self.robot_skip(&s, 0);
+                false
             }
         }
     }
 
     /// Гость общего боя шлёт серверу итог без боя: `0` — не вошёл или закрыл окно, `−1` — смотрит PvP зрителем. Он не в бою, и ход без него не идёт — и при кооперативе. Владелец — ничего.
-    fn robot_skip(&mut self, s: &mv_proto::RobotStart, code: i32) {
+    fn robot_skip(&self, s: &mv_proto::RobotStart, code: i32) {
         if s.net.is_some() && self.me.as_ref().map(|m| m.player) != Some(s.owner) {
             let _ = self.cmd.send(ClientMsg::RobotResult {
                 battle: s.battle,
@@ -8712,7 +8975,7 @@ impl Game {
         let owner = self.player_name(s.owner);
         let mine = self.me.as_ref().map(|m| m.player) == Some(s.owner);
         match ev {
-            Ev::Launch(args) => {
+            Ev::Launch { args, humans } => {
                 self.log_line(&format!(
                     "планетарный бой №{}: матч комнаты начался{}",
                     s.battle,
@@ -8722,18 +8985,26 @@ impl Game {
                         ""
                     }
                 ));
-                // Зритель кооператива скажет о себе, когда закроет окно.
-                if room.spectator() && s.net.as_ref().is_some_and(|n| n.pvp) {
-                    self.robot_skip(&s, -1);
-                }
-                let spect = room.spectator();
-                self.robot_launch(
+                if self.robot_launch(
                     s,
                     Some(crate::screens::robot_battle::NetRole::Room { args }),
                     seats,
-                );
-                self.robot_spect = spect;
-                self.robot_lobby = Some(room);
+                    humans,
+                ) {
+                    // Зритель кооператива скажет о себе, когда закроет окно.
+                    self.robot_spect = room.spectator();
+                    if self.robot_spect
+                        && let Some((start, ..)) = self.robot.as_ref()
+                        && start.net.as_ref().is_some_and(|n| n.pvp)
+                    {
+                        self.robot_skip(start, -1);
+                    }
+                    self.robot_lobby = Some(room);
+                } else {
+                    // Процесса нет, обычного выхода через robot_tick тоже не будет.
+                    self.robot_spect = false;
+                    room.lobby.close();
+                }
             }
             Ev::Failed(why) => {
                 room.lobby.close();
@@ -8743,7 +9014,7 @@ impl Game {
                 ));
                 if mine {
                     let me: Vec<_> = seats.into_iter().filter(|p| p.name == self.name).collect();
-                    self.robot_launch(s, None, me);
+                    self.robot_launch(s, None, me, None);
                 } else {
                     self.status =
                         format!("Идёт планетарный бой у {owner}: войти не вышло ({why}).");
@@ -8844,13 +9115,9 @@ impl Game {
                 "планетарный бой №{}: окно боя у гостя закрыто, код {:?}",
                 s.battle, o.code
             ));
-            // PvP: свой итог шлёт каждый игрок, и закрытое окно тоже; зритель уже сказал «смотрел».
-            // В кооперативе — тоже: закрывший окно снова в основной игре.
-            let pvp = s.net.as_ref().is_some_and(|n| n.pvp);
+            // Об открытии зритель PvP уже сообщил. Теперь он вернулся к основным суткам.
             if std::mem::take(&mut self.robot_spect) {
-                if !pvp {
-                    self.robot_skip(&s, 0);
-                }
+                self.robot_skip(&s, 0);
             } else if s.net.is_some() {
                 let _ = self.cmd.send(ClientMsg::RobotResult {
                     battle: s.battle,
@@ -9061,8 +9328,11 @@ impl Game {
         }
     }
 
-    /// Окно потеряло фокус: ползунки настроек, взятые мышью, отпущены.
+    /// Окно потеряло фокус: взятое мышью отпущено ([`PlanetUi::release_mouse`], карта и радар).
     pub fn release_mouse(&mut self) {
+        self.flow_bar.cancel();
+        self.drag = None;
+        self.radar_drag = false;
         if let Some(ui) = self.planet_ui.as_mut() {
             ui.release_mouse();
         }
@@ -9123,6 +9393,60 @@ impl Game {
         }
     }
 
+    // Ответ, снимок и передача файла могут закончиться на разных кадрах. До последнего
+    // из них новая просьба не должна менять имя замены или сдвиг быстрых слотов.
+    fn own_preview(&self) -> bool {
+        self.requested_save.is_some()
+            || (self.save_wait && self.save_auto.is_none())
+            || self.saved_stem.as_deref().is_some_and(|s| s != "AutoSave")
+            || self.came_wait.is_some()
+            || self.shot_wait.is_some()
+    }
+
+    /// Ответ или файл прежней просьбы не пришёл за срок: ждать его дальше — не сохраниться до конца партии.
+    fn save_late(&mut self, now: Instant) {
+        let limit = if self.requested_save.is_some() {
+            SAVE_ANSWER
+        } else {
+            SAVE_FILE
+        };
+        if self.own_preview()
+            && self
+                .save_from
+                .is_some_and(|t| now.saturating_duration_since(t) > limit)
+        {
+            self.log_line("прежнее сохранение не дождалось ответа сервера");
+            self.save_from = None;
+            self.requested_save = None;
+            self.came_wait = None;
+            self.shot_wait = None;
+            self.preview_drop();
+        }
+    }
+
+    fn save_busy(&mut self) -> bool {
+        self.save_late(Instant::now());
+        if !self.own_preview() {
+            return false;
+        }
+        let line = "Предыдущее сохранение ещё не завершено. Повторите запись позже.";
+        self.status = line.into();
+        if let Some(ui) = self.planet_ui.as_mut() {
+            ui.notice((self.frame_px.0 as i32, self.frame_px.1 as i32), line);
+        }
+        true
+    }
+
+    fn send_save(&mut self, msg: ClientMsg, show: bool) {
+        if self.cmd.send(msg).is_ok() {
+            let now = Instant::now();
+            self.save_from = Some(now);
+            self.requested_save = Some((now, show));
+        } else {
+            self.preview_drop();
+        }
+    }
+
     /// Сохранения не будет: снимок и ожидание `Saved` снять.
     fn preview_drop(&mut self) {
         self.preview_req = false;
@@ -9130,6 +9454,8 @@ impl Game {
         self.save_wait = false;
         self.save_auto = None;
         self.saved_stem = None;
+        self.save_replace = None;
+        self.save_shift = 0;
         self.save_map = None;
         self.save_map_wait = 0;
     }
@@ -9182,7 +9508,7 @@ impl Game {
             self.preview_held = None;
         }
         let own = self.save_auto.is_none() && (self.save_wait || self.saved_stem.is_some());
-        match auto_shot(own, self.save_auto, day) {
+        match auto_shot(own || self.own_preview(), self.save_auto, day) {
             // Снимок сделан перед своим действием, а записан автосейв другого.
             AutoShot::Taken => {
                 self.save_auto = None;
@@ -9374,6 +9700,12 @@ impl Game {
             let ship = self.space_ship || self.scan.is_some();
             // Экран кода мода поверх космоса (инфоцентр ExpInfoCenter): под ним вид системы с панелью, без затенения.
             let script = self.planet_ui.as_ref().is_some_and(|u| u.space_script());
+            // Ушли с экрана системы — крупной подсказки нет и после возврата.
+            if (ship || !script)
+                && let Some(ui) = self.planet_ui.as_mut()
+            {
+                ui.large_hide();
+            }
             if script && !ship {
                 // Экран под окном не работает: последний кадр вида системы с панелью, неподвижный.
                 if !self.script_frozen {
@@ -9429,6 +9761,9 @@ impl Game {
             && !self.leaving_film()
             && self.hail.is_none();
         if self.screen == Screen::Map && !in_hyper && self.galaxy_shown() {
+            if let Some(ui) = self.planet_ui.as_mut() {
+                ui.large_hide();
+            }
             if !self.map_frozen {
                 if map_over_planet {
                     out.extend(self.draw_planet(gfx));
@@ -9460,7 +9795,7 @@ impl Game {
             let jump = self
                 .me
                 .as_ref()
-                .is_some_and(|m| m.landed_on.is_none() && m.docked.is_none() && !m.no_jump);
+                .is_some_and(|m| m.landed_on.is_none() && m.docked.is_none());
             let stars = std::mem::take(&mut self.stars);
             if let (Some(s), Some(ui)) = (self.map_star, self.planet_ui.as_mut()) {
                 ui.set_galaxy_info(Some(s));
@@ -9490,6 +9825,7 @@ impl Game {
                     targets: &targets,
                     jump,
                     no_jump: self.me.as_ref().is_some_and(|m| m.no_jump),
+                    moving: self.me.as_ref().is_some_and(|m| m.speed > 0.),
                     jump_fuel,
                     jump_engine,
                     radar_map,
@@ -10005,6 +10341,8 @@ impl Game {
         let tt = gfx.measure();
         self.ship_frames.clear();
         self.rock_frames.clear();
+        // На время рисования звезда вынута из self.star. Снять старые пометки до отрисовки станций.
+        self.film_tele_fx(star.id);
         self.draw_stations(gfx, out, &ships, scene::Layer::Far);
         // Планеты встают на сцену раньше станций.
         for (id, at) in like_stations {
@@ -10027,7 +10365,6 @@ impl Game {
         // Бой: рой, эффекты, вспышки и взрывы перед кораблями, числа урона перед взрывами.
         self.draw_fx(gfx, out, &ships);
         self.film_script_fx(gfx);
-        self.film_tele_fx();
         self.draw_transitions(gfx, out);
         self.draw_static_fx(gfx, out);
         self.draw_repair_numbers(gfx, out);
@@ -10270,7 +10607,8 @@ impl Game {
         self.achieved(&got);
         // Свой планетарный бой идёт в другом окне: там игрок и играет.
         if self.robot.is_some() || self.robot_room.is_some() {
-            self.touch();
+            self.touched = Some(Instant::now());
+            self.close_soon = None;
         }
         let _ = self.cmd.send(ClientMsg::Ping {
             t: now,
@@ -10285,7 +10623,12 @@ impl Game {
     /// клиент не «отходит» никогда.
     pub fn touch(&mut self) {
         self.close_soon = None;
-        self.touched = Some(Instant::now());
+        // Вернулся — серверу об этом сразу: команду отошедшего он ещё считает ничьей.
+        let previous = self.touched.replace(Instant::now());
+        if previous.is_some_and(|at| at.elapsed() > BACK_AFTER) {
+            self.ping_sent = None;
+            self.ping_tick();
+        }
     }
 
     /// Окно партии показано: бездействие считается с этого мига.
@@ -10479,6 +10822,7 @@ impl Game {
             self.party_board.set_shown(false);
             return false;
         }
+        self.party_board.set_height(gfx.size().1 as i32);
         if self.party_board.update(&m, &get) || self.board_tex.is_none() {
             let im = self.party_board.image();
             self.board_tex = Some(match self.board_tex {
@@ -10579,7 +10923,7 @@ impl Game {
         }
     }
 
-    /// Строка при входе — служебной строкой чата, а выключен чат — крупной подсказкой.
+    /// Строка при входе — служебной строкой чата, а выключен чат — крупной подсказкой в виде системы.
     fn entry_note_show(&mut self, chat: bool, text: String) {
         self.log_line(&text);
         if chat {
@@ -10590,8 +10934,8 @@ impl Game {
                 items: Vec::new(),
             });
             self.chat.push(line);
-        } else if let Some(ui) = self.planet_ui.as_mut() {
-            ui.large_message(text);
+        } else {
+            self.entry_large = Some(text);
         }
     }
 
@@ -11483,6 +11827,17 @@ impl Game {
             return;
         }
         if self.game_menu_shown() {
+            if let Some(ui) = self.planet_ui.as_mut() {
+                let keymod = i32::from(self.mods.shift)
+                    | (i32::from(self.mods.ctrl) << 1)
+                    | (i32::from(self.mods.alt) << 2);
+                let name = match k {
+                    Key::Character(c) => c.to_string(),
+                    Key::Named(n) => format!("{n:?}"),
+                    _ => String::new(),
+                };
+                ui.menu_key_code(&name, self.phys_key.as_deref(), keymod);
+            }
             // Текст — для поля имени окна сохранения (как набран), код — для кнопок (буква в нижнем регистре).
             let (code, text) = match k {
                 Key::Named(NamedKey::Escape) => ("Escape".to_string(), String::new()),
@@ -11665,6 +12020,28 @@ impl Game {
                 return;
             }
         }
+        // В космической торговле свои клавиши остаются у дочернего окна.
+        // Без него принимается только Esc без модификаторов.
+        if self.ship_trade_open() {
+            let child = self.planet_ui.as_ref().is_some_and(|ui| ui.over_screen());
+            let allowed = match k {
+                Key::Named(NamedKey::Escape) => {
+                    child || !(self.mods.ctrl || self.mods.shift || self.mods.alt)
+                }
+                Key::Named(
+                    NamedKey::Enter
+                    | NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::Home
+                    | NamedKey::End,
+                )
+                | Key::Character(_) => child,
+                _ => false,
+            };
+            if !allowed {
+                return;
+            }
+        }
         // Экран системы: клавиши с `Ctrl`, `Alt` и `Shift` — не его.
         if self.screen == Screen::System
             && !self.planet_active()
@@ -11674,9 +12051,34 @@ impl Game {
         {
             return;
         }
+        // Клавиши нижней панели на планете и корабле без модификаторов.
+        // Буквы и цифры сначала проходят обработчики полей, комплектаций и склада.
+        if self.planet_active()
+            && (self.mods.alt || self.mods.shift || self.mods.ctrl)
+            && matches!(
+                k,
+                Key::Named(
+                    NamedKey::Escape
+                        | NamedKey::Space
+                        | NamedKey::F1
+                        | NamedKey::F2
+                        | NamedKey::F3
+                        | NamedKey::F5
+                        | NamedKey::F6
+                        | NamedKey::F7
+                        | NamedKey::F8
+                        | NamedKey::F11
+                )
+            )
+            && self.planet_ui.as_ref().is_some_and(|u| u.plain_keys())
+        {
+            return;
+        }
         // На плёнке суток выбора орудий, разговора, рейтинга и журнала нет, как и у их кнопок; на экранах планеты плёнки не видно.
         let locked = self.film_locks() && !self.planet_active();
         match k {
+            Key::Named(NamedKey::Insert) if self.planet_key("Insert") => {}
+            Key::Named(NamedKey::F11) if self.planet_key("F11") => {}
             Key::Named(NamedKey::Enter) if self.planet_key("Enter") => {}
             // Прокрутка текста разговора.
             Key::Named(NamedKey::ArrowUp) if self.planet_key("ArrowUp") => {}
@@ -11762,6 +12164,9 @@ impl Game {
             // Быстрое сохранение: прежние сдвигаются на `QuickSaveExtraSlots` слотов
             // (`QuickSave` → `QuickSave2` → …), новое — `QuickSave`; итог — строкой состояния.
             Key::Named(NamedKey::F5) => {
+                if self.save_busy() {
+                    return;
+                }
                 let slots = crate::screens::settings::live().quick_slots;
                 self.log_line(&format!("→ быстрое сохранение, слотов {slots}"));
                 self.preview_wait(Some("QuickSave".into()));
@@ -11770,7 +12175,7 @@ impl Game {
                     Some(view) => ClientMsg::QuickSaveWithView { slots, view },
                     None => ClientMsg::QuickSave { slots },
                 };
-                let _ = self.cmd.send(msg);
+                self.send_save(msg, false);
             }
             // Быстрая загрузка: `F8` — `QuickSave`, `F7` — `QuickSave2`, `F6` — `QuickSave3`.
             Key::Named(NamedKey::F8) => self.quick_req = Some(1),
@@ -11980,7 +12385,7 @@ impl Game {
         if free && gfx.window.as_ref().is_none_or(|w| w.has_focus()) {
             let point = self.mouse_in.then_some(self.mouse);
             #[cfg(windows)]
-            let point = point.or_else(|| gfx.window.as_deref().and_then(outside_pointer));
+            let point = point.or_else(|| gfx.pointer());
             if let Some(pos) = point {
                 let (x, y) = scroll_edge(pos, gfx.size());
                 dx += x;
@@ -12096,7 +12501,7 @@ impl Game {
         if self.planet_mouse(false) {
             return;
         }
-        self.hud_mouse(false);
+        self.hud_mouse(None);
         self.map_off = self.off_map();
         if self.radar_drag && self.radar_camera() {
             return;
@@ -12253,6 +12658,17 @@ impl Game {
         }
     }
 
+    /// Нажатие на карте в режиме приказов прячет крупную подсказку сразу; на плёнке
+    /// она домигивает.
+    fn large_hide(&mut self) {
+        if !self.film_locks()
+            && self.replay.is_none()
+            && let Some(ui) = self.planet_ui.as_mut()
+        {
+            ui.large_hide();
+        }
+    }
+
     pub fn right(&mut self, gfx: &Gfx, down: bool) {
         // Кнопка отпущена — таскание кончилось, какое бы окно ни открылось с нажатия.
         if !down {
@@ -12281,7 +12697,13 @@ impl Game {
         if self.battle_shown() || self.quest.is_some() {
             return;
         }
-        if self.game_menu_shown() || self.journal_shown() || self.rating_shown() {
+        if self.game_menu_shown() {
+            if down && let Some(ui) = self.planet_ui.as_mut() {
+                ui.menu_right_code();
+            }
+            return;
+        }
+        if self.journal_shown() || self.rating_shown() {
             return;
         }
         // Окно разговора в космосе: правая кнопка только тянет карту под окном, приказов нет.
@@ -12362,6 +12784,7 @@ impl Game {
         if self.film_locks() || self.replay.is_some() {
             return;
         }
+        self.large_hide();
         self.hover.again();
         if self.right_ship(gfx)
             && let Some(ui) = self.planet_ui.as_mut()
@@ -12564,6 +12987,7 @@ impl Game {
     pub(super) fn ship_trade_close(&mut self) {
         if let Some(ui) = self.planet_ui.as_mut() {
             ui.close();
+            ui.hail_return();
         }
         // Товары окна снять сразу: иначе до ответа сервера экран откроется снова.
         if let Some(h) = self.hail.as_mut() {
@@ -12697,19 +13121,15 @@ impl Game {
     fn bridge_talk(&mut self, v: mv_proto::TalkView) {
         match v.exit.as_deref() {
             Some(e @ ("bridge_exit" | "bridge_map")) => {
-                self.bridge = false;
-                self.station_talk = None;
-                self.leave_planet();
+                self.bridge_left();
                 if e == "bridge_map" {
                     self.hole_pick = true;
                     self.act(Action::Map);
                     if let Some(ui) = self.planet_ui.as_mut() {
                         ui.set_galaxy_mode(3);
                     }
-                } else if self.me.as_ref().is_some_and(|m| m.docked.is_some()) {
-                    // Мостик открывали на станции — снова её экран. Экран планеты открывается сам:
-                    // корабль на ней и стоит ([`Game::planet_here`]).
-                    self.send(Cmd::TalkOpen);
+                } else {
+                    self.bridge_place();
                 }
             }
             _ => {
@@ -12796,20 +13216,26 @@ impl Game {
             .is_some_and(|s| s.ships.iter().any(|x| x.id == id && ruins(x)))
     }
 
-    /// Планета под мышью (кружок картинки, не меньше 12 точек).
+    /// Одинаковая зона и порядок планет для первого и второго нажатия.
+    fn planet_hit(
+        &self,
+        planets: &[Pose],
+        (wx, wy): (f32, f32),
+    ) -> Option<(&mv_proto::PlanetInfo, f32, f32)> {
+        self.star.as_ref()?.planets.iter().find_map(|p| {
+            let pose = planets.iter().find(|q| q.id == p.id)?;
+            let d = (pose.x - wx).hypot(pose.y - wy);
+            (d * self.zoom < (p.draw_r() as f32 * self.zoom).max(10.0) + 6.0).then_some((
+                p,
+                wx - pose.x,
+                wy - pose.y,
+            ))
+        })
+    }
+
     fn planet_at_mouse(&self, gfx: &Gfx) -> Option<u32> {
-        let (wx, wy) = self.to_world(gfx, self.mouse.0, self.mouse.1);
-        let (planets, _) = self.poses();
-        let star = self.star.as_ref()?;
-        star.planets
-            .iter()
-            .filter_map(|p| {
-                let pose = planets.iter().find(|q| q.id == p.id)?;
-                let d = (pose.x - wx).hypot(pose.y - wy) * self.zoom;
-                (d < (p.draw_r() as f32 / 2.0 * self.zoom).max(12.0)).then_some((p.id, d))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+        let at = self.to_world(gfx, self.mouse.0, self.mouse.1);
+        self.planet_hit(&self.poses().0, at).map(|hit| hit.0.id)
     }
 
     /// Режим приказов экрана системы: не плёнка, не повтор, не экран планеты и не карта. В непрерывных ходах — и во время плёнки.
@@ -12839,10 +13265,17 @@ impl Game {
         let Some(me) = self.me.as_ref() else {
             return;
         };
-        if !crate::screens::ship::view(me).burn_key() {
+        let mut view = crate::screens::ship::view(me);
+        if let Some(ShipChange::Burn(on)) = self
+            .ship_changes()
+            .find(|c| matches!(c, ShipChange::Burn(_)))
+        {
+            view.burning = on;
+        }
+        if !view.burn_key() {
             return;
         }
-        let on = !me.afterburner;
+        let on = !view.burning;
         self.log_line(&format!("форсаж: {}", if on { "вкл" } else { "выкл" }));
         self.send(Cmd::Afterburner { on });
         self.play_key(if on {
@@ -13195,21 +13628,20 @@ impl Game {
         let Some(star) = &self.star else {
             return;
         };
-        if let Some(id) = self.planet_at_mouse(gfx)
-            && let Some(planet) = star.planets.iter().find(|p| p.id == id)
-        {
-            if self.planet_closed(planet.id) {
+        if let Some((planet, dx, dy)) = self.planet_hit(&self.poses().0, (x, y)) {
+            let id = planet.id;
+            if self.planet_closed(id) {
                 self.send(Cmd::MoveTo {
                     x: x.into(),
                     y: y.into(),
                 });
-            } else if let Some(p) = self.poses().0.iter().find(|p| p.id == id) {
+            } else {
                 for cmd in arrival_sequence(
                     (x, y),
                     Cmd::LandAt {
                         planet: id,
-                        x: f64::from(x - p.x),
-                        y: f64::from(y - p.y),
+                        x: f64::from(dx),
+                        y: f64::from(dy),
                     },
                 ) {
                     self.send(cmd);
@@ -13248,14 +13680,29 @@ impl Game {
 
     /// Приказ игрока по кораблю: 1 — атака с преследованием, 2 — «рядом», 3 — «на дистанции выстрела».
     fn order_on(&self, id: u32) -> Option<u8> {
-        self.me.as_ref().and_then(|m| {
-            if m.attack == Some(id) {
-                Some(1)
-            } else {
-                m.follow
-                    .filter(|f| f.0 == id)
-                    .map(|f| if f.1 == 0 { 2 } else { 3 })
+        self.ship_order().filter(|o| o.0 == id).map(|o| o.1)
+    }
+
+    fn ship_changes(&self) -> impl Iterator<Item = ShipChange> {
+        self.inflight_ship
+            .iter()
+            .rev()
+            .filter_map(|(_, change)| *change)
+            .chain(self.ship_accepted)
+    }
+
+    fn ship_order(&self) -> Option<(u32, u8)> {
+        let me = self.me.as_ref()?;
+        for change in self.ship_changes() {
+            match change {
+                ShipChange::Order(ship, mode) => return Some((ship, mode)),
+                ShipChange::ClearOrder => return None,
+                ShipChange::Burn(_) => {}
             }
+        }
+        me.attack.map(|id| (id, 1)).or_else(|| {
+            me.follow
+                .map(|(id, mode)| (id, if mode == 0 { 2 } else { 3 }))
         })
     }
 
@@ -13271,11 +13718,7 @@ impl Game {
         {
             return;
         }
-        let Some(id) = self
-            .me
-            .as_ref()
-            .and_then(|m| m.attack.or(m.follow.map(|f| f.0)))
-        else {
+        let Some((id, _)) = self.ship_order() else {
             return;
         };
         let name = self
@@ -13611,7 +14054,7 @@ impl Game {
         if self.party_board.mouse_down(mx, my) {
             return;
         }
-        // Панель непрерывных ходов под радаром.
+        // Панель непрерывных ходов.
         if self.flow_bar_down(mx, my) {
             return;
         }
@@ -13656,7 +14099,7 @@ impl Game {
             let picked = self
                 .planet_ui
                 .as_mut()
-                .and_then(|ui| ui.galaxy_mouse_down(route_key));
+                .and_then(|ui| ui.galaxy_mouse_down(route_key, self.mods.alt));
             if let Some(star) = picked {
                 if self
                     .second
@@ -13675,7 +14118,7 @@ impl Game {
             }
             return;
         }
-        if self.planet_mouse(true) || self.hud_mouse(true) {
+        if self.planet_mouse(true) || self.hud_mouse(Some(gfx)) {
             return;
         }
         // Повтор плёнки: щелчок по сцене приказов не даёт, по радару — вид в эту точку.
@@ -13734,11 +14177,14 @@ impl Game {
             }
             return;
         }
+        if !self.orders_mode() {
+            return;
+        }
+        self.large_hide();
         // Нажатие дошло до карты. Второе подряд — двойной щелчок, если между ними не включили режим или орудие.
         if let Some(first) = self.second.take()
             && self.pick_mode == PickMode::None
             && self.weapon_sel == 0
-            && !self.film_locks()
         {
             self.double_click(gfx, &first);
             return;
@@ -13961,14 +14407,7 @@ impl Game {
             return;
         }
         let star = self.star.clone();
-        let hit = star.as_ref().and_then(|s| {
-            s.planets.iter().find_map(|p| {
-                let pose = planets.iter().find(|q| q.id == p.id)?;
-                let d = (pose.x - wx).hypot(pose.y - wy);
-                (d * self.zoom < (p.draw_r() as f32 * self.zoom).max(10.0) + 6.0)
-                    .then(|| (p.id, p.name.clone(), wx - pose.x, wy - pose.y))
-            })
-        });
+        let hit = self.planet_hit(planets, (wx, wy));
         // Дыра своей звезды: прыжок в неё,
         // точка — место щелчка (уже летим в неё — сервер даёт полёт в точку). Дыру с закрытым входом курсор не берёт.
         // Запрет прыжков: дыра под курсором не берётся — щелчок по ней — полёт в точку.
@@ -13981,7 +14420,8 @@ impl Game {
                 .map(|h| h.id)
         });
         let (x, y) = (f64::from(wx), f64::from(wy));
-        if let Some((pid, name, dx, dy)) = hit {
+        if let Some((planet, dx, dy)) = hit {
+            let (pid, name) = (planet.id, planet.name.clone());
             self.send(Cmd::LandAt {
                 planet: pid,
                 x: dx.into(),
@@ -14315,6 +14755,10 @@ fn closed_text(minutes: u32) -> String {
     format!("Партия закрыта: {why}. Она сохранена - продолжить можно через «Загрузить».")
 }
 
+/// Сколько ждать ответа сервера на просьбу сохранить и сколько — самого файла партии хаба ([`Game::save_late`]).
+const SAVE_ANSWER: Duration = Duration::from_secs(60);
+const SAVE_FILE: Duration = Duration::from_secs(300);
+
 /// Сообщение без мира идёт мимо придержанного итога суток ([`Game::recv`]): ход партии, ответ на пинг, строка чата,
 /// окно чит-кода.
 fn passes_held(m: &ServerMsg) -> bool {
@@ -14330,7 +14774,8 @@ fn passes_held(m: &ServerMsg) -> bool {
 }
 
 /// Сообщение из очереди, которое вход целиком не отменяет ([`Game::recv`]): конец квеста и боя прежнего мира,
-/// предложения войти, закрытое окно скрипта, достижения и сохранения.
+/// предложения войти, закрытое окно скрипта, достижения и сохранения. Просьба ждёт ровно одного ответа: поиск и сохранение
+/// к отчёту тоже доходят.
 fn outlives_world(m: &ServerMsg) -> bool {
     match m {
         ServerMsg::Quest(q) => q.closed,
@@ -14340,6 +14785,8 @@ fn outlives_world(m: &ServerMsg) -> bool {
         | ServerMsg::JoinOffer(_)
         | ServerMsg::ScriptAskDone { .. }
         | ServerMsg::Achievement { .. }
+        | ServerMsg::SearchResult { .. }
+        | ServerMsg::BugSave { .. }
         | ServerMsg::Saved { .. } => true,
         _ => false,
     }
@@ -14378,6 +14825,8 @@ fn changes_screen(m: &ServerMsg) -> bool {
 
 /// Пинг табло (протокол 109): раз в секунду; без ответа дольше 5 с — «Нет связи» в шапке.
 const PING_EVERY_MS: u64 = 1000;
+/// После такого бездействия первое же движение мыши — внеочередной пинг ([`Game::touch`]).
+const BACK_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 const PING_LOST_MS: u64 = 5000;
 
 fn ping_state(state: String, rgb: u32, r: &mv_proto::PingRow) -> (String, u32) {
@@ -14556,6 +15005,20 @@ fn board_lines_with(
     v
 }
 
+fn script_answer_log(id: u64, answer: &mv_proto::ScriptAnswer) -> String {
+    use mv_proto::ScriptAnswer;
+    let kind = match answer {
+        ScriptAnswer::Text(text) => {
+            return format!("→ ответ окну скрипта {id}: Text ({} байт)", text.len());
+        }
+        ScriptAnswer::Number(_) => "Number",
+        ScriptAnswer::Form(_) => "Form",
+        ScriptAnswer::Ok => "Ok",
+        ScriptAnswer::Cancel => "Cancel",
+    };
+    format!("→ ответ окну скрипта {id}: {kind}")
+}
+
 /// Курсор режима своей цели над объектом `obj`: «можно», если последняя
 /// проверка сервера (событие 54; дальше радиуса — «нельзя» без события) была по этому объекту и с итогом «можно»,
 /// иначе «нельзя» (ответа по нему ещё нет — тоже). Пустое имя курсора — `Main`.
@@ -14582,6 +15045,15 @@ fn pickup_approach(ship: (f32, f32), item: (f32, f32), radius: f32) -> (f32, f32
     let k = radius.max(0.0) / (4.0 * distance);
     let at = (item.0 + k * dx, item.1 + k * dy);
     (at.0.round_ties_even(), at.1.round_ties_even())
+}
+
+/// Сутки пошли «взлётом» (плёнка пишется, `kept`), а корабль остался, где стоял: его удержал замок приказов скрипта.
+fn stays_after_takeoff(kept: bool, was: &MeView, now: &MeView) -> bool {
+    kept && now.dead.is_none()
+        && now.hyper_to.is_none()
+        && !now.wb_flight
+        && (now.landed_on.is_some() || now.docked.is_some())
+        && (was.landed_on, was.docked) == (now.landed_on, now.docked)
 }
 
 fn arrival_sequence((x, y): (f32, f32), command: Cmd) -> [Cmd; 2] {

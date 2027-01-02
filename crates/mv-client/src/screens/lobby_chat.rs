@@ -434,6 +434,15 @@ impl LobbyChat {
         self.nodes.as_ref().map(|n| &n[usize::from(self.big)])
     }
 
+    /// Открывается поле пароля лобби. Черновик оставляем, фокус отдаём полю.
+    pub(super) fn blur(&mut self, form: &mut Form) {
+        if self.focus || self.big {
+            self.focus = false;
+            self.big = false;
+            self.refresh(form);
+        }
+    }
+
     /// Нажатие: по чату — ввод в него (`true` — лобби его не видит), мимо — клавиши лобби.
     pub fn mouse_down(&mut self, form: &mut Form) -> bool {
         let over = self.over(form);
@@ -469,11 +478,11 @@ impl LobbyChat {
         let max = mv_proto::CHAT_MAX;
         match code {
             "Enter" | "NumpadEnter" => {
-                let t = std::mem::take(&mut self.input).trim().to_string();
-                self.pos = 0;
-                self.up = 0;
-                if !t.is_empty() {
-                    self.send(t);
+                let t = self.input.trim().to_string();
+                if t.is_empty() || self.send(t) {
+                    self.input.clear();
+                    self.pos = 0;
+                    self.up = 0;
                 }
             }
             "Escape" => self.focus = false,
@@ -501,19 +510,19 @@ impl LobbyChat {
         }
     }
 
-    fn send(&mut self, text: String) {
+    fn send(&mut self, text: String) -> bool {
         if !self.shared() {
             self.out.push(text);
-        } else if let Some(net) = &self.link {
-            let _ = net.tx.send(ClientMsg::Chat {
-                text,
-                items: vec![],
-            });
-        } else {
-            // Связи нет — набранное не пропадает.
-            self.pos = text.chars().count();
-            self.input = text;
+            return true;
         }
+        self.link.as_ref().is_some_and(|net| {
+            net.tx
+                .send(ClientMsg::Chat {
+                    text,
+                    items: vec![],
+                })
+                .is_ok()
+        })
     }
 
     /// Состояние для журнала шагов.

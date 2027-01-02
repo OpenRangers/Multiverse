@@ -168,17 +168,28 @@ impl Form {
                 return !super::build::yes(n.param("MvInert")) && self.graph_hit(id, x, y);
             }
             Kind::Image | Kind::Gai => {
-                if let Some(v) = n.param("Image")
-                    && let Some(p) = res.pic(super::layout::key_of(v))
+                let key = n.param("Image").map(super::layout::key_of);
+                let key = key
+                    .map(|k| super::draw::pack_key(self.size, k).unwrap_or_else(|| k.to_string()));
+                if let Some(k) = key
+                    && let Some(p) = res.pic(&k)
                     && p.sheet.is_none()
                     && let Some(m) = p.mask.as_ref()
-                    && m.hit_in(
-                        super::Rect::new(n.rect.x, n.rect.y, p.size.0 as i32, p.size.1 as i32),
-                        x,
-                        y,
-                    )
                 {
-                    return true;
+                    let (dx, dy) = (x - n.rect.x, y - n.rect.y);
+                    let hit = if let Some((l, r, right)) =
+                        super::draw::slice_columns(n, p.size.0 as i32)
+                    {
+                        // При узкой рамке края могут перекрыться.
+                        (dx < l && m.hit(dx, dy))
+                            || (dx >= right && m.hit(r + dx - right, dy))
+                            || ((l..right).contains(&dx) && m.hit(l + (dx - l) % (r - l), dy))
+                    } else {
+                        m.hit(dx, dy)
+                    };
+                    if hit {
+                        return true;
+                    }
                 }
             }
             _ => {}
@@ -294,6 +305,27 @@ impl Form {
         }
         if on != Listens::Up {
             self.code_press(b);
+        }
+    }
+
+    /// Мышь отпущена не здесь (окно потеряло фокус): нажатая кнопка поднимается без щелчка.
+    pub fn release_mouse(&mut self) {
+        if let Some(b) = self.pressed.take() {
+            self.nodes[b].btn.down = false;
+        }
+    }
+
+    /// Нажатая кнопка по имени — чтобы вернуть её форме, заполненной заново ([`Form::keep_pressed`]).
+    pub fn pressed_name(&self) -> Option<String> {
+        self.pressed.map(|b| self.nodes[b].name.clone())
+    }
+
+    /// Кнопка `name` той же формы, заполненной между нажатием и отпусканием заново, остаётся нажатой.
+    pub fn keep_pressed(&mut self, name: Option<String>) {
+        let b = name.and_then(|n| self.find(&n));
+        if let Some(b) = b.filter(|&b| !self.nodes[b].btn.disable) {
+            self.nodes[b].btn.down = true;
+            self.pressed = Some(b);
         }
     }
 
@@ -427,18 +459,25 @@ impl Form {
         }
     }
 
+    /// Элемент уже рисовали, и сейчас он виден.
+    pub(crate) fn was_shown(&self, id: NodeId) -> bool {
+        self.drawn.get() && self.shown(id)
+    }
+
     /// Вход и уход мыши у элементов с кодом мыши: видимые элементы под
-    /// точкой — против прошлых.
+    /// точкой — против прошлых. Скрытый под мышью остаётся «мышь внутри» до следующего показа: ухода нет, а показали —
+    /// нет и входа, пока мышь не выйдет.
     fn code_hover_at(&mut self, x: i32, y: i32) {
         let hover = (1 << ml::ENTER) | (1 << ml::LEAVE);
         let now: Vec<NodeId> = (0..self.nodes.len())
             .filter(|&i| {
-                self.nodes[i]
-                    .code
-                    .as_ref()
-                    .is_some_and(|c| c.2 & hover != 0)
-                    && self.shown(i)
-                    && self.nodes[i].clip.has(x, y)
+                let coded = self.nodes[i].code.as_ref();
+                coded.is_some_and(|c| c.2 & hover != 0)
+                    && if self.shown(i) {
+                        self.nodes[i].clip.has(x, y)
+                    } else {
+                        self.code_hover.contains(&i)
+                    }
             })
             .collect();
         if now == self.code_hover {
@@ -504,13 +543,32 @@ impl Form {
     /// Сохраняем и движение мыши в последнем кадре. Нажатие, оборвавшее раздачу, сюда не входит.
     pub(crate) fn close_hover_code(&mut self) -> Vec<CodeEvent> {
         for id in std::mem::take(&mut self.code_hover) {
-            if self.shown(id) && self.has_code(id, ml::LEAVE) {
+            if !self.shown(id) {
+                self.code_hover.push(id);
+            } else if self.has_code(id, ml::LEAVE) {
                 self.code_ev.push((id, ml::LEAVE));
             }
         }
         self.code_ev
             .retain(|&(_, kind)| matches!(kind, ml::ENTER | ml::LEAVE));
         self.drain_code()
+    }
+
+    /// Скрытые элементы закрытого окна, в которых мышь осталась ([`Form::close_hover_code`]): форма описания и номер.
+    pub(crate) fn hover_kept(&self) -> Vec<(std::sync::Arc<str>, u32)> {
+        (self.code_hover.iter())
+            .filter_map(|&i| self.nodes[i].code.as_ref().map(|c| (c.0.clone(), c.1)))
+            .collect()
+    }
+
+    /// Окно открыто снова: в этих элементах игра по-прежнему числит мышь.
+    pub(crate) fn hover_restore(&mut self, kept: &[(std::sync::Arc<str>, u32)]) {
+        self.code_hover = (0..self.nodes.len())
+            .filter(|&i| {
+                let code = self.nodes[i].code.as_ref();
+                code.is_some_and(|c| kept.iter().any(|k| k.0 == c.0 && k.1 == c.1))
+            })
+            .collect();
     }
 
     /// События кода за кадр: форма описания элемента, номер элемента в ней, вид кода.
@@ -572,6 +630,18 @@ impl Form {
         self.help_in(0, self.mouse.0, self.mouse.1).flatten()
     }
 
+    /// Подсказку дают кнопки и надписи; на экране новой игры — ещё поле имени и портрет.
+    fn gives_help(&self, n: &super::Node) -> bool {
+        match n.kind {
+            Kind::Button => true,
+            Kind::Label if !n.p.contains_key("MvOwnEdit") => true,
+            _ => {
+                self.screen == "GameSettings"
+                    && matches!(n.name.as_str(), "PlayerName" | "CaptainI")
+            }
+        }
+    }
+
     /// `Some(Some(элемент))` — нашлась; `Some(None)` — точку перекрыл элемент с `MouseBlocking`; `None` — дальше.
     fn help_in(&self, id: NodeId, x: i32, y: i32) -> Option<Option<NodeId>> {
         let n = &self.nodes[id];
@@ -587,7 +657,7 @@ impl Form {
                 return Some(r);
             }
         }
-        if n.param("Help").is_some() {
+        if n.param("Help").is_some() && self.gives_help(n) {
             return Some(Some(id));
         }
         super::build::yes(n.param("MouseBlocking")).then_some(None)

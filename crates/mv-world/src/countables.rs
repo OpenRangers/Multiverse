@@ -89,7 +89,8 @@ pub fn merge(a: &mut GearItem, b: &GearItem, unit: i32) {
     a.price = a.price.saturating_add(b.price);
 }
 
-/// Отделить `k` единиц от `a` новой стопкой с номером `id`: цена пропорционально, обе части не меньше 1.
+/// Отделить `k` единиц от `a` новой стопкой с номером `id`: цена пропорционально, обе части не меньше 1. Своё имя,
+/// запрет выброса и признак уничтожения новой части не переходят.
 pub fn split(a: &mut GearItem, k: i32, unit: i32, id: u32) -> GearItem {
     let n = a.stack_n();
     let m = n.min(k).max(0);
@@ -98,6 +99,9 @@ pub fn split(a: &mut GearItem, k: i32, unit: i32, id: u32) -> GearItem {
     b.scatter = false;
     b.installed = false;
     b.target = (0, 0);
+    b.custom_name.clear();
+    b.set_drop_ban(0);
+    b.destroy = 0;
     b.price = rd(f64::from(a.price) / f64::from(n.max(1)) * f64::from(m)).max(1);
     b.set_stack_n(m, unit);
     a.price = (i64::from(a.price) - i64::from(b.price)).max(1) as i32;

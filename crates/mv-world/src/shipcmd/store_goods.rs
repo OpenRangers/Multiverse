@@ -113,6 +113,8 @@ impl World {
         if kind >= GOODS {
             return Err(Reject::NoGoods);
         }
+        let mates = self.store_mates(sid);
+        let existing = self.storage.iter().find(|g| here(g, &mates, at, kind));
         let s = self.ships.get_mut(&hold).ok_or(Reject::NoPlayer)?;
         let c = &mut s.ai.cargo[usize::from(kind)];
         let n = count.min(c.count);
@@ -120,10 +122,15 @@ impl World {
             return Err(Reject::NoGoods);
         }
         let price = share(c.cost, n, c.count);
+        let add = i32::try_from(n).map_err(|_| Reject::NoSpace)?;
+        if existing.is_some_and(|g| {
+            g.count.checked_add(add).is_none() || (g.price as i32).checked_add(price).is_none()
+        }) {
+            return Err(Reject::NoSpace);
+        }
         c.count -= n;
-        c.cost = c.cost.wrapping_sub(price);
+        c.cost -= price;
         s.gear.cargo = s.gear.cargo.saturating_sub(n);
-        let add = i32::try_from(n).unwrap_or(i32::MAX);
         self.put_stored_goods_by(by, sid, (at.kind, at.id), kind, add, price);
         self.refresh(hold);
         Ok(())
@@ -182,12 +189,16 @@ impl World {
         let same = |g: &&mut StoredGoods| {
             mates.contains(&g.ship) && g.place_kind == pk && g.place == pid && g.kind == kind
         };
+        // Для поступления не из трюма (например, от скрипта) сохраняем остаток отдельной записью.
         match self.storage.iter_mut().find(same) {
-            Some(g) => {
-                g.count = g.count.saturating_add(count);
+            Some(g)
+                if g.count.checked_add(count).is_some()
+                    && (g.price as i32).checked_add(price).is_some() =>
+            {
+                g.count += count;
                 g.price = g.price.wrapping_add_signed(price);
             }
-            None => {
+            _ => {
                 let cell = if second {
                     self.second_free_cell_at(sid, pk, pid)
                 } else {
@@ -226,15 +237,18 @@ impl World {
                     && (x.place_kind, x.place, x.kind) == (g.place_kind, g.place, g.kind)
             };
             match out.iter_mut().find(same) {
-                Some(x) => {
-                    x.count = x.count.saturating_add(g.count);
+                Some(x)
+                    if x.count.checked_add(g.count).is_some()
+                        && (x.price as i32).checked_add(g.price as i32).is_some() =>
+                {
+                    x.count += g.count;
                     x.price = x.price.wrapping_add(g.price);
                     // Скрипт знает запись по номеру предмета — номер переживает слияние.
                     if x.id == 0 {
                         x.id = g.id;
                     }
                 }
-                None => out.push(g),
+                _ => out.push(g),
             }
         }
         self.storage = out;
@@ -259,12 +273,32 @@ impl World {
         kind: u8,
         count: u32,
     ) -> Result<(), Reject> {
+        let at = self.service_place(sid)?;
+        if kind >= GOODS {
+            return Err(Reject::NoGoods);
+        }
+        let mates = self.store_mates(sid);
+        let g = self
+            .storage
+            .iter()
+            .find(|g| here(g, &mates, at, kind) && g.count > 0)
+            .ok_or(Reject::NoGoods)?;
+        let n = count.min(g.count as u32);
+        let price = share(g.price as i32, n, g.count as u32);
+        let s = self.ships.get(&hold).ok_or(Reject::NoPlayer)?;
+        let c = &s.ai.cargo[usize::from(kind)];
+        if c.count.checked_add(n).is_none()
+            || c.cost.checked_add(price).is_none()
+            || s.gear.cargo.checked_add(n).is_none()
+        {
+            return Err(Reject::NoSpace);
+        }
         let (n, price) = self.take_stored_goods(sid, kind, count)?;
         let s = self.ships.get_mut(&hold).ok_or(Reject::NoPlayer)?;
         let c = &mut s.ai.cargo[usize::from(kind)];
-        c.count = c.count.saturating_add(n);
-        c.cost = c.cost.wrapping_add(price);
-        s.gear.cargo = s.gear.cargo.saturating_add(n);
+        c.count += n;
+        c.cost += price;
+        s.gear.cargo += n;
         self.refresh(hold);
         Ok(())
     }

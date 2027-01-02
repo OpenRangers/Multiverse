@@ -139,11 +139,10 @@ fn to_ranger(v: &View, a: &Ship, b: &Ship) -> i32 {
                 }
             }
         }
-        4 => {
-            v.w.planets
-                .get(&a.ai.home)
-                .map_or(100, |p| rel_at(&p.ai.relations, i))
-        }
+        4 => v.w.planets.get(&a.ai.home).map_or(100, |p| {
+            i.and_then(|i| v.planet_attitude(p, i))
+                .map_or(50, i32::from)
+        }),
         0 => {
             if a.ai.standing == ST_NEUTRAL {
                 100

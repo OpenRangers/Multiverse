@@ -271,10 +271,8 @@ impl World {
         let hunting = self.ships.values().any(|x| {
             x.star == star
                 && x.look.label == LABEL_PIRATE
-                && self
-                    .ships
-                    .get(&x.ai.enemy)
-                    .is_some_and(|t| t.look.label == LABEL_TRANSPORT)
+                && matches!(crate::ai::ranger::order_object(&x.order),
+                    Some((0, id)) if self.ships.get(&id).is_some_and(|t| t.look.label == LABEL_TRANSPORT))
         });
         if !(pirates >= self.rules.balance.authority.pirates
             || (pirates == self.rules.balance.authority.hunting && hunting))
@@ -369,13 +367,21 @@ impl World {
     }
 
     /// Корабль годен для охраны.
-    fn guarded_fits(&self, v: &View, k: &Ship, from: &Planet, i: usize, pirates: usize) -> bool {
+    pub(crate) fn guarded_fits(
+        &self,
+        v: &View,
+        k: &Ship,
+        from: &Planet,
+        i: usize,
+        pirates: usize,
+    ) -> bool {
         let kind_ok = matches!(k.look.label, LABEL_RANGER | LABEL_TRANSPORT | LABEL_PIRATE);
         let script = self.ai.script_ships.iter().any(|x| x.ship == k.id);
-        let enemy_hunts = self
-            .ships
-            .get(&k.ai.enemy)
-            .is_some_and(|e| e.look.label == LABEL_PIRATE && e.ai.enemy == k.id);
+        // «Под угрозой» (п. 2): его враг — пират, и цель приказа этого пирата — он сам.
+        let enemy_hunts = self.ships.get(&k.ai.enemy).is_some_and(|e| {
+            e.look.label == LABEL_PIRATE
+                && crate::ai::ranger::order_object(&e.order) == Some((0, k.id))
+        });
         let threatened = (k.look.label != LABEL_PIRATE && pirates >= 2) || enemy_hunts;
         let jump_ok = match k.order.kind {
             OrderKind::Jump => {
@@ -393,6 +399,7 @@ impl World {
                 f64::from(h.hp) >= self.rules.balance.authority.hull * f64::from(h.size)
             });
         kind_ok
+            && !crate::dom_program::doomed(k)
             && !self.quest_player(k)
             && !script
             && threatened
@@ -444,7 +451,7 @@ impl World {
             return false;
         };
         if q.kind == DEF_SHIP {
-            return self.guard_star_ok(sid, k.star);
+            return !crate::dom_program::doomed(k) && self.guard_star_ok(sid, k.star);
         }
         self.victim_fits(v, k, from)
             && self.quest_star_open(sid, k.star)
@@ -466,6 +473,7 @@ impl World {
             });
         if !matches!(k.look.label, LABEL_RANGER | LABEL_TRANSPORT | LABEL_PIRATE)
             || self.quest_player(k)
+            || crate::dom_program::doomed(k)
             || script
             || !hull_ok
         {

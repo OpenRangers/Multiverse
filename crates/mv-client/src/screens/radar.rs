@@ -58,13 +58,27 @@ impl Geom {
     }
 }
 
+/// Два слоя RGBA и две текстуры вместе занимают не более 16 МиБ.
+fn layer_bytes(side: i32) -> Option<usize> {
+    let n = usize::try_from(side).ok()?;
+    let bytes = n.checked_mul(n)?.checked_mul(4)?;
+    (1..=4 * 1024 * 1024).contains(&bytes).then_some(bytes)
+}
+
 /// Сторона буфера: цифры значения `Data.MiniMapBufSize`, без ключа или без цифр — [`BUF`].
 pub fn buf_side(main: &BlockPar) -> i32 {
-    main.get("Data.MiniMapBufSize")
-        .map(|v| v.chars().filter(char::is_ascii_digit).collect::<String>())
-        .and_then(|d| d.parse::<i32>().ok())
-        .filter(|&b| b > 0)
-        .unwrap_or(BUF)
+    let Some(value) = main.get("Data.MiniMapBufSize") else {
+        return BUF;
+    };
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    digits
+        .parse::<i32>()
+        .ok()
+        .filter(|&b| layer_bytes(b).is_some())
+        .unwrap_or_else(|| {
+            eprintln!("Некорректный размер MiniMapBufSize, использую {BUF}");
+            BUF
+        })
 }
 
 pub fn geom(res: &Res) -> Geom {
@@ -405,7 +419,7 @@ fn blank(side: i32) -> Rgba {
     Rgba {
         w: side as u32,
         h: side as u32,
-        px: vec![0; (side * side * 4) as usize],
+        px: vec![0; layer_bytes(side).expect("размер проверен в buf_side")],
     }
 }
 
@@ -415,12 +429,20 @@ fn blank(side: i32) -> Rgba {
 pub fn layers(v: &RadarView, g: &Geom) -> (Rgba, Rgba) {
     let (side, mid) = (g.buf, g.mid());
     let m = g.scale(v.diameter);
-    let at = |x: f32, y: f32| (mid + (x * m).round() as i32, mid + (y * m).round() as i32);
+    let at = |x: f32, y: f32| {
+        (
+            mid.saturating_add((x * m).round() as i32),
+            mid.saturating_add((y * m).round() as i32),
+        )
+    };
     let mut under = blank(side);
     if v.range > 0.0 {
         for (i, &(x, y)) in v.planets.iter().enumerate() {
             let (px, py) = ((x * m).round() as i32, (y * m).round() as i32);
-            let r = f64::from(px * px + py * py).sqrt().round() as i32;
+            let r = f64::from(px).hypot(f64::from(py)).round() as i32;
+            if r > side * 2 {
+                continue;
+            }
             let pa = f64::from(py).atan2(f64::from(px)).to_degrees();
             let forward = v.forward.get(i).copied().unwrap_or(true);
             for (cx, cy) in circle(r) {
@@ -449,10 +471,14 @@ pub fn layers(v: &RadarView, g: &Geom) -> (Rgba, Rgba) {
     let ring =
         v.me.filter(|_| v.range > 0.0)
             .map(|(x, y)| (at(x, y), (radius * m).round() as i32));
+    let dist2 = |a: i32, b: i32| u64::from(a.abs_diff(b)).pow(2);
+    // Далёкий центр и огромный радиус могут дать видимую дугу. В этом случае
+    // обходим только буфер, без вектора всех точек внешней окружности.
+    let large = ring.filter(|&(_, r)| r > 2 * side);
     for y in 0..side {
         for x in 0..side {
             let outside =
-                ring.is_some_and(|((sx, sy), r)| (x - sx).pow(2) + (y - sy).pow(2) > r * r);
+                ring.is_some_and(|((sx, sy), r)| dist2(x, sx) + dist2(y, sy) > dist2(r, 0));
             if outside {
                 let i = ((y * side + x) * 4) as usize;
                 if over.px[i + 3] == 255 {
@@ -464,9 +490,21 @@ pub fn layers(v: &RadarView, g: &Geom) -> (Rgba, Rgba) {
                     over.px[i + 3] = SHADE;
                 }
             }
+            if let Some(((sx, sy), r)) = large {
+                let d2 = dist2(x, sx) + dist2(y, sy);
+                let delta = ((d2 as f64).sqrt() - f64::from(r)).abs();
+                if delta < 1.0 {
+                    blend(&mut over, x, y, color, ((1.0 - delta) * 255.0) as u8);
+                }
+            }
         }
     }
-    if let Some(((sx, sy), r)) = ring {
+    if let Some(((sx, sy), r)) = ring
+        && r <= 2 * side
+        && r > 0
+        && (-r..side + r).contains(&sx)
+        && (-r..side + r).contains(&sy)
+    {
         for (cx, cy, a) in smooth_circle(r) {
             if a == 255 {
                 put(&mut over, sx + cx, sy + cy, color);

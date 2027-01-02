@@ -26,6 +26,7 @@ pub struct StarStats {
 struct Reads {
     day: u32,
     released: bool,
+    pirate_held: bool,
     medical: bool,
     owner: Option<i32>,
     enemy: i32,
@@ -37,6 +38,7 @@ impl Reads {
     fn of(v: &View, s: &Ship, enemy: i32) -> Self {
         Self {
             day: v.w.day,
+            pirate_held: s.look.label == super::LABEL_PIRATE && super::stay::under_script(v, s),
             released: v.w.released_today.get(&s.id) == Some(&v.w.day),
             medical: s.docked.is_some_and(|id| v.w.station_kind(id) == "MC"),
             owner: s
@@ -59,18 +61,19 @@ impl Reads {
 
 // Вызов скрипта может снять защиту предмета даже без записи в корабль.
 // Один упорядоченный срез привязок на все планы. При расхождении
-// пересчитываем раскладку на новом состоянии.
-fn protected(w: &World) -> impl Iterator<Item = u32> + '_ {
+// пересчитываем раскладку на новом состоянии. Безымянная привязка предмет
+// не защищает, но у перегруженного делает его годным.
+fn protected(w: &World) -> impl Iterator<Item = (u32, bool)> + '_ {
     w.ai.scripts
         .scripts
         .iter()
         .flat_map(|s| s.items.iter())
-        .filter(|item| item.id != 0 && !item.name.is_empty())
-        .map(|item| item.id)
+        .filter(|item| item.id != 0)
+        .map(|item| (item.id, !item.name.is_empty()))
 }
 
 pub(super) struct Plan {
-    links: std::sync::Arc<Vec<u32>>,
+    links: std::sync::Arc<Vec<(u32, bool)>>,
     weapons: std::sync::Arc<[crate::custom_weapons::CustomWeapon]>,
     links_changed: Option<bool>,
     entries: Vec<(ShipId, Reads, Box<Opening>)>,

@@ -103,7 +103,8 @@ pub fn links(f: &mut Form, font: &Font) {
 pub fn link_buttons(f: &mut Form, t: crate::forms::NodeId, font: &Font) {
     let n = &f.nodes[t];
     let look = f.label_layout(n);
-    let objs = crate::forms::label::objects(font, &n.text, &look, n.size.0, n.size.1);
+    let (w, h) = n.laid_size();
+    let objs = crate::forms::label::objects(font, &n.text, &look, w, h);
     for o in objs.into_iter().filter(|o| o.id != 0) {
         let id = f.add_child(t, Kind::Button, Rect::new(o.x + 3, o.y, 17, 17), 0.5);
         let b = &mut f.nodes[id];

@@ -8,7 +8,7 @@ use mv_film::Film;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PROTOCOL: u32 = 194;
+pub const PROTOCOL: u32 = 197;
 
 /// Игроков в партии по умолчанию: настройка «Игроков в партии» хоста.
 pub const MAX_PLAYERS_DEFAULT: u32 = 32;
@@ -592,11 +592,14 @@ pub enum Cmd {
         count: u32,
     },
     /// `swap` — у корпуса: на что согласился игрок, замена с зачётом своего (`true`) или покупка на склад; казна могла
-    /// измениться, пока он читал вопрос, — тогда отказ [`RejectCode::OfferChanged`]. `None` — не проверять.
+    /// измениться, пока он читал вопрос, — тогда отказ [`RejectCode::OfferChanged`]. `None` — не проверять. Так же и `price`,
+    /// цена предмета из вопроса без зачёта корпуса (с версии 195): её меняют скрипты.
     BuyItem {
         id: u32,
         #[serde(default)]
         swap: Option<bool>,
+        #[serde(default)]
+        price: Option<u32>,
     },
     /// Открыт экран магазина снаряжения или его сетка построена заново (протокол 120): магазин места — порядком ячеек.
     ShopOpen,
@@ -704,6 +707,8 @@ pub enum Cmd {
     ProbeToOrbit {
         item: u32,
         orbit: u8,
+        /// Ожидаемый зонд цели, None — пустая орбита.
+        target: Option<u32>,
     },
     /// `item` здесь и в [`Cmd::ProbeSwap`] — зонд, который игрок взял в руку: при общих зондах напарник мог поставить на
     /// орбиту другой, тогда отказ; 0 — не проверять.
@@ -718,8 +723,13 @@ pub enum Cmd {
         to: u8,
         #[serde(default)]
         item: u32,
+        /// Ожидаемый зонд цели, при возврате — тот же предмет.
+        target: Option<u32>,
     },
+    /// Первая открытая находка клетки. За время доставки её мог забрать напарник.
     TakeFind {
+        planet: u32,
+        item: u32,
         col: u8,
         row: u8,
     },
@@ -1484,6 +1494,14 @@ pub enum ClientMsg {
         ready: bool,
         no_flight: bool,
     },
+    /// Вход принят в очереди команд клиента. После отката только за ним идут действия нового мира.
+    WorldSeen(u64),
+    /// Кооперативный бой MatrixNet. Число людей на стороне 1 при старте этого окна.
+    /// Если хозяин не вошёл в комнату и играет один, он сообщает 1. С версии 196.
+    RobotSeats {
+        battle: u32,
+        humans: u8,
+    },
 }
 
 impl ClientMsg {
@@ -1600,11 +1618,11 @@ pub const HUB_MOD_FILES_MAX: usize = 100_000;
 const MOD_PATH_MAX: usize = 240;
 
 /// Расширения файлов, которые хаб раздаёт и клиент принимает: данные, картинки, звук, видео, скрипты и
-/// квесты игры, модели и карты. Кода Windows, страниц и исходников нет.
-pub const MOD_EXTS: [&str; 33] = [
+/// квесты игры, модели, карты и страницы справки. Исполняемые файлы Windows не раздаются.
+pub const MOD_EXTS: [&str; 34] = [
     "txt", "dat", "pkg", "gi", "gai", "hai", "png", "jpg", "jpeg", "bmp", "tga", "dds", "gif",
     "wav", "ogg", "mp3", "webm", "vdo", "scr", "qm", "qmm", "cmap", "vo", "cvo", "map", "opt",
-    "aft", "ico",
+    "aft", "ico", "psd",
     // Страницы справки модов: клиент открывает их в браузере только по кнопке игрока.
     "htm", "html", "css", "js", "svg",
 ];
@@ -1747,6 +1765,12 @@ pub struct HubParty {
     pub private_survey: bool,
     #[serde(default)]
     pub private_probes: bool,
+    /// Переход на сторону пиратов и прогресс сюжета клана — у каждого свои; иначе вся партия сразу и общий.
+    /// С версии 197.
+    #[serde(default)]
+    pub private_clan_side: bool,
+    #[serde(default)]
+    pub private_clan_story: bool,
     #[serde(default)]
     pub death_penalty: u8,
     #[serde(default)]
@@ -2233,6 +2257,8 @@ pub struct TqRoom {
     pub players: Vec<TqMember>,
     pub quest: Option<String>,
     pub run: Option<u32>,
+    /// Готовность для старта по мнению сервера, с учётом замолчавших подключений (196).
+    pub all_ready: bool,
 }
 
 /// Итог боя аркады: победа, игрок жив, прочность корпуса, тактов, побед за бой. С версии 34.
@@ -3025,9 +3051,10 @@ pub struct ClickRules {
 }
 
 /// Ролик заявки скрипта (`StartVideo(ролик, музыка)`): файл как в заявке (`data/outro.vdo`) и музыка — второй
-/// аргумент. С версии 79.
+/// аргумент. С версии 79. `n` — номер заявки: скрипт может поставить один и тот же ролик дважды подряд. С версии 195.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoReq {
+    pub n: u32,
     pub file: String,
     pub music: String,
 }
@@ -3562,6 +3589,9 @@ pub struct NationPick {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GovInject {
     pub replace: Option<String>,
+    /// Правила `AddDialogBlock` (подстрока, режим: 1 — строка серая, от 2 — строки нет) строкам меню и вопросов
+    /// правительства, которые строит клиент.
+    pub rules: Vec<(String, i32)>,
 }
 
 /// Оклик ИИ: кто окликнул; вид — 0 просьба о помощи, 1 вымогательство
@@ -3889,7 +3919,7 @@ pub struct ItemInfo {
     #[serde(default)]
     pub full_repair: bool,
     #[serde(default)]
-    pub repair_nodes: u16,
+    pub repair_nodes: i64,
     /// Разбивка для карточки оборудования (метка, микромодуль, особые модули).
     /// Не меняет рабочие показатели в stats. С версии 159.
     #[serde(default)]
@@ -4140,6 +4170,94 @@ pub struct RatingView {
 pub struct JournalView {
     pub records: Vec<(i32, String)>,
     pub news: Vec<NewsInfo>,
+}
+
+const JOURNAL_MAX: usize = 64 << 20;
+
+impl JournalView {
+    /// Проверить до постановки в очередь, не собирая весь журнал в байты.
+    pub fn checked_text_len(&self) -> Result<usize, NetError> {
+        let len = self.records.iter().map(|(_, t)| t.len()).sum::<usize>()
+            + self.news.iter().map(|n| n.text.len()).sum::<usize>();
+        if len > JOURNAL_MAX {
+            return Err(NetError::TooBig(len));
+        }
+        Ok(len)
+    }
+
+    /// Маленький журнал уходит прежним сообщением. В большом можно разделить и одну
+    /// запись посередине символа: сначала собираются все байты, потом читается текст.
+    /// Следующая часть создаётся, когда отправитель готов её забрать.
+    pub fn messages(self) -> Result<impl Iterator<Item = ServerMsg>, NetError> {
+        let upper = 32 + self.checked_text_len()? + 16 * self.records.len() + 24 * self.news.len();
+        let (whole, bytes) = if upper <= MAX_FRAME {
+            (Some(Box::new(self)), Vec::new())
+        } else {
+            let bytes = postcard::to_allocvec(&self)?;
+            if bytes.len() > JOURNAL_MAX {
+                return Err(NetError::TooBig(bytes.len()));
+            }
+            (None, bytes)
+        };
+        const PART: usize = MAX_FRAME / 4;
+        let chunks = (0..bytes.len())
+            .step_by(PART)
+            .map(move |at| ServerMsg::JournalChunk {
+                offset: at as u32,
+                total: bytes.len() as u32,
+                data: bytes[at..(at + PART).min(bytes.len())].to_vec(),
+            });
+        Ok(whole.into_iter().map(ServerMsg::Journal).chain(chunks))
+    }
+
+    pub fn send(self, send: impl FnMut(ServerMsg)) -> Result<(), NetError> {
+        self.messages()?.for_each(send);
+        Ok(())
+    }
+}
+
+/// Сборка полной выдачи в пределах одного соединения.
+#[derive(Default)]
+pub struct JournalParts {
+    total: usize,
+    bytes: Vec<u8>,
+}
+
+impl JournalParts {
+    pub fn feed(&mut self, m: ServerMsg) -> Option<ServerMsg> {
+        let ServerMsg::JournalChunk {
+            offset,
+            total,
+            data,
+        } = m
+        else {
+            // При входе в другой мир сервер отменяет остаток прежней выдачи.
+            if matches!(m, ServerMsg::Journal(_) | ServerMsg::Welcome { .. }) {
+                *self = Self::default();
+            }
+            return Some(m);
+        };
+        let (at, total) = (offset as usize, total as usize);
+        if at == 0 {
+            self.total = total;
+            self.bytes.clear();
+        }
+        if total > JOURNAL_MAX
+            || total != self.total
+            || self.bytes.len() != at
+            || at + data.len() > total
+        {
+            *self = Self::default();
+            return None;
+        }
+        self.bytes.extend(data);
+        if self.bytes.len() != total {
+            return None;
+        }
+        let joined = std::mem::take(self);
+        let journal = postcard::from_bytes::<JournalView>(&joined.bytes).ok()?;
+        Some(ServerMsg::Journal(Box::new(journal)))
+    }
 }
 
 /// Запись новостей: номер, день, текст с метками цвета как есть. С версии 15.
@@ -4436,6 +4554,11 @@ pub enum ServerMsg {
         private_survey: bool,
         #[serde(default)]
         private_probes: bool,
+        /// Переход на сторону пиратов и прогресс сюжета клана — у каждого свои. С версии 197.
+        #[serde(default)]
+        private_clan_side: bool,
+        #[serde(default)]
+        private_clan_story: bool,
         settings: Settings,
         snapshot: Snapshot,
         /// Ход партии: режим, срок суток, пауза, хозяин. С версии 144.
@@ -4811,6 +4934,16 @@ pub enum ServerMsg {
     RobotQueued(Option<PlayerId>),
     /// Панель оружия на карте перелёта сменилась: выбор, группы, экран корабля.
     TransitPanel(Box<TransitPanel>),
+    /// Ответ на [`ClientMsg::Leave`]: сколько сохранений ещё придёт. Ноль — последнее у игрока уже есть. С версии 195.
+    Leaving {
+        files: u8,
+    },
+    /// Полная выдача журнала не поместилась в один кадр. С версии 196.
+    JournalChunk {
+        offset: u32,
+        total: u32,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

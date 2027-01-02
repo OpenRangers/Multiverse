@@ -160,8 +160,11 @@ impl World {
             return Vec::new();
         };
         if kind == ml::KEY {
+            // У KEY номер 0 означает всё дерево. При обрыве раздачи на
+            // ML.Ship.Panel дошли только до верхнего блока (узел 1).
             t.with_code(ml::KEY)
                 .into_iter()
+                .filter(|&i| form != "Ship" || node != 1 || i == 1)
                 .map(|i| t.nodes[i].code[usize::from(ml::KEY)].clone())
                 .collect()
         } else {
@@ -534,9 +537,10 @@ impl Host<'_> {
                 }
                 Ok(b(old))
             }
+            "Text" if !matches!(n.kind.as_str(), "Label" | "Edit") => not_a("label or edit"),
             "Text" => {
                 let old = n.text.clone();
-                if let Some(v) = set {
+                if let Some(v) = set.filter(|_| n.kind == "Edit") {
                     n.text = txt(Some(v));
                 }
                 Ok(Value::Str(old))

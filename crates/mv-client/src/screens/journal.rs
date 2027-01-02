@@ -4,8 +4,12 @@ use crate::forms::{Event, Form, Kind, Rect, build, res::Res};
 use crate::gfx::{Draw, Gfx};
 use mv_proto::JournalView;
 
-/// Длина поля ввода.
+/// Длина поля ввода при наборе; вставка из буфера длиннее.
 const FIELD_MAX: usize = 500;
+/// Наибольшая длина записи в мире (`mv_world::journal::RECORD_MAX`): больше из буфера не берётся.
+const RECORD_MAX: usize = 4000;
+/// Вместимость журнала в мире (mv_world/src/journal.rs).
+const RECORDS: usize = 2000;
 const BAR: (i32, i32, i32, i32) = (458, 110, 475, 445);
 /// Метка полосы ([`super::textscroll::bar`]).
 const SB: &str = "Journal";
@@ -42,6 +46,35 @@ enum Ask {
     Done,
 }
 
+/// Состояние команд до ответа сервера. Переживает закрытие окна.
+#[derive(Default)]
+pub(super) struct Pending {
+    delete: bool,
+    add: Option<String>,
+    retries: std::collections::VecDeque<String>,
+}
+
+impl Pending {
+    pub(super) fn rejected(&mut self, adding: bool) {
+        if adding {
+            if let Some(text) = self.add.take() {
+                self.retries.push_back(text);
+            }
+        } else {
+            self.delete = false;
+        }
+    }
+
+    pub(super) fn confirm(&mut self, adding: bool, deleting: bool) {
+        if adding {
+            self.add = None;
+        }
+        if deleting {
+            self.delete = false;
+        }
+    }
+}
+
 pub struct Journal {
     pub form: Form,
     page: Page,
@@ -49,6 +82,7 @@ pub struct Journal {
     /// Каретка поля — номер знака.
     pos: usize,
     view: JournalView,
+    pub(super) pending: Pending,
     /// Текущий день: дата в имени файла выгрузки.
     day: u32,
     top: i32,
@@ -101,6 +135,7 @@ impl Journal {
             field: String::new(),
             pos: 0,
             view: JournalView::default(),
+            pending: Pending::default(),
             day: 0,
             top: 0,
             content: 0,
@@ -158,12 +193,36 @@ impl Journal {
     }
 
     pub fn set_view(&mut self, res: &mut Res, v: JournalView) {
+        if self.view.records != v.records {
+            self.cancel_delete();
+        }
         self.view = v;
         self.feed(res);
     }
 
+    fn cancel_delete(&mut self) {
+        if matches!(self.msg, Some((_, Ask::Delete(_)))) {
+            self.msg = None;
+        }
+    }
+
+    pub(super) fn retry(&mut self, res: &mut Res) {
+        if self.field.is_empty()
+            && let Some(text) = self.pending.retries.pop_front()
+        {
+            self.pos = text.chars().count();
+            self.field = text;
+            self.show_field(res);
+        }
+    }
+
     /// Одна запись добавлена в конец или удалена (протокол 191).
     pub fn change(&mut self, res: &mut Res, add: Option<(i32, String)>, delete: Option<u32>) {
+        self.cancel_delete();
+        if add.is_some() && self.pending.add.is_some() {
+            self.sounds.push("Sound.UserMsgAdd".into());
+        }
+        self.pending.confirm(add.is_some(), delete.is_some());
         if let Some(i) = delete.map(|i| i as usize)
             && i < self.view.records.len()
         {
@@ -490,7 +549,9 @@ impl Journal {
                 let i = n.name.strip_prefix("MvDel")?.parse::<usize>().ok()?;
                 (n.active && n.parent.is_some() && n.clip.has(x, y)).then_some(i)
             });
-            if let Some(i) = del {
+            if let Some(i) = del
+                && !self.pending.delete
+            {
                 self.ask(res, Ask::Delete(i), "FormInfo.DelRecord");
             }
         }
@@ -614,29 +675,33 @@ impl Journal {
         vec![]
     }
 
-    /// Вставка: первая строка буфера заменяет весь текст поля, не длиннее поля; пустой буфер — поле как
-    /// было.
+    /// Вставка: весь текст буфера, с переводами строк, вместо текста поля, каретка — в
+    /// начало; тот же текст — ничего; текста в буфере нет — поле очищается, а буфер занят другой программой — поле как
+    /// было. Предел — только [`RECORD_MAX`]: длиннее мир не хранит.
     fn paste(&mut self) {
-        if let Some(t) = crate::clipboard::get_text() {
-            self.field = crate::clipboard::one_line(&t)
-                .chars()
-                .take(FIELD_MAX)
-                .collect();
-            self.pos = self.field.chars().count();
+        let Ok(t) = crate::clipboard::read() else {
+            return;
+        };
+        let t = t.unwrap_or_default();
+        let t: String = t.replace("\r\n", "\n").chars().take(RECORD_MAX).collect();
+        if t != self.field {
+            self.field = t;
+            self.pos = 0;
         }
     }
 
     /// Добавить запись: текст без пробелов по краям не пуст — серверу, звук `Sound.UserMsgAdd`, поле пусто;
     /// иначе — `Sound.NoMoney`.
     fn add(&mut self, res: &mut Res) -> Vec<Out> {
-        if self.field.trim().is_empty() {
+        if self.field.trim().is_empty() || self.records() >= RECORDS || self.pending.add.is_some() {
             self.sounds.push("Sound.NoMoney".into());
             return vec![];
         }
-        self.sounds.push("Sound.UserMsgAdd".into());
         let text = std::mem::take(&mut self.field);
+        self.pending.add = Some(text.clone());
         self.pos = 0;
         self.show_field(res);
+        self.retry(res);
         vec![Out::Add(text)]
     }
 
@@ -654,7 +719,13 @@ impl Journal {
             return vec![];
         }
         vec![match ask {
-            Ask::Delete(i) => Out::Delete(i),
+            Ask::Delete(i) => {
+                if self.pending.delete || i >= self.records() {
+                    return vec![];
+                }
+                self.pending.delete = true;
+                Out::Delete(i)
+            }
             Ask::Clear => Out::Clear,
             Ask::NewsClear => Out::NewsClear,
             Ask::Extract(p) => {

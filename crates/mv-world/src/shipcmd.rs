@@ -30,6 +30,22 @@ pub fn own_hull(equipment: &[GearItem]) -> Option<u32> {
     equipment.iter().find(|i| i.kind == HULL).map(|i| i.id)
 }
 
+/// «Полный ремонт» своего корабля и корабля на экране станции.
+/// Из корпусов чинится только тот, который показан на корабле.
+fn repair_equipment(
+    equipment: &[GearItem],
+    hand: Option<u32>,
+) -> impl Iterator<Item = (usize, &GearItem)> {
+    let hull = own_hull(equipment);
+    equipment.iter().enumerate().filter(move |(_, it)| {
+        if it.kind == HULL {
+            Some(it.id) == hull
+        } else {
+            Some(it.id) != hand
+        }
+    })
+}
+
 pub(crate) fn is_weapon(kind: u8) -> bool {
     (WEAPON_FIRST..=WEAPON_LAST).contains(&kind)
 }
@@ -485,6 +501,16 @@ impl World {
         })
     }
 
+    /// Карточка предмета допускает также корпус. У сканера нет доступа к складу.
+    pub(crate) fn screen_item(&self, me: ShipId, ship: ShipId, id: u32) -> Option<&GearItem> {
+        let spot = if ship == me || self.station_screen(me) == Some(ship) {
+            self.find_held(me, ship, id)?
+        } else {
+            self.find(ship, id, None)?
+        };
+        Some(self.item_at(ship, spot))
+    }
+
     /// Слоты сервисного центра и предмет руки со склада: в игре он в руке, а не на складе, поэтому на время действия
     /// `act` лежит в трюме корабля экрана `ship`. Не встал на место — запись склада прежняя (рука держит его).
     pub(crate) fn with_stored<T>(
@@ -630,6 +656,15 @@ impl World {
 
     fn store_new_by(&mut self, by: ShipId, sid: ShipId, at: Place, mut item: GearItem) -> u32 {
         item.installed = false;
+        self.store_as_is(by, sid, at, item)
+    }
+
+    /// Новая запись склада, отметка «надет» прежняя: снятый и купленный корпус её сохраняет.
+    pub(crate) fn store_hull(&mut self, sid: ShipId, at: Place, hull: GearItem) -> u32 {
+        self.store_as_is(sid, sid, at, hull)
+    }
+
+    fn store_as_is(&mut self, by: ShipId, sid: ShipId, at: Place, item: GearItem) -> u32 {
         let rid = item.id;
         let cell = self.free_cell_at(sid, at.kind, at.id);
         let ev = self.act_ready().then(|| item.clone());
@@ -991,7 +1026,7 @@ impl World {
     }
 
     /// Выброс товара трюма станции с её экрана: станция стоит, выброшенное
-    /// уничтожается; суммы трюма уменьшаются в той же доле, что у своего корабля.
+    /// уничтожается; сумма стоимости убывает так же, как у своего корабля.
     pub(crate) fn drop_station_goods(
         &mut self,
         st: ShipId,
@@ -1007,9 +1042,7 @@ impl World {
         if q == 0 {
             return Err(Reject::NoGoods);
         }
-        let keep = f64::from(c.count - q) / f64::from(c.count.max(1));
-        c.cost = (f64::from(c.cost) * keep).round_ties_even() as i32;
-        c.count -= q;
+        crate::death::take_cargo(c, q);
         s.gear.cargo = s.gear.cargo.saturating_sub(q);
         self.refresh(st);
         Ok(())
@@ -1031,15 +1064,9 @@ impl World {
         let (star, x, y) = (s.star, s.x, s.y);
         let s = self.ships.get_mut(&sid).ok_or(Reject::NoPlayer)?;
         let c = &mut s.ai.cargo[k];
-        let avg = f64::from(c.cost) / f64::from(c.count.max(1));
-        let keep = f64::from(c.count - q) / f64::from(c.count.max(1));
-        c.cost = (f64::from(c.cost) * keep).round_ties_even() as i32;
-        c.count -= q;
+        let price = crate::death::take_cargo(c, q) as i32;
         s.gear.cargo = s.gear.cargo.saturating_sub(q);
         self.refresh(sid);
-        let price = (avg * f64::from(q))
-            .round_ties_even()
-            .clamp(0.0, f64::from(i32::MAX)) as i32;
         if gate == Gate::Arena {
             // Владелец — «без расы», как у куч узла.
             let item = GearItem {
@@ -1157,6 +1184,7 @@ impl World {
             st.items.retain(|i| i.id != id);
             st.ai.items.retain(|i| i.id != id);
         }
+        self.stop_flight(id);
         self.ai.space_gear.remove(&id)
     }
 
@@ -1259,14 +1287,7 @@ impl World {
         let mut item = self.take(sid, spot);
         item.installed = false;
         match to {
-            None => {
-                self.item_to_space(sid, star, from, item, false);
-                if self.stars[&star].items.iter().any(|i| i.id == id)
-                    && let Some(it) = self.ai.space_gear.get_mut(&id)
-                {
-                    it.no_drop = ban;
-                }
-            }
+            None => self.drop_with_ban(sid, star, from, item, ban),
             Some(to) => {
                 self.refresh(sid);
                 let mut fly = crate::ai::overload::gear_item(&item);
@@ -1275,6 +1296,35 @@ impl World {
             }
         }
         ban
+    }
+
+    /// `DropItem` со ссылкой на предмет `item`, которого у корабля игрока `sid` нет: вынутый из прежнего места, он ложится в звезду так же, как свой.
+    pub(crate) fn script_drop_foreign(&mut self, sid: ShipId, mut item: GearItem) {
+        let Some((star, from)) = self.ships.get(&sid).map(|s| (s.star, (s.x, s.y))) else {
+            return;
+        };
+        item.installed = false;
+        item.target = (0, 0);
+        let ban = std::mem::take(&mut item.no_drop);
+        self.drop_with_ban(sid, star, from, item, ban);
+    }
+
+    /// Предмет — в звезду; лёг — запрет выброса `ban` возвращается к нему.
+    fn drop_with_ban(
+        &mut self,
+        sid: ShipId,
+        star: StarId,
+        from: (f64, f64),
+        item: GearItem,
+        ban: bool,
+    ) {
+        let id = item.id;
+        self.item_to_space(sid, star, from, item, false);
+        if (self.stars.get(&star)).is_some_and(|z| z.items.iter().any(|i| i.id == id))
+            && let Some(it) = self.ai.space_gear.get_mut(&id)
+        {
+            it.no_drop = ban;
+        }
     }
 
     fn item_at_mut(&mut self, sid: ShipId, spot: Spot) -> &mut GearItem {
@@ -1411,32 +1461,29 @@ impl World {
         }
     }
 
-    /// Предметы склада места корабля с номерами `ids`, кроме корпусов, — со склада, записи с последней к первой. Корабль не на месте со складом —
-    /// ничего.
-    pub(crate) fn storage_take(&mut self, sid: ShipId, ids: &[u32]) -> Vec<GearItem> {
+    /// Номера вещей набора со склада места, с последней записи к первой.
+    pub(crate) fn storage_for_set(&self, sid: ShipId, ids: &[u32]) -> Vec<u32> {
         let Ok(pid) = self.service_place(sid) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        let recs = self.storage_recs(sid, (pid.kind, pid.id));
-        let ids: Vec<u32> = (recs.into_iter().rev())
+        self.storage_recs(sid, (pid.kind, pid.id))
+            .into_iter()
+            .rev()
             .filter_map(|r| match r {
                 store_cell::Rec::Item(i) => Some(self.stored_items[i].item.id),
                 store_cell::Rec::Goods(_) => None,
             })
             .filter(|id| ids.contains(id))
-            .collect();
-        for id in ids {
-            let spot = self
-                .find(sid, id, Some(pid))
-                .filter(|s| matches!(s, Spot::Store(_)));
-            if let Some(spot) = spot
-                && self.item_at(sid, spot).kind != HULL
-            {
-                out.push(self.take(sid, spot));
-            }
-        }
-        out
+            .collect()
+    }
+
+    /// После каждого события ищем следующую вещь на складе заново.
+    pub(crate) fn storage_take(&mut self, sid: ShipId, id: u32) -> Option<GearItem> {
+        let pid = self.service_place(sid).ok()?;
+        let spot = self
+            .find(sid, id, Some(pid))
+            .filter(|s| matches!(s, Spot::Store(_)))?;
+        (self.item_at(sid, spot).kind != HULL).then(|| self.take(sid, spot))
     }
 
     /// Замена корпуса со склада места: новый надет первым в списке, старый — на склад этого
@@ -1492,8 +1539,9 @@ impl World {
             .position(|i| i.kind == HULL)
             .map(|i| s.gear.equipment.remove(i));
         s.gear.equipment.insert(0, new);
-        if let Some(old) = old {
-            self.store(sid, pid, old);
+        if let Some(mut old) = old {
+            old.target = (0, 0);
+            self.store_hull(sid, pid, old);
         }
         // Код нового корпуса — до нормализации мест и пересчёта.
         if let Some((id, o1, o2)) = ev {
@@ -1563,7 +1611,8 @@ impl World {
             && !(it.kind == HULL && it.hull_kind == 9);
         let spot = self.taken_off(sid, spot).ok_or(Reject::NoItem)?;
         let mut item = self.take(sid, spot);
-        item.installed = false;
+        // Корпус продаётся со склада с той отметкой, что была.
+        item.installed &= item.kind == HULL;
         if !crate::countables::is_stack(item.kind) {
             self.trade_event(false, &item, price, (!all).then_some((pid.kind, pid.id)));
         }
@@ -1606,10 +1655,7 @@ impl World {
         let mut fix = Vec::new();
         // Орудия «за узлы»: место в списке и цена.
         let mut node_fix: Vec<(usize, i64)> = Vec::new();
-        for (i, it) in s.gear.equipment.iter().enumerate() {
-            if it.kind != HULL && Some(it.id) == hand {
-                continue;
-            }
+        for (i, it) in repair_equipment(&s.gear.equipment, hand) {
             let price = if it.kind == HULL {
                 hull_repair_price_with(&self.rules.balance.factors, it)
             } else if it.installed
@@ -1646,7 +1692,7 @@ impl World {
         let mut with_nodes = false;
         if !node_fix.is_empty() {
             let short = need > self.service_nodes(sid, place);
-            let count = need.clamp(0, i64::from(u16::MAX)) as u16;
+            let count = need;
             match nodes {
                 None if short => return Err(Reject::AllNeedNodes(count)),
                 None => return Err(Reject::AskAllNodes(count)),
@@ -1701,12 +1747,12 @@ impl World {
 
     /// Узлы за починку орудия «за узлы»: `max(1, Round(ремонт · 0,0025))`; у прочих — 0. Орудие
     /// «за узлы» — по доступности описания, и своё орудие мода тоже.
-    pub fn repair_nodes(&self, it: &GearItem) -> u16 {
+    pub fn repair_nodes(&self, it: &GearItem) -> i64 {
         if !self.node_weapon(it) {
             return 0;
         }
         let cfg = &self.rules.balance.factors;
-        ((repair_price_with(cfg, it) as f64 * cfg.workshop.nodes).round_ties_even() as u16).max(1)
+        ((repair_price_with(cfg, it) as f64 * cfg.workshop.nodes).round_ties_even() as i64).max(1)
     }
 }
 

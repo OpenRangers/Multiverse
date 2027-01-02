@@ -234,10 +234,29 @@ impl World {
             .filter(|p| p.dead.is_none() && !self.busy.contains(&p.id) && !self.absent(p.ship))
             .map(|p| p.ship)
             .filter(|id| (self.ships.get(id)).is_some_and(|s| s.order.kind != OrderKind::TakeOff))
+            .filter(|id| !self.locked_takeoff(*id))
             .collect();
         for sid in here {
             self.wb_depart_choice(sid);
         }
+    }
+
+    /// Начнут ли сутки вынужденный взлёт корабля `id` с улетающей базы ([`Self::wb_departures`]).
+    pub(crate) fn wb_forced_takeoff(&self, id: ShipId) -> bool {
+        let Some(s) = self.ships.get(&id) else {
+            return false;
+        };
+        let Some(st) = s.docked else {
+            return false;
+        };
+        (self.players.values())
+            .any(|p| p.ship == id && p.dead.is_none() && !self.busy.contains(&p.id))
+            && !self.absent(id)
+            && s.planet.is_none()
+            && s.ai.wb_ride.0 == 0
+            && s.speed > 0.0
+            && !self.cb_departing(st)
+            && (self.wb_fly_target(st)).is_some_and(|(_, d)| i64::from(d) <= i64::from(self.day))
     }
 
     /// «Конец хода» игрока в ангаре базы в день вылета: скорость ≤ 0 — летит с базой,
@@ -282,7 +301,16 @@ impl World {
                 kind: OrderKind::TakeOff,
                 ..Order::none()
             };
-            self.give_order(sid, order);
+            // Под замком приказов скрипта приказ не принят, а всё прочее идёт, как при взлёте.
+            if !self.give_order(sid, order)
+                && self
+                    .ships
+                    .get(&sid)
+                    .is_some_and(|s| s.ai.script_absolute != 0)
+                && let Some(p) = self.players.values_mut().find(|p| p.ship == sid)
+            {
+                p.locked_takeoff = true;
+            }
         }
         true
     }

@@ -17,7 +17,7 @@ use crate::path::dist;
 
 pub fn enemy_ok(v: &View, s: &Ship, sticky_dock: bool) -> bool {
     if s.ai.enemy != 0 && v.ship(s.ai.enemy).is_none() {
-        return true;
+        return !v.w.packed_drone(s.ai.enemy);
     }
     let Some(e) = v.ship(s.ai.enemy).filter(|_| s.ai.enemy != 0) else {
         return false;
@@ -190,13 +190,15 @@ fn sturdy(v: &View, x: &Ship) -> bool {
 /// годное орудие и звезда не под коалицией или со своей фракцией; прежний враг в этой звезде остаётся, если он не
 /// доминатор и не корабль своей фракции (положения 0 и 9) — тех торговец выбирает заново каждые сутки. Сравнивается
 /// только звезда: ушедший в гипер держится, пока числится в этой. Ссылка на корабль, которого уже нет в мире, тоже
-/// держится, как в [`enemy_ok`]. Обход с первого: первый с `Шанс > порог страха владельца`, иначе последний подходящий;
+/// держится, а упакованный дрон — нет: он «в другой звезде» (оба — как в [`enemy_ok`]). Обход с первого: первый с `Шанс > порог страха владельца`, иначе последний подходящий;
 /// `None` — враг не меняется. Тяг нет.
 pub(crate) fn trader_pick(v: &View, s: &Ship) -> Option<ShipId> {
     let hostile = |x: &Ship| matches!(x.ai.standing, 0 | 9);
     let kept = s.ai.enemy != 0
-        && v.ship(s.ai.enemy)
-            .is_none_or(|e| e.star == s.star && !hostile(e));
+        && match v.ship(s.ai.enemy) {
+            Some(e) => e.star == s.star && !hostile(e),
+            None => !v.w.packed_drone(s.ai.enemy),
+        };
     if !v.armed(s)
         || kept
         || v.w
@@ -400,7 +402,11 @@ pub fn pursue_or_retreat(
         if chance(v, s, e) < super::help::pursuit_limit(v, s) {
             let got = super::help::ask(v, s, e, rng, patch);
             if !got.is_empty() {
-                tree.set(goal, true);
+                match super::help::hero_joins(v, s, e.id, patch) {
+                    Some(true) => tree.clear(),
+                    Some(false) => {}
+                    None => tree.set(goal, true),
+                }
                 patch.helpers.extend(got);
             }
         }

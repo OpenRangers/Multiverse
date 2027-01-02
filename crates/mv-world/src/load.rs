@@ -130,6 +130,7 @@ struct JGroup {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct JUi {
+    original: Option<crate::uiform::OriginalUi>,
     state: Vec<(String, String, i32)>,
     text: Vec<(String, String, String)>,
     image: Vec<(String, String, String)>,
@@ -379,6 +380,9 @@ struct JShipAi {
     chameleon_charges: [i32; 3],
     #[serde(default)]
     chameleon_revealed: [bool; 3],
+    /// Логика хамелеона игрока по сериям.
+    #[serde(default)]
+    chameleon_logic: Option<[u8; 3]>,
     /// Опыт игрока по источникам (у не-игрока — `null`).
     #[serde(default)]
     exp_src: Option<[i32; 4]>,
@@ -485,6 +489,8 @@ struct JStoredItem {
 /// Товар склада игрока (схема 7).
 #[derive(Deserialize)]
 struct JStored {
+    #[serde(default)]
+    id: u32,
     #[serde(default)]
     order: u64,
     #[serde(default)]
@@ -1176,6 +1182,10 @@ struct JShip {
     #[serde(default)]
     target_limit: u8,
     #[serde(default)]
+    no_drop: bool,
+    #[serde(default)]
+    cargo_pact: bool,
+    #[serde(default)]
     no_talk: bool,
     #[serde(default)]
     no_scan: bool,
@@ -1282,6 +1292,9 @@ struct JItem {
     dom_series: u8,
     #[serde(default)]
     price: u32,
+    /// Точка выброса летящего предмета, ещё не вставшего в звезду.
+    #[serde(default)]
+    from: Option<(f64, f64)>,
 }
 
 /// Станция: метки 6–13 (`ship_type` — метка у всех, кроме игрока).
@@ -1300,6 +1313,7 @@ fn ship_look(sh: &JShip) -> ShipLook {
         chameleon: sh.chameleon,
         chameleon_series: sh.chameleon_series,
         chameleon_kind: sh.chameleon_kind,
+        drawn_mask: None,
         script_chameleon: sh.script_chameleon,
         dominator: sh.dominator.as_ref().map(|d| (d.kind, d.series)),
         pirate_kind: sh.pirate_kind,
@@ -1379,12 +1393,35 @@ fn drone_info(t: JTranc) -> crate::drone::DroneInfo {
 
 /// Записи дронов из предметов-транклюкаторов — номер предмета и запись.
 fn take_drone(g: &mut JGear, out: &mut Vec<(u32, JShip)>) {
-    if let Some(d) = g.drone.take() {
+    if let Some(mut d) = g.drone.take() {
+        // У упакованного дрона могут быть собственные транклюкаторы.
+        take_ship_drones(&mut d, out);
         out.push((g.id, *d));
     }
 }
 
-fn ship_from_json(mut sh: JShip, star: StarId) -> Ship {
+fn take_ship_drones(sh: &mut JShip, out: &mut Vec<(u32, JShip)>) {
+    for g in sh
+        .equipment
+        .iter_mut()
+        .chain(&mut sh.artifacts)
+        .chain(&mut sh.sure_drop)
+    {
+        take_drone(g, out);
+    }
+    if let Some(st) = sh.ai.as_mut().and_then(|a| a.station.as_mut()) {
+        for g in &mut st.shop {
+            take_drone(g, out);
+        }
+    }
+    if let Some(list) = sh.storage_items.as_mut() {
+        for x in list {
+            take_drone(&mut x.item, out);
+        }
+    }
+}
+
+fn ship_from_json(mut sh: JShip, star: StarId, local_ship: u32) -> Ship {
     let tranc = sh.trancluc.take();
     let station = is_station_type(sh.ship_type);
     // Схема 1 и 2 без приказов: корабль в гипере прибывает завтра, остальные стоят.
@@ -1415,7 +1452,7 @@ fn ship_from_json(mut sh: JShip, star: StarId) -> Ship {
     }
     let ai = AiShip {
         measures: None,
-        wear_log: Vec::new(),
+        wear_log: Default::default(),
         landed: Default::default(),
         type_key: sh.type_key.clone(),
         wb_ride: (0, 0),
@@ -1442,7 +1479,7 @@ fn ship_from_json(mut sh: JShip, star: StarId) -> Ship {
         enemy: ja.enemy,
         truce: ja.truce,
         player_truces: Vec::new(),
-        cargo_pact: 0,
+        cargo_pact: if sh.cargo_pact { local_ship } else { 0 },
         partner: ja.partner,
         partner_days: ja.partner_days,
         absolute: sh.order_absolute,
@@ -1490,7 +1527,8 @@ fn ship_from_json(mut sh: JShip, star: StarId) -> Ship {
         no_talk: sh.no_talk,
         scratches: sh.scratches,
         swarm: sh.swarm.unwrap_or_default(),
-        no_drop: false,
+        swarm_paid: false,
+        no_drop: sh.no_drop,
         no_scan: sh.no_scan,
         scan_closed: ja.scan_closed,
         talk_closed: ja.talk_closed,
@@ -1528,12 +1566,16 @@ fn ship_from_json(mut sh: JShip, star: StarId) -> Ship {
         before_script_graph: None,
         chameleon_charges: ja.chameleon_charges,
         chameleon_revealed: ja.chameleon_revealed,
-        chameleon_logic: [0; 3],
+        chameleon_logic: ja.chameleon_logic.unwrap_or_default().map(i32::from),
         in_prison: ja.player_prison.is_some_and(|p| p.0),
         prison_stays: ja.player_prison.map_or(0, |p| p.1),
         exp_src: ja.exp_src.map(|e| e.map(i64::from)).unwrap_or_default(),
         configs: ja.configs.clone().unwrap_or_default(),
-        config_sel: ja.config_sel.unwrap_or_default(),
+        // Неверный номер не должен превращать один из сохранённых наборов в текущий.
+        config_sel: match ja.config_sel {
+            Some(k) if usize::from(k) >= crate::keys::CONFIGS => u8::MAX,
+            k => k.unwrap_or_default(),
+        },
         pirate_partners: ja.pirate_partners.clone().unwrap_or_default(),
         no_jump: ja.no_jump,
         goto_gov: 0,
@@ -1631,7 +1673,7 @@ fn storage_from_json(ship: ShipId, list: &[JStored], out: &mut Vec<StoredGoods>)
                 kind: x.kind,
                 count: x.count,
                 price: x.price,
-                id: 0,
+                id: x.id,
             }),
     );
 }
@@ -1663,6 +1705,7 @@ impl World {
         let mut stored_items = Vec::new();
         let mut drones: Vec<(u32, JShip)> = Vec::new();
         let mut space_gear: BTreeMap<u32, GearItem> = BTreeMap::new();
+        let mut script_landing: BTreeMap<u32, Vec<SpaceItem>> = BTreeMap::new();
         let star_order = j.stars.iter().map(|s| s.id).collect();
         for mut s in j.stars {
             let mut ids = Vec::new();
@@ -1686,9 +1729,10 @@ impl World {
                     let list: Vec<Ship> = gar
                         .into_iter()
                         .enumerate()
-                        .map(|(i, g)| {
+                        .map(|(i, mut g)| {
+                            take_ship_drones(&mut g, &mut drones);
                             max_ship = max_ship.max(g.id);
-                            let mut sh = ship_from_json(g, s.id);
+                            let mut sh = ship_from_json(g, s.id, j.local_ship);
                             sh.planet = Some(p.id);
                             sh.docked = None;
                             sh.list_pos = i as u32;
@@ -1759,7 +1803,8 @@ impl World {
             }
             for mut sh in s.ships {
                 if let Some(record) = sh.bridge.take() {
-                    let (station, mode, place, text) = *record;
+                    let (mut station, mode, place, text) = *record;
+                    take_ship_drones(&mut station, &mut drones);
                     max_ship = max_ship.max(station.id);
                     // Мир хранит фактическое место корабля. Стыковка с двойником виртуальная.
                     if let Some((docked, planet)) = place {
@@ -1769,7 +1814,7 @@ impl World {
                     bridges.insert(
                         sh.id,
                         crate::flagship::bridge::BridgeState {
-                            station: ship_from_json(station, s.id),
+                            station: ship_from_json(station, s.id, j.local_ship),
                             mode: i32::from(mode),
                             text,
                             image: String::new(),
@@ -1781,24 +1826,7 @@ impl World {
                     );
                 }
                 max_ship = max_ship.max(sh.id);
-                for g in sh
-                    .equipment
-                    .iter_mut()
-                    .chain(&mut sh.artifacts)
-                    .chain(&mut sh.sure_drop)
-                {
-                    take_drone(g, &mut drones);
-                }
-                if let Some(st) = sh.ai.as_mut().and_then(|a| a.station.as_mut()) {
-                    for g in &mut st.shop {
-                        take_drone(g, &mut drones);
-                    }
-                }
-                if let Some(list) = sh.storage_items.as_mut() {
-                    for x in list {
-                        take_drone(&mut x.item, &mut drones);
-                    }
-                }
+                take_ship_drones(&mut sh, &mut drones);
                 if let Some(list) = sh.storage.take() {
                     storage_from_json(sh.id, &list, &mut storage);
                 }
@@ -1812,7 +1840,7 @@ impl World {
                         item: x.item.into_item(),
                     });
                 }
-                let ship = ship_from_json(sh, s.id);
+                let ship = ship_from_json(sh, s.id, j.local_ship);
                 ships.insert(ship.id, ship);
             }
             ids.sort_unstable();
@@ -1844,23 +1872,29 @@ impl World {
                 .collect();
             asteroids.sort_by_key(|a| a.id);
             // При расчистке орудия занимают цели по порядку списка звезды. Как и в ai.items, сохраняем порядок сейва.
-            let items: Vec<SpaceItem> = s
-                .items
-                .into_iter()
-                .map(|i| SpaceItem {
-                    id: i.id,
-                    kind: i.kind,
-                    x: i.x,
-                    y: i.y,
-                    size: i.size,
-                    owner: i.owner,
-                    count: i.count,
-                    flag: i.flag,
-                    faction: i.faction,
-                    config_name: i.config_name,
-                    dom_series: i.dom_series,
+            let look = |i: JItem| SpaceItem {
+                id: i.id,
+                kind: i.kind,
+                x: i.x,
+                y: i.y,
+                size: i.size,
+                owner: i.owner,
+                count: i.count,
+                flag: i.flag,
+                faction: i.faction,
+                config_name: i.config_name,
+                dom_series: i.dom_series,
+            };
+            let items: Vec<SpaceItem> = s.items.into_iter().map(look).collect();
+            let thrown: Vec<SpaceItem> = (s.flying.into_iter())
+                .filter_map(|mut i| {
+                    (i.x, i.y) = i.from?;
+                    Some(look(i))
                 })
                 .collect();
+            if !thrown.is_empty() {
+                script_landing.insert(s.id, thrown);
+            }
             stars.insert(
                 s.id,
                 Star {
@@ -2021,7 +2055,7 @@ impl World {
             .into_iter()
             .map(|(item, sh)| {
                 max_ship = max_ship.max(sh.id);
-                (item, ship_from_json(sh, 0))
+                (item, ship_from_json(sh, 0, j.local_ship))
             })
             .collect();
         // Верхние четыре бита ссылки заняты видом объекта. Счётчик нужен уже при входе нового игрока.
@@ -2076,6 +2110,9 @@ impl World {
             private_treasury: false,
             private_storage: false,
             private_maps: false,
+            private_clan_side: false,
+            private_clan_story: false,
+            clan_leader: 0,
             sector_buyers: BTreeMap::new(),
             private_survey: false,
             private_probes: false,
@@ -2099,6 +2136,7 @@ impl World {
             talk_step: None,
             talk_stale: Default::default(),
             talk_dirty: Default::default(),
+            talk_aged: Default::default(),
             exchanges: Vec::new(),
             exchange_news: Default::default(),
             exchanged: Vec::new(),
@@ -2133,9 +2171,11 @@ impl World {
             fire_frame: None,
             fire_depth: 0,
             preparing: None,
+            two_artefactors: false,
             script_film_flags: Default::default(),
             fought: Default::default(),
             film_fx: Vec::new(),
+            film_items: Vec::new(),
             connections: Default::default(),
             script_takes: Vec::new(),
             day_sounds: Vec::new(),
@@ -2151,6 +2191,7 @@ impl World {
             requests_wake: false,
             last_request: None,
             video_wait: None,
+            video_count: 0,
             item_user: None,
             item_in_use: None,
             act_stack: Vec::new(),
@@ -2181,7 +2222,6 @@ impl World {
             keep_measures: false,
             cheat_out: None,
             counted: None,
-            ui_pending: None,
             ui_locals: Default::default(),
             script_running: Vec::new(),
             status_deferred: Vec::new(),
@@ -2201,10 +2241,11 @@ impl World {
             ai: j.galaxy.map_or_else(AiWorld::default, |g| AiWorld {
                 quests_done: Vec::new(),
                 stored_goods_items: BTreeMap::new(),
+                storage_gifts: Vec::new(),
                 flag_repairs: Vec::new(),
                 cheat_god: Default::default(),
                 hails: Vec::new(),
-                script_landing: Default::default(),
+                script_landing,
                 health_done: Default::default(),
                 last_talk_type: 0,
                 ab: Default::default(),
@@ -2233,6 +2274,7 @@ impl World {
                 space_gear: Default::default(),
                 // Что поставили скрипты модов до сохранения.
                 interface_state: g.ui.state,
+                original_ui: g.ui.original,
                 player_ui: Default::default(),
                 interface_pos: g.ui.pos,
                 interface_text: g.ui.text,
@@ -2341,6 +2383,7 @@ impl World {
                 script_ships: g.script_ships,
                 jump_effect: g.jump_effect,
                 cheat_modes: g.cheat_modes,
+                stopped_by_autobot: None,
                 iron_will: false,
                 global_runs: Vec::new(),
                 player_jumped: false,
@@ -2353,6 +2396,7 @@ impl World {
                 sector_counts: Default::default(),
                 sector_tiers: Default::default(),
                 galaxy_counts: None,
+                first_rng: None,
                 next_hole: 0,
                 last_info: 0,
             }),
@@ -2371,6 +2415,27 @@ impl World {
         w.restore_galaxy_tech();
         w.ai.space_gear = space_gear;
         w.restore_templates();
+        // Старый слепок может не иметь счётчика. Помимо снаряжения (включая
+        // дронов внутри предметов) номера занимают и все грузы вне трюмов.
+        let mut max_item = w
+            .stars
+            .values()
+            .flat_map(|s| s.items.iter().map(|it| it.id))
+            .chain(w.storage.iter().map(|g| g.id))
+            .chain(w.drone_records.keys().copied())
+            .max()
+            .unwrap_or_default();
+        w.each_item(&mut |it| max_item = max_item.max(it.id));
+        let counter = w.ai.next_item_id;
+        w.ai.next_item_id = max_item
+            .checked_add(1)
+            .map(|next| next.max(counter))
+            .filter(|next| next & crate::scripts::REF_MASK == 0)
+            .ok_or_else(|| {
+                LoadError::Bad(format!(
+                    "номер предмета {max_item} или счётчик {counter} вне диапазона"
+                ))
+            })?;
         // Счётчик номеров снарядов: наибольший номер снаряда в слепке + 1.
         w.ai.next_hole = w.holes.keys().next_back().map_or(1, |x| x + 1);
         w.ai.next_missile = w
@@ -2415,6 +2480,14 @@ impl World {
                 s.speed = v;
             }
         }
+        // Воины гарнизонов — так же: по скорости их берут группы скриптов.
+        let mut garrison = std::mem::take(&mut w.garrison);
+        for s in garrison.values_mut().flatten() {
+            if !s.gear.is_empty() {
+                s.speed = w.formula_speed(s);
+            }
+        }
+        w.garrison = garrison;
         // Дроны внутри предметов — так же: скорости в сейве нет, сглаженная у них 0.
         let packed: Vec<(u32, f64)> = (w.drone_records.iter())
             .filter(|(_, d)| !d.gear.is_empty())

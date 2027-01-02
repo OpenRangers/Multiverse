@@ -634,10 +634,10 @@ fn avoid_clockwise(p: Pt, h: f64, d: Pt) -> bool {
     let a2 = dir(p, d);
     let r1 = dir((0.0, 0.0), p);
     let r2 = dir((0.0, 0.0), d);
-    let span = delta(a1, a2);
-    let off = delta(a1, h);
-    let inside = off.signum() == span.signum() && off.abs() <= span.abs();
-    if delta(r1, r2) <= 0.0 {
+    let opposite = |a: f64, b: f64| (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0);
+    let inside = !opposite(delta_game(a1, h), delta_game(a1, a2))
+        && !opposite(delta_game(a2, h), delta_game(a2, a1));
+    if delta_game(r1, r2) <= 0.0 {
         inside
     } else {
         !inside

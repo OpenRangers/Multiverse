@@ -141,7 +141,7 @@ pub fn write(
         head,
         history.iter().map(|(&k, v)| (k, v.as_slice())).collect(),
         path,
-        || Ok(()),
+        0,
     )
 }
 
@@ -152,45 +152,145 @@ pub fn write_shared(
     history: &SharedHistory,
     path: &Path,
 ) -> anyhow::Result<()> {
-    write_shared_with(world, head, history, path, || Ok(()))
+    write_shared_with(world, head, history, path, 0)
 }
 
-/// [`write_shared`], где перед заменой имени — когда временный файл записан целиком — исполняется `ready`: сдвиг
+/// [`write_shared`], где перед заменой имени — когда временный файл записан целиком — выполняется сдвиг
 /// прежних быстрых сохранений.
 pub fn write_shared_with(
     world: &World,
     head: &Header,
     history: &SharedHistory,
     path: &Path,
-    ready: impl FnOnce() -> anyhow::Result<()>,
+    slots: u8,
 ) -> anyhow::Result<()> {
     write_path(
         world,
         head,
         history.iter().map(|(&k, v)| (k, v.as_slice())).collect(),
         path,
-        ready,
+        slots,
     )
 }
 
-pub fn keep_foreign(path: &Path) {
-    let sav = path.with_extension("sav");
-    if path.exists() || !sav.exists() {
-        return;
+/// До установки нового файла помним каждое переименование. Старшие слоты,
+/// у которых нет следующего места, сохраняются до конца операции.
+#[derive(Default)]
+struct Rotation {
+    changes: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    discard: Vec<std::path::PathBuf>,
+}
+
+impl Rotation {
+    fn rename(&mut self, from: &Path, to: &Path, until: std::time::Instant) -> anyhow::Result<()> {
+        replace_until(from, to, until)?;
+        self.changes.push((from.to_owned(), to.to_owned()));
+        Ok(())
     }
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let free = (1..1000)
-        .map(|n| match n {
-            1 => format!("{stem} (ваниль).sav"),
-            n => format!("{stem} (ваниль {n}).sav"),
-        })
-        .map(|name| path.with_file_name(name))
-        .find(|p| !p.exists());
-    match free.map(|to| (std::fs::rename(&sav, &to), to)) {
-        Some((Ok(()), to)) => info!("сейв игрока {} теперь {}", sav.display(), to.display()),
-        Some((Err(e), _)) => warn!("сейв игрока {}: {e}", sav.display()),
-        None => {}
+
+    fn clear(&mut self, path: &Path, until: std::time::Instant) -> anyhow::Result<()> {
+        if path.try_exists()? {
+            let (tmp, file) = temporary(path)?;
+            drop(file);
+            if let Err(e) = self.rename(path, &tmp, until) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(e);
+            }
+            self.discard.push(tmp);
+        }
+        Ok(())
     }
+
+    // Чужой .sav не должен оказаться спутником нового .mvsave, иначе экспорт затрёт его.
+    fn keep_foreign(&mut self, path: &Path, until: std::time::Instant) -> anyhow::Result<()> {
+        let sav = path.with_extension("sav");
+        if path.try_exists()? || !sav.try_exists()? {
+            return Ok(());
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        for n in 1..1000 {
+            let to = path.with_file_name(match n {
+                1 => format!("{stem} (ваниль).sav"),
+                n => format!("{stem} (ваниль {n}).sav"),
+            });
+            if !to.try_exists()? && !to.with_extension(EXT).try_exists()? {
+                self.rename(&sav, &to, until)?;
+                info!("сейв игрока {} теперь {}", sav.display(), to.display());
+                return Ok(());
+            }
+        }
+        anyhow::bail!("не найдено свободное имя для сохранения обычной игры")
+    }
+
+    fn shift(
+        &mut self,
+        dir: &Path,
+        slots: u8,
+        previews: bool,
+        until: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        for k in (1..=slots.min(9)).rev() {
+            let from = dir.join(format!("{}.{EXT}", mv_proto::quick_name(k)));
+            if !from.try_exists()? {
+                continue;
+            }
+            let to = dir.join(format!("{}.{EXT}", mv_proto::quick_name(k + 1)));
+            self.keep_foreign(&to, until)?;
+            let extensions: &[&str] = if previews {
+                &[EXT, "sav", "png", "map.png"]
+            } else {
+                &[EXT, "sav"]
+            };
+            for ext in extensions {
+                let old = from.with_extension(ext);
+                let next = to.with_extension(ext);
+                self.clear(&next, until)?;
+                if *ext == EXT || old.try_exists()? {
+                    self.rename(&old, &next, until)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) {
+        self.changes.clear();
+        for tmp in &self.discard {
+            if let Err(e) = std::fs::remove_file(tmp) {
+                warn!("временный файл {}: {e}", tmp.display());
+            }
+        }
+    }
+}
+
+impl Drop for Rotation {
+    fn drop(&mut self) {
+        let until = std::time::Instant::now() + BUSY;
+        for (from, to) in self.changes.iter().rev() {
+            // Если возврат одного файла невозможен, не затереть его следующим переименованием.
+            if !matches!(from.try_exists(), Ok(false)) || replace_until(to, from, until).is_err() {
+                warn!("не удалось вернуть {} из {}", from.display(), to.display());
+            }
+        }
+    }
+}
+
+/// Поставить полностью записанный файл на место. Клиент хаба сдвигает также снимки.
+pub fn install_save(tmp: &Path, path: &Path, slots: u8, previews: bool) -> anyhow::Result<()> {
+    let mut rotation = Rotation::default();
+    let until = std::time::Instant::now() + BUSY;
+    if slots != 0 {
+        rotation.shift(
+            path.parent().context("нет папки сохранений")?,
+            slots,
+            previews,
+            until,
+        )?;
+    }
+    rotation.keep_foreign(path, until)?;
+    replace_file(tmp, path)?;
+    rotation.finish();
+    Ok(())
 }
 
 /// Свой файл в той же папке для каждой записи, в том числе из второго процесса.
@@ -212,15 +312,14 @@ fn temporary(path: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)
 fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()>,
-    ready: impl FnOnce() -> anyhow::Result<()>,
+    install: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let (tmp, file) = temporary(path)?;
     let result = (|| {
         let mut out = std::io::BufWriter::new(file);
         write(&mut out)?;
         out.into_inner()?.sync_all()?;
-        ready()?;
-        replace_file(&tmp, path)
+        install(&tmp)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -229,7 +328,11 @@ fn atomic_write(
 }
 
 pub(crate) fn write_bytes(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
-    atomic_write(path, |out| Ok(out.write_all(raw)?), || Ok(()))
+    atomic_write(
+        path,
+        |out| Ok(out.write_all(raw)?),
+        |tmp| replace_file(tmp, path),
+    )
 }
 
 fn write_path(
@@ -237,7 +340,7 @@ fn write_path(
     head: &Header,
     history: Films<'_>,
     path: &Path,
-    ready: impl FnOnce() -> anyhow::Result<()>,
+    slots: u8,
 ) -> anyhow::Result<()> {
     // Игроку — имя сохранения: путь ему ни к чему и в окно не влезает; он в журнале.
     let title = || {
@@ -248,11 +351,7 @@ fn write_path(
     atomic_write(
         path,
         |out| write_save(out, world, head, history, crate::hub::MAX_RAW),
-        || {
-            ready()?;
-            keep_foreign(path);
-            Ok(())
-        },
+        |tmp| install_save(tmp, path, slots, false),
     )
     .with_context(title)
 }
@@ -391,8 +490,12 @@ fn write_save(
         overflow: false,
     };
     serde_json::to_writer(&mut out, &header)?;
+    anyhow::ensure!(
+        limit - out.left < HEADER_LIMIT,
+        "слишком большая шапка партии"
+    );
     out.write_all(b"\n")?;
-    serde_json::to_writer(&mut out, world)?;
+    serde_json::to_writer(Gauge::new(&mut out), world)?;
     if history.is_empty() {
         return Ok(());
     }
@@ -492,26 +595,29 @@ pub fn read_for_export(path: &Path, game: &Path) -> anyhow::Result<World> {
 /// Чтение JSON партии с пределом на число записей: короткая запись предмета — 25 байт файла и сотни в памяти, поэтому
 /// предела на размер файла мало. У настоящих сохранений на 128 игроков записей 3,1 млн, в одном списке — до 2 100.
 struct Gauge<R> {
-    rd: R,
+    inner: R,
     /// Внутри строки; следующий знак строки экранирован.
     text: bool,
     esc: bool,
     /// Записей (объектов и списков) в каждом открытом списке и всего.
     open: Vec<u32>,
     all: u32,
+    exceeded: bool,
 }
 
+const HEADER_LIMIT: u64 = 1 << 20;
 const IN_ONE: u32 = 20_000;
 const IN_ALL: u32 = 8_000_000;
 
 impl<R> Gauge<R> {
-    fn new(rd: R) -> Self {
+    fn new(inner: R) -> Self {
         Self {
-            rd,
+            inner,
             text: false,
             esc: false,
             open: vec![0],
             all: 0,
+            exceeded: false,
         }
     }
 
@@ -543,19 +649,47 @@ impl<R> Gauge<R> {
         }
         true
     }
+
+    fn valid_prefix(&mut self, buf: &[u8]) -> usize {
+        buf.iter().position(|&b| !self.step(b)).unwrap_or(buf.len())
+    }
+
+    fn limit_error() -> std::io::Error {
+        std::io::Error::other("в файле партии слишком много записей")
+    }
+}
+
+// Тот же предел до замены файла и сдвига быстрых сохранений, без второй копии мира.
+impl<W: Write> Write for Gauge<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.valid_prefix(buf) < buf.len() {
+            return Err(Self::limit_error());
+        }
+        self.inner.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 impl<R: std::io::Read> std::io::Read for Gauge<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.rd.read(buf)?;
-        for &b in &buf[..n] {
-            if !self.step(b) {
-                return Err(std::io::Error::other(
-                    "в файле партии слишком много записей",
-                ));
+        if self.exceeded {
+            return Err(Self::limit_error());
+        }
+        let n = self.inner.read(buf)?;
+        let valid = self.valid_prefix(&buf[..n]);
+        if valid < n {
+            // В той же порции может быть конец мира. Отдаём его, а на первой
+            // лишней записи (возможно, уже в плёнках) чтение останавливаем.
+            self.exceeded = true;
+            if valid == 0 {
+                return Err(Self::limit_error());
             }
         }
-        Ok(n)
+        Ok(valid)
     }
 }
 
@@ -570,7 +704,7 @@ fn read_file(
     let mut rd = std::io::BufReader::new(file);
     let mut line = String::new();
     // Настоящая шапка — единицы килобайт.
-    std::io::Read::take(&mut rd, 1 << 20).read_line(&mut line)?;
+    std::io::Read::take(&mut rd, HEADER_LIMIT).read_line(&mut line)?;
     let FileHeader {
         head,
         vanilla_mods,
@@ -591,6 +725,7 @@ fn read_file(
     world.restore_galaxy_tech();
     world.restore_nation_days();
     world.restore_terron_star();
+    world.restore_first_rng();
     restore_order(&mut world, military_order);
     if let Some(before) = world.quest_snapshot_mut() {
         restore_order(before, quest_military_order);

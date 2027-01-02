@@ -59,6 +59,7 @@ fn adjust(w: &mut World, n: i32, v: i32) -> Result<Value, String> {
         let old = w.ai.cheat_modes[5];
         // Запрет — только на остановку: снять поставленную, пока игрок был один, автобот должен.
         if v != -1 && (v == 0 || !w.own_time_stop()) {
+            w.ai.stopped_by_autobot = (v != 0).then(|| w.autobot_context());
             w.ai.cheat_modes[5] = u8::from(v != 0);
         }
         return Ok(I(old.into()));
@@ -143,7 +144,7 @@ fn player(s: &Ship) -> bool {
     s.human || s.player.is_some()
 }
 fn in_list(list: &str, s: &str) -> bool {
-    list.is_empty() || list.split(',').any(|t| t.trim() == s)
+    list.is_empty() || list.split(',').any(|t| t == s)
 }
 
 impl Host<'_> {
@@ -319,7 +320,8 @@ impl Host<'_> {
                     continue;
                 }
                 if !types.is_empty() {
-                    let ty = if k.ship_type == 4
+                    let ty = if k.ai.type_key.is_empty()
+                        && k.ship_type == 4
                         && (k.ai.sub_kind == 1 || k.look.hull.is_some_and(|h| h.flagship > 0))
                     {
                         "WarriorBig".to_owned()
@@ -473,6 +475,13 @@ impl Host<'_> {
 
     fn hull_extra(&mut self, v: &Value, n: i32, value: i32) -> Result<Value, String> {
         let err = || format!("HullExtraSettings: неверное значение {value} для {n}");
+        if !Self::obj(v, REF_SHIP)
+            .and_then(|id| self.w.ships.get(&id))
+            .is_some_and(|s| (0..=5).contains(&s.ship_type))
+            && Self::obj(v, REF_ITEM).is_none()
+        {
+            return Err("UtilityFunctions.dll HullExtraSettings Error! Nor 'Ship' or 'Item' object was received!".into());
+        }
         let target = if n == 6 && value != 0 && value != -1 {
             Self::obj(&D(value as u32), REF_SHIP)
                 .filter(|id| self.w.ships.contains_key(id))
@@ -511,7 +520,7 @@ impl Host<'_> {
                     REF_SHIP | c.target
                 }
             }
-            _ => return Err(err()),
+            _ => return Ok(D(n as u32)),
         };
         if value != -1 {
             match (n, value) {

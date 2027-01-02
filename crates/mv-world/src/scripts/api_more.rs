@@ -125,8 +125,9 @@ impl Host<'_> {
                     Order {
                         kind: OrderKind::Teleport,
                         obj,
-                        x: a[2].as_f64(),
-                        y: a[3].as_f64(),
+                        // Целые, как у `OrderMove`.
+                        x: a[2].as_i64() as f64,
+                        y: a[3].as_i64() as f64,
                         state: a.get(5).map_or(10, |v| v.as_i64() as u32),
                     },
                     a.get(4).is_some_and(Value::truthy),
@@ -138,6 +139,11 @@ impl Host<'_> {
                 else {
                     return Ok(Value::Empty);
                 };
+                // К своей звезде — приказ прежний, снимается только отложенная цель.
+                if self.w.ships[&sid].star == star {
+                    self.w.follow_targets.remove(&sid);
+                    return Ok(Value::Empty);
+                }
                 (
                     Order {
                         kind: OrderKind::Jump,
@@ -245,8 +251,10 @@ impl Host<'_> {
                     _ => &mut h.y2,
                 };
                 let old = Value::Int(f.round_ties_even() as i32);
-                if let Some(x) = new {
-                    *f = x.as_f64();
+                if let Some(x) = new
+                    && let Some(n) = super::finite_number(x)
+                {
+                    *f = n;
                 }
                 old
             }

@@ -13,49 +13,6 @@
 use crate::forms::{Form, Kind, Rect};
 use mv_proto::PilotInfo;
 
-/// Шрифты для расчёта строк двух форм, заполняемых до отрисовки. Картинки и звук не загружаются.
-pub(super) struct LayoutFonts {
-    pub small: Option<std::sync::Arc<mv_media::aft::Font>>,
-    pub fixed: Option<std::sync::Arc<mv_media::aft::Font>>,
-}
-
-pub(super) fn layout_fonts() -> Option<std::sync::Arc<LayoutFonts>> {
-    use std::sync::{Arc, Mutex};
-    struct Cached {
-        dir: std::path::PathBuf,
-        fonts: Arc<LayoutFonts>,
-    }
-    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
-    let dir = super::settings::game_dir().or_else(mv_data::game_dir_from_env)?;
-    let mut cache = CACHE.lock().ok()?;
-    if let Some(c) = cache.as_ref()
-        && c.dir == dir
-    {
-        return Some(c.fonts.clone());
-    }
-    // Клиент получает язык из тех же аргументов, что и при открытии основного каталога ресурсов.
-    use clap::Parser;
-    let lang = crate::Args::try_parse().map_or_else(|_| "Rus".to_string(), |args| args.lang);
-    let install = mv_data::Install::open(&dir, &lang).ok()?;
-    let cfg = mv_data::cfg::Cfg::load(&install).ok()?;
-    let vfs = mv_data::Vfs::open_install(&install).ok()?;
-    let font = |key: &str| {
-        let path = mv_data::cfg::resolve_key(&cfg.cache, key)?;
-        mv_media::aft::Font::parse(&vfs.read(&path).ok()?)
-            .ok()
-            .map(Arc::new)
-    };
-    let fonts = Arc::new(LayoutFonts {
-        small: font("Font.2Small"),
-        fixed: font("Font.2Fix"),
-    });
-    *cache = Some(Cached {
-        dir,
-        fonts: fonts.clone(),
-    });
-    Some(fonts)
-}
-
 const RACES: [&str; 5] = ["Maloc", "Peleng", "People", "Fei", "Gaal"];
 /// Цена уровня навыка 1…6: точность и манёвренность, техника и торговля, обаяние и
 /// лидерство.
@@ -217,6 +174,7 @@ pub fn can_raise(p: &PilotInfo, i: usize) -> bool {
 pub fn fill_ship(
     f: &mut Form,
     p: &PilotInfo,
+    small: Option<&mv_media::aft::Font>,
     lang: &dyn Fn(&str) -> Option<String>,
     main: &dyn Fn(&str) -> Option<String>,
 ) {
@@ -320,7 +278,7 @@ pub fn fill_ship(
     }
     f.set_text("SkillFreePoints", &p.free_exp.to_string());
     f.set_text("PDS_Exp", &p.free_exp.to_string());
-    fill_add_info(f, p);
+    fill_add_info(f, p, small);
     f.relayout();
 }
 
@@ -621,7 +579,7 @@ const ADD_TAG: &str = "AddInfo";
 /// мелким шрифтом, с переносом и местом для значка в первой строке. RankWnd работает по card_src_at. Пересборка —
 /// прокрутка в начало, кроме пересборки по сообщению сервера с теми же данными ([`keep_add_info`]); полосу
 /// ставит первый кадр ([`add_info_tick`]).
-fn fill_add_info(f: &mut Form, p: &PilotInfo) {
+fn fill_add_info(f: &mut Form, p: &PilotInfo, font: Option<&mv_media::aft::Font>) {
     let Some(panel) = f.find("PanelAddInfo") else {
         return;
     };
@@ -636,8 +594,6 @@ fn fill_add_info(f: &mut Form, p: &PilotInfo) {
         _ => 0,
     };
     let w = f.nodes[panel].size.0;
-    let fonts = (!p.add_info.is_empty()).then(layout_fonts).flatten();
-    let font = fonts.as_ref().and_then(|fonts| fonts.small.as_deref());
     let mut y = 0;
     for (k, a) in p.add_info.iter().enumerate() {
         let title = format!(
@@ -824,11 +780,12 @@ pub fn scan_fixed_rank(s: &mv_proto::ScanView) -> Option<u32> {
 pub fn fill_scan(
     f: &mut Form,
     s: &mv_proto::ScanView,
+    small: Option<&mv_media::aft::Font>,
     lang: &dyn Fn(&str) -> Option<String>,
     main: &dyn Fn(&str) -> Option<String>,
 ) {
     let p = &s.pilot;
-    fill_ship(f, p, lang, main);
+    fill_ship(f, p, small, lang, main);
     f.set_active("Forsage", s.slots.forsage);
     // Лицо −1 (пираты, транспорты, военные мира) — портрета капитана нет.
     f.set_active("CaptainI", p.face >= 0 || p.graph == "Ship.Tranclucator");

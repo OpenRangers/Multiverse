@@ -29,22 +29,49 @@ pub fn read_within(path: &Path, wait: Duration) -> Result<Option<Vec<u8>>> {
 
 /// Записать файл целиком или оставить прежний.
 pub fn write(path: &Path, data: &[u8]) -> Result<()> {
+    write_within(path, data, mv_server::savegame::BUSY)
+}
+
+/// [`write`], но занятый файл ждём не дольше `wait`.
+pub fn write_within(path: &Path, data: &[u8], wait: Duration) -> Result<()> {
+    prepare(path, data)?.commit(wait)
+}
+
+/// Подготовленная запись. Отказ до замены оставляет старый файл на месте.
+pub(crate) struct Prepared {
+    path: PathBuf,
+    part: PathBuf,
+}
+
+impl Prepared {
+    pub(crate) fn commit(self, wait: Duration) -> Result<()> {
+        mv_server::savegame::replace_until(&self.part, &self.path, Instant::now() + wait)
+            .map_err(|e| Error::other(format!("{e:#}")))
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.part);
+    }
+}
+
+/// Запись и синхронизация без замены. Можно подготовить несколько файлов до первой замены.
+pub(crate) fn prepare(path: &Path, data: &[u8]) -> Result<Prepared> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let part = beside(path, &format!("{}-{n}.tmp", std::process::id()));
-    let put = || -> Result<()> {
-        let mut f = std::fs::File::create(&part)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        mv_server::savegame::replace_file(&part, path).map_err(|e| Error::other(format!("{e:#}")))
+    let staged = Prepared {
+        path: path.to_owned(),
+        part,
     };
-    put().inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+    let mut file = std::fs::File::create(&staged.part)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(staged)
 }
 
 /// Испорченный файл — в сторону (`имя.bad`, дальше `имя.bad2`…): новый на его место его не сотрёт.

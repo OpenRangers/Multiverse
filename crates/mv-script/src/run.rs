@@ -9,7 +9,7 @@ pub fn known_builtin(name: &str) -> bool {
 }
 use crate::host::ScriptHost;
 use crate::lang::{Expr, FuncDef, Stmt, lazy};
-use crate::value::{Array, Value, Var, float_text, r24};
+use crate::value::{Array, Value, Var, float_text, named_mut, r24};
 use crate::{Result, ScriptError};
 use std::sync::Arc;
 
@@ -53,6 +53,21 @@ thread_local! {
 
 /// Исполнение внутри единицы работы; снимается и при ошибке, и при панике.
 struct Nest;
+
+/// Работа встроенной функции тоже входит в лимит вызвавшего её кода.
+/// Прямой вызов вне интерпретатора ограничен наравне с единицей работы.
+pub fn charge_native_steps(steps: u64) -> bool {
+    let mut u = UNIT.get();
+    if u.depth == 0 {
+        return steps <= UNIT_STEPS;
+    }
+    if steps > UNIT_STEPS.saturating_sub(u.steps) {
+        return false;
+    }
+    u.steps += steps;
+    UNIT.set(u);
+    true
+}
 
 impl Nest {
     fn enter() -> Result<Self> {
@@ -191,6 +206,20 @@ fn unpin_cells(from: &mut [Origin], pins: Vec<Option<u32>>) {
 /// сам себя, обрушил бы стек сервера).
 const DEPTH_LIMIT: u32 = 64;
 
+/// Сохранённые ячейки и объявления одного кода сопоставляем по имени и номеру среди одноимённых.
+fn merge_slots(dst: &mut Vec<Var>, src: Vec<Var>, replace: bool) {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for v in src {
+        let count = counts.entry(v.name.clone()).or_default();
+        match dst.iter_mut().filter(|x| x.name == v.name).nth(*count) {
+            Some(slot) if replace => slot.value = v.value,
+            Some(_) => {}
+            None => dst.push(v),
+        }
+        *count += 1;
+    }
+}
+
 /// Контекст исполнения блока: общие переменные шаблона, локальные скрипта, переменные блока, корабль `CurShip`, хост.
 pub struct Ctx<'a> {
     pub globals: &'a mut Vec<Var>,
@@ -200,12 +229,15 @@ pub struct Ctx<'a> {
     /// Функции исполняемого кода: объявленные в нём на любой вложенности.
     funcs: Vec<Arc<FuncDef>>,
     init_funcs: Vec<Arc<FuncDef>>,
-    string_scope: Option<(usize, bool)>,
+    /// Первые ячейки пар и объявлений кода из строки, видимость локальных скрипта.
+    string_scope: Option<(usize, usize, bool)>,
     caught: Option<ScriptError>,
     classes: classes::Classes,
     steps: u32,
     depth: u32,
     temps: Option<std::collections::HashMap<usize, Value>>,
+    /// Последний самостоятельный блок в контексте без хранилища у хоста.
+    last_kinds: Option<(Option<usize>, Vec<Stmt>, Vec<u8>)>,
     /// Итоги действий выражений ([`Expr::Steps`]) и начало текущего выражения в них.
     slots: Vec<Value>,
     frame: usize,
@@ -236,6 +268,7 @@ impl<'a> Ctx<'a> {
             steps: 0,
             depth: 0,
             temps: None,
+            last_kinds: None,
             slots: Vec::new(),
             frame: 0,
             refs: Vec::new(),
@@ -249,11 +282,11 @@ impl<'a> Ctx<'a> {
         crate::lang::funcs(init, &mut self.init_funcs);
         let block = std::mem::take(&mut self.block);
         self.declare(init);
-        for v in std::mem::replace(&mut self.block, block) {
-            if !self.locals.iter().any(|l| l.name == v.name) {
-                self.locals.push(v);
-            }
-        }
+        merge_slots(
+            self.locals,
+            std::mem::replace(&mut self.block, block),
+            false,
+        );
     }
 
     pub fn run_init(&mut self, code: &[Stmt]) -> Result<Flow> {
@@ -269,13 +302,7 @@ impl<'a> Ctx<'a> {
     fn open_scope(&mut self, code: &[Stmt], saved: Vec<Var>) {
         self.block.clear();
         self.declare(code);
-        for v in saved {
-            match self.block.iter_mut().find(|x| x.name == v.name) {
-                Some(slot) => slot.value = v.value,
-                // Заведённая по ходу (`ImportAll`) — в той же таблице кода.
-                None => self.block.push(v),
-            }
-        }
+        merge_slots(&mut self.block, saved, true);
         self.funcs.clear();
         crate::lang::funcs(code, &mut self.funcs);
     }
@@ -356,9 +383,9 @@ impl<'a> Ctx<'a> {
         let _nest = Nest::enter()?;
         self.caught = None;
         self.steps = 0;
-        self.temps = Some(Default::default());
+        let sites = self.start_operators(code);
         let result = self.statements(code);
-        self.temps = None;
+        self.finish_operators(code, sites);
         let mut u = UNIT.get();
         u.steps += u64::from(self.steps);
         UNIT.set(u);
@@ -382,7 +409,7 @@ impl<'a> Ctx<'a> {
                 Stmt::Block(b) => self.declare(b),
                 Stmt::Catch(a, _, b) | Stmt::Finally(a, b) => {
                     self.declare(std::slice::from_ref(a));
-                    if let Stmt::Catch(_, Some(name), _) = stmt {
+                    if let Stmt::Catch(_, Some((name, _)), _) = stmt {
                         self.block.push(Var {
                             name: name.clone(),
                             value: Value::Empty,
@@ -419,7 +446,7 @@ impl<'a> Ctx<'a> {
                 for (n, init) in names {
                     if let Some(e) = init {
                         let value = assigned(&default_of(ty), self.eval(e)?)?;
-                        if let Some(slot) = self.var_mut(n) {
+                        if let Some(slot) = self.declared_slot(n, 0) {
                             *slot = value;
                         }
                     }
@@ -462,11 +489,18 @@ impl<'a> Ctx<'a> {
                     Err(err @ ScriptError::Thrown(..)) => err,
                     other => return other,
                 };
-                if let Some(name) = name
-                    && let Some(slot) = self.var_mut(name)
+                if let Some((name, index)) = name
                     && let ScriptError::Thrown(v, _) = &err
                 {
-                    *slot = v.share();
+                    // В функции catch пишет туда же, куда связано имя, в блоке — в свою ячейку.
+                    let slot = if self.classes.top.is_some() && self.string_scope.is_none() {
+                        self.var_mut(name)
+                    } else {
+                        self.declared_slot(name, *index)
+                    };
+                    if let Some(slot) = slot {
+                        *slot = assigned(slot, v.share())?;
+                    }
                 }
                 self.caught = Some(err);
                 self.stmt(handler)
@@ -670,9 +704,6 @@ impl<'a> Ctx<'a> {
     fn exec_string(&mut self, src: &Value, rest: &[Value]) -> Result<Value> {
         let src = text(src);
         let fail = |e: &ScriptError| {
-            if matches!(e, ScriptError::Stop) {
-                return ScriptError::Stop;
-            }
             let head: String = src.chars().take(256).collect();
             let more = if src.chars().count() > 256 {
                 " ..."
@@ -693,23 +724,30 @@ impl<'a> Ctx<'a> {
             });
         }
         crate::lang::funcs(&code, &mut self.funcs);
-        let visible = rest.len() < 2 || (self.classes.init && self.depth == 0);
-        let prev = self.string_scope.replace((base, visible));
+        let visible = rest.is_empty() || (self.classes.init && self.depth == 0);
+        let prev = self.string_scope.replace((base, self.block.len(), visible));
         let own_from = self.own_from;
         if self.classes.top.is_none() {
             self.own_from = own_from.or(Some(base));
         }
-        let r = self.body(&code);
-        self.own_from = own_from;
-        let value = match (&r, &result) {
-            (Ok(()), Some(n)) => self.var_mut(n).map_or(Value::Empty, |v| v.share()),
-            _ => Value::Empty,
+        let r = match self.body(&code) {
+            Err(ScriptError::Stop) => Ok(()),
+            r => r,
         };
+        self.own_from = own_from;
+        let value = r.and_then(|()| match result {
+            Some(n) => self.block[base..]
+                .iter()
+                .rev()
+                .find(|v| v.name == n)
+                .map(|v| v.value.share())
+                .ok_or_else(|| ScriptError::Run(format!("Var not found:{n}"))),
+            None => Ok(Value::Empty),
+        });
         self.string_scope = prev;
         self.block.truncate(base);
         self.funcs.truncate(base_funcs);
-        r.map_err(|e| fail(&e))?;
-        Ok(value)
+        value.map_err(|e| fail(&e))
     }
 
     /// Условие `if`, `while`, `for`; ссылка без цели — ошибка.
@@ -718,7 +756,12 @@ impl<'a> Ctx<'a> {
         if no_target(&v) {
             return Err(no_target_error("в условии"));
         }
-        Ok(v.truthy())
+        Ok(match v {
+            Value::Array(_) => false,
+            // Подключённые функции хост возвращает как Lib. У неподключённых остаётся Kind(6).
+            Value::Lib(_) => true,
+            _ => v.truthy(),
+        })
     }
 
     fn looped(
@@ -752,9 +795,23 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn declared_slot(&mut self, name: &str, index: usize) -> Option<&mut Value> {
+        let vars = if let Some((_, start, _)) = self.string_scope {
+            self.block.get_mut(start..)?
+        } else if self.classes.init && self.classes.top.is_none() {
+            self.locals.as_mut_slice()
+        } else {
+            self.block.as_mut_slice()
+        };
+        vars.iter_mut()
+            .filter(|v| v.name == name)
+            .nth(index)
+            .map(|v| &mut v.value)
+    }
+
     /// Переменная по имени: блок → локальные → общие (встроенные функции переменных не дают).
     fn var_mut(&mut self, name: &str) -> Option<&mut Value> {
-        if let Some((base, visible)) = self.string_scope {
+        if let Some((base, _, visible)) = self.string_scope {
             let i = base.min(self.block.len());
             let (outer, own) = self.block.split_at_mut(i);
             if let Some(v) = own.iter_mut().rev().find(|v| v.name == name) {
@@ -770,8 +827,8 @@ impl<'a> Ctx<'a> {
                 .find(|v| v.name == name)
                 .map(|v| &mut v.value);
         }
-        if let Some(v) = self.block.iter_mut().rev().find(|v| v.name == name) {
-            return Some(&mut v.value);
+        if let Some(slot) = named_mut(&mut self.block, name) {
+            return Some(slot);
         }
         if self.classes.receiver.is_some()
             && let Some((vars, _)) = &mut self.classes.top
@@ -779,8 +836,8 @@ impl<'a> Ctx<'a> {
         {
             return Some(&mut v.value);
         }
-        if let Some(v) = self.locals.iter_mut().find(|v| v.name == name) {
-            return Some(&mut v.value);
+        if let Some(slot) = named_mut(self.locals, name) {
+            return Some(slot);
         }
         self.globals
             .iter_mut()
@@ -815,7 +872,7 @@ impl<'a> Ctx<'a> {
                     return Err(no_target_error(&format!("под «{op}»")));
                 }
                 let v = unary(op, v);
-                self.temporary(e, v, false)
+                self.temporary(e, v, false)?
             }
             Expr::Binary(op, a, b) => {
                 // Переменная слева читается, когда исполняется оператор, — после вызовов справа.
@@ -833,7 +890,7 @@ impl<'a> Ctx<'a> {
                     }
                     r => r,
                 })?;
-                self.temporary(e, r, false)
+                self.temporary(e, r, false)?
             }
             Expr::Steps(v) => self.steps_of(v)?,
             Expr::Tmp(k) => self.slots[self.frame + k].share(),
@@ -981,15 +1038,72 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn start_operators(&mut self, code: &[Stmt]) -> Vec<usize> {
+        let mut sites = Vec::new();
+        crate::lang::visit(code, false, &mut |e| {
+            if matches!(e, Expr::Binary(..) | Expr::Unary(..)) {
+                sites.push(std::ptr::from_ref(e).addr());
+            }
+        });
+        let mut table = std::collections::HashMap::new();
+        if !sites.is_empty() {
+            let saved = self
+                .host
+                .operator_kinds(self.key, code)
+                .map(|v| v.as_slice())
+                .or_else(|| {
+                    self.last_kinds.as_ref().and_then(|(key, block, kinds)| {
+                        (*key == self.key && block == code).then_some(kinds.as_slice())
+                    })
+                })
+                .unwrap_or_default();
+            for (&site, &kind) in sites.iter().zip(saved) {
+                let value = match kind {
+                    1 => Value::Int(0),
+                    2 => Value::Dword(0),
+                    3 => Value::Float(0.0),
+                    4 => Value::Str(String::new()),
+                    _ => continue,
+                };
+                table.insert(site, value);
+            }
+        }
+        self.temps = Some(table);
+        sites
+    }
+
+    fn finish_operators(&mut self, code: &[Stmt], sites: Vec<usize>) {
+        let table = self.temps.take().unwrap();
+        if sites.is_empty() {
+            return;
+        }
+        let kinds = sites
+            .iter()
+            .map(|site| table.get(site).map_or(0, Value::kind));
+        if let Some(saved) = self.host.operator_kinds(self.key, code) {
+            saved.clear();
+            saved.extend(kinds);
+        } else if !self.classes.init {
+            self.last_kinds = Some((self.key, code.to_vec(), kinds.collect()));
+        }
+    }
+
     /// Храним результат на время исполнения данного дерева выражений. У вложенного кода
     /// своя таблица, адреса узлов не переживают код. У массивов хранить копию не требуется.
-    fn temporary(&mut self, e: &Expr, v: Value, retain: bool) -> Value {
+    fn temporary(&mut self, e: &Expr, v: Value, retain: bool) -> Result<Value> {
         let Some(table) = &mut self.temps else {
-            return v;
+            return Ok(v);
         };
         let slot = table.entry(std::ptr::from_ref(e).addr()).or_default();
-        if retain && matches!(v, Value::Empty) {
-            return slot.share();
+        if matches!(v, Value::Empty) {
+            if retain {
+                return Ok(slot.share());
+            }
+            if !matches!(slot, Value::Empty) {
+                return Err(ScriptError::Run(
+                    "пустой операнд после непустого результата".into(),
+                ));
+            }
         }
         let result = cast(slot, v);
         if retain {
@@ -1003,7 +1117,7 @@ impl<'a> Ctx<'a> {
                 _ => Value::Empty,
             };
         }
-        result
+        Ok(result)
     }
 
     fn call(&mut self, site: &Expr, f: &Expr, args: &[Expr]) -> Result<Value> {
@@ -1074,7 +1188,7 @@ impl<'a> Ctx<'a> {
             let v = r?;
             // Если функция не присвоила result, остаётся предыдущее значение
             // именно этого вызова. Для функций API это правило не действует.
-            return Ok(self.temporary(site, v, true));
+            return self.temporary(site, v, true);
         }
         match (name.as_str(), vals.as_slice()) {
             ("Rnd", [a, b, seed]) => Ok(Value::Int(lcg_int(
@@ -1094,11 +1208,9 @@ impl<'a> Ctx<'a> {
                     Some(s) => s.as_i64() as u32,
                     None => self.var_mut("CurShip").map_or(0, |v| v.as_i64() as u32),
                 };
-                let state = match n {
-                    Value::Str(name) => self.host.state_number(name),
-                    _ => n.as_i64() as i32,
-                };
-                self.host.change_state(ship, state);
+                self.host
+                    .try_change_state(ship, n)
+                    .map_err(ScriptError::Run)?;
                 self.run_nested()?;
                 Ok(Value::Empty)
             }
@@ -1183,13 +1295,15 @@ impl Ctx<'_> {
     fn run_nested_codes(&mut self) -> Result<()> {
         for (cur, code) in self.host.nested() {
             let parked = self.park();
-            let saved_ship = self.host.switch_ship(&cur);
-            let saved_cur = self.var_mut("CurShip").map(|v| std::mem::replace(v, cur));
-            // Вход в состояние — «состояние выполнено» нет.
-            let saved_end = self
-                .var_mut("EndState")
+            // Код входа идёт с кораблём вызвавшего кода.
+            let own = !matches!(cur, Value::Empty);
+            let saved_ship = own.then(|| self.host.switch_ship(&cur));
+            let saved_cur =
+                (self.var_mut("CurShip").filter(|_| own)).map(|v| std::mem::replace(v, cur));
+            // Перед кодом дня — «состояние выполнено» нет.
+            let saved_end = (self.var_mut("EndState").filter(|_| own))
                 .map(|v| std::mem::replace(v, Value::Int(0)));
-            let outer = self.temps.replace(Default::default());
+            let outer = self.temps.take();
             let saved_block = std::mem::take(&mut self.block);
             let saved_funcs = std::mem::take(&mut self.funcs);
             let saved_refs = std::mem::take(&mut self.refs);
@@ -1202,7 +1316,9 @@ impl Ctx<'_> {
             self.open_scope(&code, vars);
             // ChangeState может снова войти в код дня до возврата из предыдущего.
             // Учитываем и его в общем пределе глубины исполнения.
+            let sites = self.start_operators(&code);
             let r = self.inner_body(&code);
+            self.finish_operators(&code, sites);
             self.temps = outer;
             if let Some(k) = key {
                 let vars = std::mem::take(&mut self.block);
@@ -1222,7 +1338,9 @@ impl Ctx<'_> {
             if let (Some(v), Some(slot)) = (saved_end, self.var_mut("EndState")) {
                 *slot = v;
             }
-            self.host.switch_ship(&saved_ship);
+            if let Some(old) = saved_ship {
+                self.host.switch_ship(&old);
+            }
             r?;
         }
         Ok(())
@@ -1665,7 +1783,18 @@ fn operate(op: &str, x: &Value, y: &Value) -> Result<Value> {
                     }
                     ta.wrapping_rem(tb) as f64
                 }
-                // Битовые и сдвиги — по целым частям, как `%`: «Принять стимуляторы» EvoMC.
+                "<<" | ">>" => {
+                    let bits = crate::value::float_int64(*a) as u64;
+                    let count = crate::value::float_int64(b) as u8;
+                    let shifted = match count {
+                        64..=127 => 0,
+                        _ => {
+                            let n = if count >= 128 { count & 31 } else { count };
+                            if op == "<<" { bits << n } else { bits >> n }
+                        }
+                    };
+                    f64::from(shifted as i32)
+                }
                 _ => int_op(op, i64::from(to_int(x)), i64::from(to_int(y)))? as i32 as f64,
             }))
         }
@@ -1702,7 +1831,7 @@ fn int_op(op: &str, a: i64, b: i64) -> Result<i64> {
         "&" => a & b,
         "|" => a | b,
         "^" => a ^ b,
-        "<<" => a.wrapping_shl(b as u32),
+        "<<" => i64::from((a as u32).wrapping_shl(b as u32)),
         // Логический сдвиг: знак не тянется.
         ">>" => i64::from((a as u32).wrapping_shr(b as u32)),
         _ => return Err(ScriptError::Run(format!("оператор «{op}»"))),

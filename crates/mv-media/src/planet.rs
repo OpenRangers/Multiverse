@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 
 /// Ширина карты-полосы у всех планет установки.
 pub const MAP_W: u32 = 512;
+/// Общий период всех допустимых ширин карт: степени двойки от 16.
+const MAX_MAP_W: u32 = 2048;
 
 fn bad(s: impl Into<String>) -> Error {
     Error::Bad(format!("планета: {}", s.into()))
@@ -454,7 +456,7 @@ impl PlanetAssets {
         atmosphere: Option<Atmosphere>,
     ) -> Result<Self> {
         let (mw, mh) = (surface.w, surface.h);
-        if !mw.is_power_of_two() || !(16..=2048).contains(&mw) || mh > mw / 2 {
+        if !mw.is_power_of_two() || !(16..=MAX_MAP_W).contains(&mw) || mh > mw / 2 {
             return Err(bad(format!("карта {mw}x{mh}")));
         }
         if mh < mask.h {
@@ -587,8 +589,11 @@ fn draw_atmosphere(out: &mut Rgba, atm: &Atmosphere, angle: u8, color: [u8; 3]) 
     }
 }
 
-/// Отступ диска от края холста: 6 пикселей с атмосферой (холст `D+12`), 0 без неё (холст `D+1`).
+/// Отступ образа атмосферы от диска: холст с ней — `D+12`, без неё — `D+1`.
 pub const ATM_PAD: u32 = 6;
+/// Диск стоит на пиксель правее и ниже середины атмосферы: его левый верхний пиксель —
+/// в точке планеты `+ 1 − D/2`, то есть 7 с атмосферой и 1 без неё.
+pub const DISK_SHIFT: u32 = 1;
 
 /// Нарисовать планету.
 ///
@@ -597,7 +602,8 @@ pub const ATM_PAD: u32 = 6;
 /// * `light_angle` — угол света;
 /// * `atm_color` — цвет атмосферы `AtmColor`; `None` — без атмосферы (её не рисуют и при отсутствии файлов).
 ///
-/// Холст — `(D+1)×(D+1)` без атмосферы, `(D+12)×(D+12)` с ней; центр диска — `⌊размер/2⌋`.
+/// Холст — `(D+1)×(D+1)` без атмосферы, `(D+12)×(D+12)` с ней; точка планеты — пиксель `⌊размер/2⌋`, диск — от
+/// `+ 1 − D/2` до `+ D/2` от неё ([`DISK_SHIFT`]), атмосфера и кольца — без сдвига.
 pub fn render(
     a: &PlanetAssets,
     offset: i32,
@@ -608,9 +614,9 @@ pub fn render(
     let s = &a.sphere;
     let atm = atm_color.zip(a.atmosphere.as_ref());
     let (pad, origin) = if atm.is_some() {
-        (2 * ATM_PAD, ATM_PAD)
+        (2 * ATM_PAD, ATM_PAD + DISK_SHIFT)
     } else {
-        (1, 0)
+        (1, DISK_SHIFT)
     };
     let mut out = Rgba::new(s.w + pad, s.h + pad);
     let light = a.light.disk_light(light_angle, s.w, s.h);
@@ -732,12 +738,12 @@ impl Turn {
             let n = u64::from(s.ticks());
             let (more, rest) = ((ticks - first) / n, (ticks - first) % n);
             *left = (n - rest) as u32;
-            let steps = ((1 + more) % u64::from(MAP_W)) as i64 * i64::from(s.step);
-            *offset = (i64::from(*offset) + steps).rem_euclid(i64::from(MAP_W)) as i32;
+            let steps = ((1 + more) % u64::from(MAX_MAP_W)) as i64 * i64::from(s.step);
+            *offset = (i64::from(*offset) + steps).rem_euclid(i64::from(MAX_MAP_W)) as i32;
         }
     }
 
-    /// Смещения слоёв, `0..MAP_W`.
+    /// Смещения слоёв, `0..MAX_MAP_W`.
     pub fn offsets(&self) -> impl Iterator<Item = i32> + '_ {
         self.layers.iter().map(|l| l.0)
     }

@@ -415,60 +415,57 @@ impl World {
         }
     }
 
-    /// Сутки лицензии игрока: ожидание → опыт (`Round(ожидание · пиратская карьера ·
+    /// Сутки лицензии игрока `sid` в его сутках: ожидание → опыт (`Round(ожидание · пиратская карьера ·
     /// 0,001)`, источник 3) и деньги лицензии (до 10⁸); тики −1 (кончилась — новость игроку `GalaxyNews.PirateLicense.End`;
     /// в галактике нет ни одной `CB` — тики := 0 и `…DeadAllCB`); без тиков деньги лицензии тают (≤ 1 000 → 0, ≤ 20 000 →
     /// −1 000, иначе ×0,95).
-    pub(crate) fn license_day(&mut self) {
+    pub(crate) fn license_day(&mut self, sid: ShipId) {
         let any_cb = self
             .ships
             .values()
             .any(|s| s.is_station() && self.station_kind(s.id) == "CB");
-        let ids: Vec<ShipId> = self.players.values().map(|p| p.ship).collect();
-        for sid in ids {
-            let mut news: Option<&str> = None;
-            let Some(s) = self.ships.get_mut(&sid) else {
-                continue;
+        let mut news: Option<&str> = None;
+        let Some(s) = self.ships.get_mut(&sid) else {
+            return;
+        };
+        let p = &mut s.ai.policies;
+        let wait = p[LICENSE_WAIT];
+        if wait > 0 {
+            let exp = (f64::from(wait)
+                * f64::from(s.ai.career[1])
+                * self.rules.balance.station_service.experience)
+                .round_ties_even() as i64;
+            p[LICENSE_MONEY] = (i64::from(p[LICENSE_MONEY]) + i64::from(wait))
+                .min(self.rules.balance.station_service.budget)
+                as i32;
+            p[LICENSE_WAIT] = 0;
+            if exp > 0 {
+                crate::death::give_exp(self.rules.balance.aftermath.fade, s, exp, 3, false);
+            }
+        }
+        let p = &mut s.ai.policies;
+        if p[LICENSE_TICKS] > 0 {
+            p[LICENSE_TICKS] -= 1;
+            if p[LICENSE_TICKS] == 0 {
+                news = Some("GalaxyNews.PirateLicense.End");
+            } else if !any_cb {
+                p[LICENSE_TICKS] = 0;
+                news = Some("GalaxyNews.PirateLicense.DeadAllCB");
+            }
+        }
+        let m = p[LICENSE_MONEY];
+        if m > 0 && p[LICENSE_TICKS] <= 0 {
+            p[LICENSE_MONEY] = match m {
+                _ if m <= self.rules.balance.station_service.reduction => 0,
+                _ if m <= self.rules.balance.station_service.boundary => {
+                    m - self.rules.balance.station_service.reduction
+                }
+                _ => (f64::from(m) * self.rules.balance.station_service.keep).round_ties_even()
+                    as i32,
             };
-            let p = &mut s.ai.policies;
-            let wait = p[LICENSE_WAIT];
-            if wait > 0 {
-                let exp = (f64::from(wait)
-                    * f64::from(s.ai.career[1])
-                    * self.rules.balance.station_service.experience)
-                    .round_ties_even() as i64;
-                p[LICENSE_MONEY] = (i64::from(p[LICENSE_MONEY]) + i64::from(wait))
-                    .min(self.rules.balance.station_service.budget)
-                    as i32;
-                p[LICENSE_WAIT] = 0;
-                if exp > 0 {
-                    crate::death::give_exp(self.rules.balance.aftermath.fade, s, exp, 3, false);
-                }
-            }
-            let p = &mut s.ai.policies;
-            if p[LICENSE_TICKS] > 0 {
-                p[LICENSE_TICKS] -= 1;
-                if p[LICENSE_TICKS] == 0 {
-                    news = Some("GalaxyNews.PirateLicense.End");
-                } else if !any_cb {
-                    p[LICENSE_TICKS] = 0;
-                    news = Some("GalaxyNews.PirateLicense.DeadAllCB");
-                }
-            }
-            let m = p[LICENSE_MONEY];
-            if m > 0 && p[LICENSE_TICKS] <= 0 {
-                p[LICENSE_MONEY] = match m {
-                    _ if m <= self.rules.balance.station_service.reduction => 0,
-                    _ if m <= self.rules.balance.station_service.boundary => {
-                        m - self.rules.balance.station_service.reduction
-                    }
-                    _ => (f64::from(m) * self.rules.balance.station_service.keep).round_ties_even()
-                        as i32,
-                };
-            }
-            if let Some(k) = news {
-                self.license_news(sid, k);
-            }
+        }
+        if let Some(k) = news {
+            self.license_news(sid, k);
         }
     }
 

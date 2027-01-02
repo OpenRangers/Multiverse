@@ -529,9 +529,7 @@ impl World {
                     crate::loot::REWARD_QUEST_SALT
                 };
                 let it = self.reward_artifact(planet, salt, Some(sid))?;
-                if place == Place::Ceremony {
-                    self.packed_master(&it, sid);
-                }
+                self.packed_master(&it, sid);
                 let (name, text) = (self.item_name(&it), self.reward_item_text(&it, &me));
                 let id = it.id;
                 if let Some(s) = self.ships.get_mut(&sid) {
@@ -561,21 +559,19 @@ impl World {
                 } else {
                     "AddNod"
                 };
-                let day = self.day as i32;
-                self.ai.events.push(crate::aidata::GalaxyEvent {
-                    texts: Vec::new(),
-                    kind: "PlayerReceivesMMAsReward".into(),
-                    day,
-                    data: vec![it.id as i32, pos as i32],
-                });
+                let id = it.id;
                 let it = if player {
-                    let id = it.id;
                     self.ai.script_items.insert(id, it);
                     self.reward_event(sid, id);
                     self.ai.script_items.remove(&id)
                 } else {
                     Some(it)
                 };
+                self.galaxy_event(
+                    "PlayerReceivesMMAsReward",
+                    vec![id as i32, pos as i32],
+                    Vec::new(),
+                );
                 if let Some(s) = self.ships.get_mut(&sid)
                     && let Some(it) = it
                 {

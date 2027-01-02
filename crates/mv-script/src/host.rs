@@ -8,6 +8,14 @@ pub trait ScriptHost {
     fn library_import(&self, lib: &str, _name: Option<&str>) -> Result<Vec<crate::Var>, String> {
         Err(format!("Failed to load library {lib}"))
     }
+    /// Виды временных результатов операторов в порядке дерева кода. Без ключа — код дня.
+    fn operator_kinds(
+        &mut self,
+        _key: Option<usize>,
+        _code: &[crate::lang::Stmt],
+    ) -> Option<&mut Vec<u8>> {
+        None
+    }
     /// Переменные кода с ключом `key`: состояния, диалога, кода действия. Код уже
     /// идёт — переменные идущего ([`Self::park_vars`]).
     fn load_vars(&mut self, _key: usize) -> Vec<crate::Var> {
@@ -33,6 +41,16 @@ pub trait ScriptHost {
     /// `ChangeState(n)` — смена состояния корабля `ship`. Код входа и дня нового состояния исполняет
     /// исполнитель скрипта (следующая задача); хост записывает состояние кораблю.
     fn change_state(&mut self, ship: u32, state: i32);
+
+    /// Перед записью мир проверяет существование корабля и имени состояния.
+    fn try_change_state(&mut self, ship: u32, target: &Value) -> Result<(), String> {
+        let state = match target {
+            Value::Str(name) => self.state_number(name),
+            _ => target.as_i64() as i32,
+        };
+        self.change_state(ship, state);
+        Ok(())
+    }
 
     /// Номер состояния по имени в текущем скрипте.
     fn state_number(&self, _name: &str) -> i32 {
@@ -65,7 +83,8 @@ pub trait ScriptHost {
         Ok(self.call_vars(name, args, globals, locals))
     }
 
-    /// Код, который вызов хоста велел исполнить сразу, по месту: пары «значение `CurShip`, код». Исполнитель забирает их после каждого вызова.
+    /// Код, который вызов хоста велел исполнить сразу, по месту: пары «значение `CurShip`, код»; пустое значение — `CurShip`, текущий корабль и `EndState`
+    /// остаются вызвавшего кода. Исполнитель забирает их после каждого вызова.
     fn nested(&mut self) -> Vec<(Value, Vec<crate::lang::Stmt>)> {
         Vec::new()
     }

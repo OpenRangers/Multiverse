@@ -2,14 +2,15 @@ use crate::ai::rng::ShipRng;
 use crate::ai::shop::{OFFER_HULL, Offer};
 use crate::ai::station_shop::tact_offer;
 use crate::ai::view::View;
-use crate::custom_weapons::unnamed;
 use crate::econ::OWNER_EMPTY;
 use crate::model::*;
-use crate::speed::{HULL, WEAPON_FIRST};
+use crate::speed::{HULL, WEAPON_FIRST, WEAPON_LAST};
 
 /// Итог такта: новый магазин, состояние генератора галактики, следующий номер предмета.
 pub(crate) struct Tact {
     pub shop: Vec<GearItem>,
+    /// Убранное из магазина — уничтожено.
+    pub gone: Vec<GearItem>,
     pub galaxy: u32,
     pub next_id: u32,
 }
@@ -19,7 +20,7 @@ fn quota_slot(kind: u8) -> Option<usize> {
     match kind {
         HULL => Some(0),
         43..=49 => Some(usize::from(kind - 42)),
-        k if (WEAPON_FIRST..70).contains(&k) => Some(8),
+        k if (WEAPON_FIRST..=WEAPON_LAST).contains(&k) => Some(8),
         _ => None,
     }
 }
@@ -42,8 +43,8 @@ fn tact_kind(rules: &crate::balance::Balance, shop: &[GearItem], quota: &[u8; 9]
     t
 }
 
-fn similar(x: &GearItem, new: &GearItem) -> bool {
-    quota_slot(x.kind).is_some() && crate::ai::shop_week::similar(x, new)
+fn similar(w: &World, x: &GearItem, new: &GearItem) -> bool {
+    quota_slot(x.kind).is_some() && crate::ai::shop_week::similar(w, x, new)
 }
 
 /// Предмет предложения такта: оборудование и орудия — как у набора (`buy::offer_item`), корпус — `birth::hull_item`
@@ -180,12 +181,15 @@ impl World {
             .and_then(|i| planets.get(i).copied())
             .filter(|p| p.owner != OWNER_EMPTY);
         let mut shop = s.shop.clone();
+        let mut gone = Vec::new();
+        // Защищает только именованная привязка к скрипту.
+        let scripted = |x: &GearItem| crate::ai::shop_week::scripted(self, x);
         let zn = s.seed.wrapping_mul(n);
         let c = target(rng);
         if !shop.is_empty() && shop.len() as i32 >= c && planet.is_some() {
             let i = (zn % shop.len() as u32) as usize;
-            if unnamed(&shop[i]) {
-                shop.remove(i);
+            if !scripted(&shop[i]) {
+                gone.push(shop.remove(i));
             }
         }
         let mut v = View::new(self);
@@ -233,7 +237,7 @@ impl World {
             let last = shop.len() - 1;
             let mut drop = None;
             for j in 0..last {
-                if !similar(&shop[j], &shop[last]) {
+                if !similar(self, &shop[j], &shop[last]) {
                     continue;
                 }
                 let c = target(rng);
@@ -247,11 +251,12 @@ impl World {
                 break;
             }
             if let Some(j) = drop {
-                shop.remove(j);
+                gone.push(shop.remove(j));
             }
         }
         Some(Tact {
             shop,
+            gone,
             galaxy: galaxy.0,
             next_id,
         })

@@ -183,10 +183,14 @@ pub struct Talk {
     pub robot: Option<RobotOffer>,
     /// Серые ответы меню (без действия): «Я берусь» без модуля боя.
     pub blocked: Vec<Act>,
+    /// Почему модуля боя нет — приписка под текстом предложения ([`robot_module`]).
+    pub no_module: Option<String>,
     /// Зерно варианта подписи «в тюрьму» после сдачи (`PlayerAfterCancelPrison`, `RobotEnd::answers[0]`).
     pub prison_pick: u32,
     /// Готовые подписи ответов (вместо ключа действия): варианты и подстановки взятки.
     pub labels: Vec<(Act, String)>,
+    /// Правила скриптов строкам `menu`: подстрока, режим — 1 серая, от 2 скрыта.
+    pub rules: Vec<(String, i32)>,
 }
 
 /// Ключи текстов взятки по порядку [`BribeInfo::picks`].
@@ -667,17 +671,13 @@ pub fn on_reply(talk: &Talk, r: &Reply, c: &Ctx, here: (&str, &str)) -> Talk {
         }
         // Планетарный бой: текст карты, «Я берусь» серый без модуля боя.
         Some(GovReply::Robot(o)) => {
-            let why = super::robot_battle::unavailable();
-            let mut text = robot_start(
+            let text = robot_start(
                 c,
                 &format!("RobotsMap.{}.GovTextStart", o.map_id),
                 here,
                 o.win_range,
             );
-            if let Some(w) = &why {
-                text.push_str(&format!("\n \n{w}"));
-            }
-            t = Talk {
+            let offer = Talk {
                 text,
                 menu: vec![
                     Act::RobotTake,
@@ -686,13 +686,9 @@ pub fn on_reply(talk: &Talk, r: &Reply, c: &Ctx, here: (&str, &str)) -> Talk {
                     Act::Exit,
                 ],
                 robot: Some(o.clone()),
-                blocked: if why.is_none() {
-                    Vec::new()
-                } else {
-                    vec![Act::RobotTake]
-                },
                 ..Talk::default()
-            }
+            };
+            t = robot_module(&offer, super::robot_battle::unavailable());
         }
     }
     t
@@ -766,6 +762,24 @@ pub(super) fn robot_marks(s: &str, here: (&str, &str)) -> String {
         // В благодарности за бой планету задания также обозначают ToPlanet.
         .replace("<ToPlanet>", &blue(here.0))
         .replace("<Star>", &blue(here.1))
+}
+
+/// Предложение боя с модулем боя (`why` — `None`) или без него: причина под текстом, «Я берусь» серый.
+pub fn robot_module(talk: &Talk, why: Option<String>) -> Talk {
+    let mut t = talk.clone();
+    let tail = |w: &String| format!("\n \n{w}");
+    if let Some(old) = t.no_module.take()
+        && let Some(s) = talk.text.strip_suffix(&tail(&old))
+    {
+        t.text = s.to_string();
+    }
+    t.blocked.retain(|a| *a != Act::RobotTake);
+    if let Some(w) = &why {
+        t.text.push_str(&tail(w));
+        t.blocked.push(Act::RobotTake);
+    }
+    t.no_module = why;
+    t
 }
 
 /// После «Я берусь»: реплика `before` и виды поддержки; у карты без подкреплений
@@ -1089,7 +1103,7 @@ pub fn fill(
             .injects
             .iter()
             .map(|(id, t, b)| (Some(t.clone()), Act::Script(*id), *b))
-            .chain(talk.menu.iter().map(|&a| {
+            .chain(talk.menu.iter().filter_map(|&a| {
                 let label = match a {
                     Act::SurrenderPrison => label_variant(lang, a.key(), talk.prison_pick),
                     _ => talk
@@ -1099,7 +1113,11 @@ pub fn fill(
                         .map(|(_, s)| s.clone())
                         .or_else(|| lang(a.key())),
                 };
-                (label, a, talk.blocked.contains(&a))
+                let mode = label.as_ref().map_or(0, |l| {
+                    let fits = talk.rules.iter().filter(|r| l.contains(r.0.as_str()));
+                    fits.map(|r| r.1).max().unwrap_or(0)
+                });
+                (mode < 2).then(|| (label, a, mode == 1 || talk.blocked.contains(&a)))
             }))
             .collect(),
     };

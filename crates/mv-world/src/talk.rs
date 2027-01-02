@@ -174,6 +174,10 @@ struct StationOffers {
 
 /// Начало окна, когда предложение станции перехватил другой игрок.
 const TAKEN: &str = "Пока вы выбирали, здесь побывал другой рейнджер, и предложение изменилось.";
+/// То же, когда предложение поменяли сами сутки (непрерывные ходы).
+const AGED: &str = "Пока вы выбирали, прошло время, и предложение изменилось.";
+/// То же, когда товара, который мод продаёт издалека, на месте уже меньше, чем выбрано.
+const SOLD_OUT: &str = "Пока вы выбирали, товар раскупили: столько его там уже нет.";
 
 /// Окно разговора: набор слов-ответов у каждого свой.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +220,7 @@ const GOV_NEXT: &str = "gov_next";
 /// под текстом реплики ([`World::gov_main`]). Клиенту не уходит.
 const GOV_MAIN: &str = "gov_main";
 
-const MENU_NEST: u8 = 3;
+pub(crate) const MENU_NEST: u8 = 3;
 
 /// Привязка диалога к планете, поставившая реплику ([`World::bind_find`]): её номер среди привязок, скрипт, реплика,
 /// `SkipGreeting`.
@@ -266,6 +270,38 @@ pub fn planet_link(me: &crate::model::Ship, p: &crate::model::Planet) -> String 
         format!("<Object={},23,17,0>", -i64::from(p.id) - 1)
     } else {
         String::new()
+    }
+}
+
+impl crate::model::World {
+    /// Ссылки-значки, которые написал код мода, — номерами
+    /// протокола: корабль — id, планета — `−id − 1`. Объекта уже нет или он другого вида — разметка убрана. Свои номера
+    /// движка меньше любой ссылки скрипта и остаются как есть.
+    pub(crate) fn script_links(&self, text: &str) -> String {
+        use crate::scripts::{REF_MASK, REF_PLANET, REF_SHIP};
+        const TAG: &str = "<Object=";
+        let mut parts = text.split(TAG);
+        let mut out = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let n = part.find([',', '>']).unwrap_or(part.len());
+            let raw = part[..n].trim().parse::<u32>().unwrap_or(0);
+            let id = raw & !REF_MASK;
+            let own = match raw & REF_MASK {
+                0 => {
+                    out.push_str(TAG);
+                    out.push_str(part);
+                    continue;
+                }
+                REF_SHIP if self.ships.contains_key(&id) => i64::from(id),
+                REF_PLANET if self.planets.contains_key(&id) => -i64::from(id) - 1,
+                _ => {
+                    out.push_str(part.split_once('>').map_or("", |(_, rest)| rest));
+                    continue;
+                }
+            };
+            out.push_str(&format!("{TAG}{own}{}", &part[n..]));
+        }
+        out
     }
 }
 
@@ -377,11 +413,13 @@ impl World {
     }
 
     /// Разговор заново, когда предложение перехватил другой: раздел зондов — сразу с новым зондом, прочее — меню станции.
-    fn talk_anew(&mut self, sid: ShipId, st: ShipId, act: &Act) -> StationTalk {
+    fn talk_anew(&mut self, sid: ShipId, st: ShipId, act: &Act, why: &str) -> StationTalk {
         let probe = matches!(act, Act::Section(Sec::ProbeYes));
+        self.script_flow.ruled = false;
         let mut t = (probe.then(|| self.section(sid, st, Sec::Probe)).flatten())
             .unwrap_or_else(|| self.station_build(sid, st, None));
-        t.text = format!("{TAKEN}\r\n{}", t.text);
+        t = self.section_ruled(t);
+        t.text = format!("{why}\r\n{}", t.text);
         t
     }
 
@@ -390,6 +428,7 @@ impl World {
     fn section_taken(&mut self, sid: ShipId, st: ShipId, sec: Sec) -> StationTalk {
         let mut t =
             (self.section(sid, st, sec)).unwrap_or_else(|| self.station_build(sid, st, None));
+        t = self.section_ruled(t);
         t.text = format!("{TAKEN}\r\n{}", t.text);
         t
     }
@@ -397,6 +436,7 @@ impl World {
     pub(crate) fn set_talk(&mut self, player: PlayerId, mut talk: StationTalk) {
         self.talk_stale.remove(&player);
         self.talk_dirty.remove(&player);
+        self.talk_aged.remove(&player);
         // Реплики скриптов на двойнике мостика — на фоне мостика.
         if talk.background.is_none()
             && let Some(sid) = self.players.get(&player).map(|p| p.ship)
@@ -418,6 +458,7 @@ impl World {
             }
             self.close_bridge(sid);
         }
+        self.page_over(sid);
         let st = self
             .ships
             .get(&sid)
@@ -428,6 +469,7 @@ impl World {
         // Сам вход на PB не заводит заново вступление в клан.
         let skip = (self.station_kind(st) == "PB").then_some("PC_part0");
         self.first_visit_launch(sid, skip);
+        self.clan_story();
         // «Разговор после хода» 1 — одноразовый: вход в разговор станции его сбрасывает, и поставленный скриптами входа.
         self.goto_gov_shown(sid);
         let talk = self.station_build(sid, st, None);
@@ -467,6 +509,8 @@ impl World {
     fn station_build_in(&mut self, sid: ShipId, st: ShipId, keep: Option<String>) -> StationTalk {
         let free = self.talk_nest <= MENU_NEST;
         let twin = self.is_bridge_twin(sid, st);
+        // Сборка главного меню: прежние правила `AddDialogBlock` сняты.
+        self.blocks_clear(sid);
         let mut said = None;
         if !twin {
             // «Далее» победного разговора ведёт в то же меню — следующая серия или приветствие.
@@ -477,9 +521,11 @@ impl World {
             }
             // Кому: только игроку скриптов партии — при возврате из строки мода `Player()` на время
             // её кода — нажавший, а диалога группы и у него быть не должно, как при входе.
+            let guest = default_script_player(self) != Some(sid);
             if free
-                && default_script_player(self) == Some(sid)
                 && let Some((i, code)) = self.group_dialog(st)
+                && (!guest || self.ai.scripts.scripts[i].owner == sid)
+                && self.script_heard(i, sid, guest)
             {
                 let buf = self
                     .run_block(i, &code, st, Some(DialogBuf::default()))
@@ -513,6 +559,7 @@ impl World {
                     blocked: false,
                     act: Act::Reply { script, reply },
                 }];
+                self.block_lines(&mut base.answers);
                 base
             }
             None => StationTalk {
@@ -549,6 +596,10 @@ impl World {
         from: usize,
         mods_only: bool,
     ) -> Option<Bound> {
+        // Сборка правительства с начала: прежние правила `AddDialogBlock` сняты.
+        if from == 0 {
+            self.blocks_clear(sid);
+        }
         if script_player(self) != Some(sid) {
             return None;
         }
@@ -557,7 +608,7 @@ impl World {
             let Some(code) = self.script_code.get(&rec.file) else {
                 continue;
             };
-            if mods_only && !code.from_mod {
+            if !self.script_heard(i, sid, mods_only) {
                 continue;
             }
             for (k, sr) in rec.stars.iter().enumerate() {
@@ -632,6 +683,9 @@ impl World {
                 ..StationTalk::default()
             }
         };
+        if !b.skip || next {
+            self.block_lines(&mut talk.answers);
+        }
         talk.planet = Some(pid);
         talk.bind = Some(b.n);
         talk
@@ -797,32 +851,38 @@ impl World {
         } else {
             Window::Station
         };
-        let mut answers = Vec::new();
+        self.script_flow.ruled = true;
+        let mut answers: Vec<TalkLine> = Vec::new();
         let mut exits = Vec::new();
         let mut main = false;
-        for choice in buf.answers {
+        for (choice, rules) in buf.answers.into_iter().zip(buf.rules) {
             let id = answers.len() as u32;
-            match choice {
+            let mut line = match choice {
                 DialogChoice::Answer(k, text) => match special_of(&text, win) {
                     // В режиме мостика `exit` закрывает его сразу.
                     (Special::Exit, None) if self.is_bridge_twin(sid, st) => {
                         return self.bridge_answer(sid, Bridge::Exit);
                     }
-                    (Special::Exit | Special::Continue, None) => exits.push(k),
-                    (Special::Main, _) => main = true,
-                    _ => answers.push(self.script_line(i, id, k, &text, win)),
+                    (Special::Exit | Special::Continue, None) => {
+                        exits.push(k);
+                        continue;
+                    }
+                    (Special::Main, _) => {
+                        main = true;
+                        continue;
+                    }
+                    _ => self.script_line(i, id, k, &text, win),
                 },
-                DialogChoice::Inject(inj) => answers.push(inj.talk_line(id)),
+                DialogChoice::Inject(inj) => inj.talk_line(id),
+            };
+            // Строка — под правилами `AddDialogBlock`, которые стояли, когда код её добавил:
+            // ExpPilotBridge, пустой склад.
+            match third::block_mode(&rules, &line.text) {
+                2.. => continue,
+                1 => line.blocked = true,
+                _ => {}
             }
-        }
-        // В реплике мода AddDialogBlock может стоять рядом с InjectAnswer
-        // (ExpPilotBridge, пустой склад). Обработать до возврата в меню:
-        // при его сборке третий блок очистит правила.
-        if !self.dialog_blocks.is_empty() {
-            self.block_lines(&mut answers);
-            for (id, line) in answers.iter_mut().enumerate() {
-                line.id = id as u32;
-            }
+            answers.push(line);
         }
         // В правительстве (станции нет) `exit` код выбора не исполняет, меню собирает вызывающий.
         if st == 0 {
@@ -951,6 +1011,51 @@ impl World {
         if line.blocked {
             return Ok(());
         }
+        self.view_restore(sid);
+        let st = talk.station;
+        let planet = talk.planet;
+        let taken = self.talk_stale.remove(&player)
+            || (planet.is_none()
+                && (self.mod_offer_changed(sid, st, &line.act)
+                    || self.talk_outdated(self.talk_dirty.get(&player), &line.act)));
+        let aged = !taken
+            && planet.is_none()
+            && self.talk_outdated(self.talk_aged.get(&player), &line.act);
+        if (taken || aged)
+            && (matches!(
+                line.act,
+                Act::Section(Sec::ProbeYes)
+                    | Act::Inject(_)
+                    | Act::Script {
+                        special: Special::Normal | Special::Snap | Special::Screen(_),
+                        ..
+                    }
+            ) || (st != 0
+                && matches!(
+                    line.act,
+                    Act::Script {
+                        special: Special::Continue | Special::TakeOff,
+                        ..
+                    }
+                )
+                || st != 0
+                    && !self.is_bridge_twin(sid, st)
+                    && matches!(
+                        line.act,
+                        Act::Script {
+                            special: Special::Exit,
+                            ..
+                        }
+                    )))
+        {
+            if aged {
+                self.step_drop();
+            }
+            let why = if aged { AGED } else { TAKEN };
+            let next = self.talk_anew(sid, st, &line.act, why);
+            self.set_talk(player, next);
+            return Ok(());
+        }
         if matches!(
             line.act,
             Act::TakeOff
@@ -961,28 +1066,18 @@ impl World {
         ) {
             self.autosave_before(player, false);
         }
-        self.view_restore(sid);
-        let st = talk.station;
-        let planet = talk.planet;
-        if (self.talk_stale.remove(&player)
-            || (planet.is_none()
-                && (self.mod_offer_changed(sid, st, &line.act)
-                    || self.talk_outdated(player, &line.act))))
+        let shared = self.players.len() > 1 && st != 0;
+        // Покупка товара издалека (терминал `ExpBK`): мод помнит выбранное, а остаток на рынке заново не проверяет.
+        self.script_flow.oversold = 0;
+        // Выбор может списать товар в следующей реплике или в коде вставки.
+        // Цель перехода скрипт вычисляет уже во время ответа.
+        let before = (shared
+            && planet.is_none()
             && matches!(
                 line.act,
-                Act::Section(Sec::ProbeYes)
-                    | Act::Inject(_)
-                    | Act::Script {
-                        special: Special::Normal | Special::Snap | Special::Screen(_),
-                        ..
-                    }
-            )
-        {
-            let next = self.talk_anew(sid, st, &line.act);
-            self.set_talk(player, next);
-            return Ok(());
-        }
-        let shared = self.players.len() > 1 && st != 0;
+                Act::Inject(_) | Act::Script { .. } | Act::Reply { .. }
+            ))
+        .then(|| Box::new(self.clone()));
         let offers = shared.then(|| self.station_offers(st));
         let left = self.gov_said(sid).cloned();
         // Диалог и его вложенное окно принадлежат тому, кто нажал строку мода.
@@ -993,11 +1088,7 @@ impl World {
             _ => None,
         };
         let old = self.script_speaker;
-        if script
-            .and_then(|i| self.ai.scripts.scripts.get(i))
-            .and_then(|s| self.script_code.get(&s.file))
-            .is_some_and(|c| c.from_mod)
-        {
+        if script.is_some_and(|i| self.script_from_mod(i) || self.script_owner(i) == sid) {
             self.script_speaker = Some(sid);
         }
         // Разговор скрипта ведёт та же привязка планеты; у вставки и перехвата привязки нет.
@@ -1014,6 +1105,8 @@ impl World {
                     ..
                 }
             );
+        self.script_flow.ruled = false;
+        let act = line.act.clone();
         let next = match line.act {
             _ if gov_exit => StationTalk {
                 exit: Some(GOV_NEXT.into()),
@@ -1022,7 +1115,10 @@ impl World {
             Act::Reply { script, reply } => self.script_reply(sid, script, st, reply),
             Act::TakeOff => self.talk_takeoff(sid, st),
             // «В ангар» идёт через кнопку раздела: заперт скриптом — ничего.
-            Act::Section(Sec::Hangar) if self.talk_locked(sid) => talk.clone(),
+            Act::Section(Sec::Hangar) if self.talk_locked(sid) => {
+                self.script_flow.ruled = true;
+                talk.clone()
+            }
             // Строка «→ меню», которую видно щелчком, — «Далее» победного разговора центра и «вопросов нет», «оставить как
             // есть» военных планов: меню с приветствием.
             Act::Section(sec) => match self.section(sid, st, sec) {
@@ -1038,6 +1134,36 @@ impl World {
             } => self.script_answer(sid, &talk, script, answer, special),
         };
         self.script_speaker = old;
+        // Сам по себе отрицательный запас допустим. Сделка требует ещё списания
+        // денег игрока или выдачи ему товара этого вида.
+        let below = std::mem::take(&mut self.script_flow.oversold);
+        let received = |w: &World, k: usize| {
+            let cargo = w.ships.get(&sid).map_or(0, |s| s.ai.cargo[k].count);
+            let mates = w.store_mates(sid);
+            i64::from(cargo)
+                + w.storage
+                    .iter()
+                    .filter(|g| usize::from(g.kind) == k && mates.contains(&g.ship))
+                    .map(|g| i64::from(g.count))
+                    .sum::<i64>()
+        };
+        let purse = |w: &World| w.ships.get(&sid).map(|s| s.ai.money);
+        if let Some(was) = before
+            && below != 0
+            && !self.modal.asking()
+            && (purse(self).zip(purse(&was)).is_some_and(|(a, b)| a < b)
+                || (0..8).any(|k| below & (1 << k) != 0 && received(self, k) > received(&was, k)))
+        {
+            *self = *was;
+            let next = self.talk_anew(sid, st, &act, SOLD_OUT);
+            self.set_talk(player, next);
+            return Ok(());
+        }
+        let next = if st == 0 {
+            next
+        } else {
+            self.section_ruled(next)
+        };
         if let Some(was) = offers.flatten()
             && let Some(now) = self.station_offers(st)
             && was != now
@@ -1135,6 +1261,7 @@ impl World {
                     && matches!(w.as_str(), "hangar" | "goods" | "exit_news")
                     && self.talk_locked(sid) =>
             {
+                self.script_flow.ruled = true;
                 talk.clone()
             }
             Special::Screen(w) => StationTalk {

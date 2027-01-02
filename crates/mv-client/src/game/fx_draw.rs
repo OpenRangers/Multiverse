@@ -207,7 +207,8 @@ impl Game {
                     self.fx.item_effect(
                         Some(id),
                         (e.x, e.y),
-                        if method == 7 { now } else { at },
+                        // Способ 6 — 10 тиков от начала эффекта, способ 7 — сразу.
+                        now,
                         method,
                         false,
                         by,
@@ -229,7 +230,7 @@ impl Game {
                             }
                         }
                         7 => hide(now, 0),
-                        6 => hide(at, 10),
+                        6 => hide(now, 10),
                         _ => {
                             let big = method == 4
                                 || (method == 0
@@ -1340,7 +1341,7 @@ impl Game {
             let (x, y) = self.to_screen(gfx, p.x, p.y);
             if (0.0..=w).contains(&x)
                 && (0.0..=h).contains(&y)
-                && let Some(snd) = self.sounds_of(s.sound_look(), s.palette).0
+                && let Some(snd) = self.sounds_of(s.look, s.palette).0
             {
                 play.push(snd);
             }
@@ -1369,8 +1370,7 @@ impl Game {
                 continue;
             }
             let killer = self.fx.shots.iter().find(|s| s.to == ship && s.killed);
-            let (look, pal) =
-                killer.map_or((ShotEffect::NoGraph, 0), |s| (s.sound_look(), s.palette));
+            let (look, pal) = killer.map_or((ShotEffect::NoGraph, 0), |s| (s.look, s.palette));
             if let Some(snd) = self.sounds_of(look, pal).1 {
                 play.push(snd);
             }
@@ -1472,7 +1472,7 @@ type Ends = (Point, Point);
 #[derive(Clone, Copy)]
 enum TraceSource<'a> {
     Today(usize),
-    Old(&'a super::fx_particles::Traces, usize),
+    Old(&'a super::fx_particles::Traces, usize, u32),
 }
 
 type Hull = (mv_proto::ShipInfo, Arc<super::scene::ShipArt>);
@@ -1489,10 +1489,20 @@ struct Wreck {
 /// не подменяем отслужившие дорожки объектами с теми же ID в новых сутках.
 pub(super) struct Tail {
     past: Past,
-    shots: Vec<(usize, Shot, Ends)>,
+    shots: Vec<TailShot>,
     booms: Vec<Wreck>,
     blasts: Vec<super::fx::Blast>,
     traces: super::fx_particles::Traces,
+}
+
+/// Снаряд летит по шагам плёнки. Вспышка и число урона идут независимо от растяжки
+/// и к границе суток могут опережать снаряд на разное число тактов.
+struct TailShot {
+    index: usize,
+    shot: Shot,
+    ends: Ends,
+    flash: u32,
+    number: u32,
 }
 
 /// Число урона кадра: сколько тактов назад поставлен его эффект, выстрел, точка цели, сдвиг и свой цвет.
@@ -1559,6 +1569,27 @@ pub(super) struct Carry {
 }
 
 impl Tail {
+    /// На границе суток сохранить прожитые такты каждой анимации. Звук уже учтён,
+    /// поэтому эти такты не входят в интервал новых звуков.
+    fn carry_explosions(&mut self, t: u32, tick: f64, stretch: f64) {
+        if stretch <= 1. {
+            return;
+        }
+        let carry = |start, lead: &mut Lead| {
+            let shown = super::flow_film::anim_tick(start, t, tick, stretch);
+            if shown > t {
+                lead.add(t, shown - t);
+                lead.heard();
+            }
+        };
+        for b in &mut self.blasts {
+            carry(b.start, &mut b.lead);
+        }
+        for w in &mut self.booms {
+            carry(w.boom.start, &mut w.boom.lead);
+        }
+    }
+
     /// Взрыв корабля в хвосте.
     pub(super) fn has_boom(&self, ship: u32) -> bool {
         self.booms.iter().any(|w| w.boom.ship == ship)
@@ -1578,14 +1609,14 @@ impl Tail {
         })
     }
     fn prune(&mut self, t: u32, c: &FxClock) -> bool {
-        self.shots.retain(|(_, s, _)| s.end(c) > t);
+        self.shots.retain(|s| s.shot.end(c) > t);
         self.booms.retain(|w| w.boom.end() > t);
         self.blasts.retain(|b| b.end() > t);
         !(self.shots.is_empty() && self.booms.is_empty() && self.blasts.is_empty())
     }
 
     fn dismiss(&mut self) {
-        self.shots.retain(|(_, s, _)| !s.has_projectile());
+        self.shots.retain(|s| !s.shot.has_projectile());
         self.booms
             .retain(|w| !super::fx::has_projectile(w.weapon.0));
         self.blasts.retain(|b| !b.projectile);
@@ -1628,7 +1659,7 @@ impl Game {
                 let mut dots = Vec::new();
                 match trace {
                     TraceSource::Today(index) => self.traces.draw(index, pa, &mut dots),
-                    TraceSource::Old(traces, index) => traces.draw(index, pa, &mut dots),
+                    TraceSource::Old(traces, index, _) => traces.draw(index, pa, &mut dots),
                 }
                 let length = (b.0 - a.0).hypot(b.1 - a.1);
                 let dir = if length > 0. {
@@ -1647,7 +1678,7 @@ impl Game {
                 let left = s.hit.and_then(|v| clock.left(v)).unwrap_or(0);
                 self.fx_t(s.flash_start(left), t)
             }
-            TraceSource::Old(..) => t,
+            TraceSource::Old(_, _, flash) => t.saturating_add(flash),
         };
         self.draw_flash(gfx, out, s, t, (a, b), clock);
     }
@@ -1673,8 +1704,11 @@ impl Game {
         let day = self.day_clock().1;
         let t = self.fx_tick().max(u32::from(FRAMES - 1));
         for mut s in std::mem::take(&mut self.script_shots) {
-            if s.end(&self.fx_clock(&s.past)) > s.past.elapsed().saturating_add(t) {
-                s.past.add(&day, t);
+            let age = self.script_tick(&s, t);
+            if s.end(&self.fx_clock(&s.past)) > age {
+                // У каждого эффекта скрипта своя история часов.
+                s.past
+                    .add(&day, if s.past.elapsed() == 0 { age.max(t) } else { t });
                 c.shots.push(s);
             }
         }
@@ -1717,7 +1751,16 @@ impl Game {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.end(&clock) > t)
-            .filter_map(|(i, s)| Some((i, s.clone(), self.shot_ends(s, FRAMES - 1)?)))
+            .filter_map(|(index, s)| {
+                let left = s.hit.and_then(|v| clock.left(v)).unwrap_or(0);
+                Some(TailShot {
+                    index,
+                    shot: s.clone(),
+                    ends: self.shot_ends(s, FRAMES - 1)?,
+                    flash: self.fx_t(s.flash_start(left), t).saturating_sub(t),
+                    number: self.fx_t(s.start, t).saturating_sub(t),
+                })
+            })
             .collect();
         let booms = self
             .fx
@@ -1730,7 +1773,7 @@ impl Game {
                     .shots
                     .iter()
                     .find(|s| s.killed && s.to_kind == mv_film::TO_SHIP && s.to == bm.ship)
-                    .map_or((ShotEffect::NoGraph, 0), |s| (s.sound_look(), s.palette));
+                    .map_or((ShotEffect::NoGraph, 0), |s| (s.look, s.palette));
                 Some(Wreck {
                     pose: pos,
                     at: self.boom_spot(bm, &pos),
@@ -1747,6 +1790,7 @@ impl Game {
             blasts: self.fx.blasts.clone(),
             traces: self.traces.clone(),
         };
+        a.carry_explosions(t, self.tick_f(), self.stretch_now());
         if a.prune(t, &clock) {
             a.past.add(&day, t);
             old.push(a);
@@ -1767,11 +1811,12 @@ impl Game {
             }
             a.traces.advance(t);
             let age = |born: u32| i64::from(t) - i64::from(born);
-            for (i, s, ends) in &a.shots {
+            for old in &a.shots {
+                let (s, ends) = (&old.shot, old.ends);
                 pile.part(age(s.start));
-                let trace = (TraceSource::Old(&a.traces, *i), &clock);
-                self.shot_picture(gfx, &mut pile.draws, s, t, *ends, trace);
-                if let Some(shift) = s.number_shift(t, &clock) {
+                let trace = (TraceSource::Old(&a.traces, old.index, old.flash), &clock);
+                self.shot_picture(gfx, &mut pile.draws, s, t, ends, trace);
+                if let Some(shift) = s.number_shift(t.saturating_add(old.number), &clock) {
                     numbers.push(Number {
                         age: age(s.start),
                         shot: s.clone(),

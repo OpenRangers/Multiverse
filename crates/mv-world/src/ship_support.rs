@@ -423,9 +423,10 @@ impl World {
         self.repair_offer(me, k, c, "Eq", Sup::EqYes)
     }
 
-    /// Ошметки игрока: бесполезные предметы доминаторов в трюме, кроме нужных его квестам на доставку. Итог — номер,
+    /// Ошметки игрока: бесполезные предметы доминаторов в трюме, кроме нужных его квестам на доставку — предмет с любой
+    /// привязкой к скрипту грузом квеста не считается. Итог — номер,
     /// цена приёма (`Round(1,5 · цена)`, если исследование серии не готово и серия не закрыта) и «дорогой».
-    fn remains(&self, me: ShipId) -> Vec<(u32, u32, bool)> {
+    pub(crate) fn remains(&self, me: ShipId) -> Vec<(u32, u32, bool)> {
         let s = &self.ships[&me];
         let letters = &self.rules.quests.letters;
         let needed: Vec<&str> =
@@ -442,7 +443,9 @@ impl World {
             .equipment
             .iter()
             .filter(|i| dominator_remains(i) && !i.installed)
-            .filter(|i| !needed.contains(&i.name.as_str()))
+            .filter(|i| {
+                !needed.contains(&i.name.as_str()) || crate::ai::buy::script_link(self, i).is_some()
+            })
             .map(|i| {
                 let c = usize::from(i.dom_series);
                 let cool = c < 3 && self.series_open(c);

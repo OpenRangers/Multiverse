@@ -75,6 +75,7 @@ impl World {
         match series {
             None if s.look.chameleon => {
                 s.look.chameleon = false;
+                s.look.drawn_mask = None;
                 let star = s.star;
                 self.assign_targets_where(star, true, |w, x| {
                     matches!(
@@ -95,6 +96,7 @@ impl World {
                 s.look.chameleon = true;
                 s.look.chameleon_series = c as u8;
                 s.look.chameleon_kind = chameleon_kind(s, self.rules.hull_average_size);
+                s.look.drawn_mask = None;
             }
         }
         Ok(())
@@ -103,12 +105,16 @@ impl World {
     /// Смена корпуса под маскировкой — облик заново.
     pub(crate) fn chameleon_relook(&mut self, sid: ShipId) {
         let avg = self.rules.hull_average_size;
-        if let Some(s) = self.ships.get_mut(&sid).filter(|s| s.look.chameleon) {
-            s.look.chameleon_kind = chameleon_kind(s, avg);
+        if let Some(s) = self.ships.get_mut(&sid) {
+            s.look.drawn_mask = None;
+            if s.look.chameleon {
+                s.look.chameleon_kind = chameleon_kind(s, avg);
+            }
         }
     }
 
     /// Цены заряда серий 0…2 у станции `st` для игрока `sid`: база по владельцу станции (нет станции — пираты).
+    /// Итог каждого действия — `f32`.
     pub fn chameleon_prices(&self, sid: ShipId, st: ShipId) -> [i64; 3] {
         let owner = self
             .ships
@@ -122,14 +128,15 @@ impl World {
             .get(&sid)
             .map_or([0; 3], |s| s.ai.chameleon_charges);
         std::array::from_fn(|i| {
-            let c = base
+            let r = |x: f64| f64::from(x as f32);
+            let c = r(base
                 * [
                     self.rules.balance.station_service.blazer,
                     self.rules.balance.station_service.keller,
                     self.rules.balance.station_service.terron,
-                ][i];
-            round_even(c + f64::from(charges[i]) * c * self.rules.balance.station_service.extra)
-                as i64
+                ][i]);
+            let extra = self.rules.balance.station_service.extra;
+            round_even(r(c + r(r(f64::from(charges[i]) * c) * extra))) as i64
         })
     }
 

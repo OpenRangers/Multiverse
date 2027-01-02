@@ -324,6 +324,8 @@ impl Audio {
             let mut groups: std::collections::BTreeMap<u32, Arc<AtomicUsize>> =
                 std::collections::BTreeMap::new();
             let mut lost = out.lost();
+            // Громкость звуков, с которой звучат петли.
+            let mut heard = SFX_PM.load(Ordering::Relaxed);
             use rodio::Source;
             loop {
                 let mut wait = deadline.saturating_duration_since(Instant::now());
@@ -351,6 +353,10 @@ impl Audio {
                         simple.store(false, Ordering::Relaxed);
                         simple = Arc::new(std::sync::atomic::AtomicBool::new(true));
                     }
+                }
+                // Источник стоит, и новой громкости петле никто не пришлёт — а настройку сменили.
+                let volume = SFX_PM.load(Ordering::Relaxed);
+                if quiet != was_quiet || std::mem::replace(&mut heard, volume) != volume {
                     for (_, s, vol) in loops.values() {
                         s.set_volume(loop_volume(quiet, sfx, *vol));
                     }

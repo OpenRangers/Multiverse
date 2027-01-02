@@ -30,7 +30,9 @@ impl BattleMods {
         let set = Settings::load();
         let saved = (!set.kit.is_empty()).then(|| PathBuf::from(&set.kit));
         let root = kit::candidates(saved.as_deref(), game).into_iter().next();
-        Self::with_root(root, &set.mods, kit::server())
+        let mut group = Self::with_root(root, &set.mods, kit::server());
+        group.note = set.read_error.unwrap_or_default();
+        group
     }
 
     /// Группа над комплектом `root` с выбором `picks`, сервер — `server`.
@@ -89,6 +91,18 @@ impl BattleMods {
 
     /// Соединение с библиотекой сервера — один раз за окно (комплект найден).
     pub fn connect(&mut self) {
+        self.auto_connect(Self::connect_live);
+    }
+
+    /// Открытие окна в тестах не подключается к серверу игрока. Сетевая проверка
+    /// вызывает connect_live явно с отдельным профилем.
+    fn auto_connect(&mut self, connect: impl FnOnce(&mut Self)) {
+        if !cfg!(test) {
+            connect(self);
+        }
+    }
+
+    pub(crate) fn connect_live(&mut self) {
         if self.tried {
             return;
         }
@@ -217,14 +231,14 @@ impl BattleMods {
     }
 
     /// «Применить» окна: выбор — в настройки боёв, если сменился.
-    pub fn save(&self) {
+    pub fn save(&self) -> Result<(), String> {
         if !self.changed() {
-            return;
+            return Ok(());
         }
         let mut s = Settings::load();
         s.mods = self.cat().ordered(&self.edit).join(",");
         println!("моды боёв: выбор «{}»", s.mods);
-        s.save();
+        s.save()
     }
 
     /// Подпись размера мода библиотеки.

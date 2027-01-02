@@ -2,8 +2,8 @@
 //! признаком флагмана — импульсные щиты, энергия, перехватчики.
 //!
 //! - **Корпус** — [`Capital`] в предмете-корпусе; ставит его скрипт `CapitalShipStats`.
-//! - **Сутки корабля** ([`World::flagships_energy`], после дней напарников): восстановление энергии.
-//! - **Сутки звезды** ([`World::flagships_launch`], первым делом): выпуск перехватчиков по ручной цели или стратегии.
+//! - **Сутки корабля** ([`World::flagships_energy`], у игрока сразу после дроида): восстановление энергии.
+//! - **Сутки звезды** ([`World::launch_and_wear`], первым делом): выпуск перехватчиков по ручной цели или стратегии.
 //!   Цель получает «заходов» и источник.
 //! - **Бой звезды** (`combat.rs`): удары на шагах `S div 5`, `2 · (S div 5)`, `3 · (S div 5)`, расход энергии источника на
 //!   `4 · (S div 5)`; импульсные щиты — в защите и поглощении попадания.
@@ -107,6 +107,12 @@ pub fn under_swarm(s: &Ship) -> bool {
     s.ai.swarm.0 > 0
 }
 
+/// Перехватчики на корабле: `passes` заходов от корабля `source`; нет заходов или источника — `(0, 0)`.
+pub(crate) fn set_swarm(t: &mut Ship, passes: i32, source: ShipId) {
+    t.ai.swarm = (passes, source);
+    t.ai.swarm_paid = false;
+}
+
 /// `remap(техника корпуса; 0, 6 → 1, 2)`.
 fn tech_factor(w: &World, s: &Ship) -> f64 {
     let cfg = &w.rules.balance.swarm;
@@ -158,28 +164,40 @@ impl World {
             .collect()
     }
 
-    /// Приток энергии флагманов звезды.
+    /// Приток энергии флагмана. У игрока — сразу после ремонта,
+    /// пока действуют стимуляторы начавшихся суток.
+    pub(crate) fn charge_flagship(&mut self, id: ShipId) {
+        let Some(s) = self.ships.get(&id).filter(|s| capital(s).is_some()) else {
+            return;
+        };
+        let add = energy_gain(self, s);
+        if let Some(c) = self.ships.get_mut(&id).and_then(capital_mut)
+            && c.energy < c.energy_max
+        {
+            c.energy = c.energy_max.min(c.energy + add);
+        }
+    }
+
+    /// Игроки получили заряд в собственных сутках, включая подготовку и стазис.
     pub(crate) fn flagships_energy(&mut self, star: StarId) {
         for id in self.flagships(star) {
-            let add = energy_gain(self, &self.ships[&id]);
-            if let Some(c) = self.ships.get_mut(&id).and_then(capital_mut)
-                && c.energy < c.energy_max
-            {
-                c.energy = c.energy_max.min(c.energy + add);
+            if !self.has_player_day(id) {
+                self.charge_flagship(id);
             }
         }
     }
 
-    /// Выпуск перехватчиков флагманов звезды — перед боем тех же суток, по порядку списка кораблей; положения — ещё до
-    /// движения. Ручная цель снимается каждые сутки, и без выпуска тоже.
-    pub(crate) fn flagships_launch(&mut self, star: StarId) {
-        let mut ids = self.flagships(star);
-        ids.sort_by_key(|id| (self.ships[id].list_pos, *id));
-        for id in ids {
-            self.launch_interceptors(id);
-            if let Some(c) = self.ships.get_mut(&id).and_then(capital_mut) {
-                c.target = 0;
+    /// После построения путей в порядке списка звезды: выпуск перехватчиков,
+    /// затем износ двигателя и артефакта форсажа у того же корабля.
+    pub(crate) fn launch_and_wear(&mut self, ids: &[ShipId]) {
+        for &id in ids {
+            if self.ships.get(&id).and_then(capital).is_some() {
+                self.launch_interceptors(id);
+                if let Some(c) = self.ships.get_mut(&id).and_then(capital_mut) {
+                    c.target = 0;
+                }
             }
+            self.afterburner_wear(&[id]);
         }
     }
 
@@ -210,7 +228,7 @@ impl World {
             cm.energy -= cm.deploy_cost_with(&self.rules.balance.swarm);
         }
         if let Some(t) = self.ships.get_mut(&t) {
-            t.ai.swarm = (i32::from(c.passes_with(&self.rules.balance.swarm)), id);
+            set_swarm(t, i32::from(c.passes_with(&self.rules.balance.swarm)), id);
         }
         self.script_log
             .push(format!("флагман {id}: перехватчики на {t}"));
@@ -252,16 +270,23 @@ impl World {
         if strategy == STRATEGY_MANUAL || usize::from(strategy) >= STRATEGY_KEYS.len() {
             return None;
         }
+        use crate::ai::power;
         let s = self.ships.get(&id)?;
         let v = crate::ai::view::View::new(self);
+        // Сила и коэффициент защиты цели — запомненные при последнем пересчёте её показателей, броня — из записи корпуса:
+        // без бонуса «корпус», артефактов брони и кислоты. Манёвр — действующий.
         let score = |t: &Ship| -> f64 {
             let hp = hull(t).map_or(0, |h| h.hp);
             let d = (t.x - s.x).hypot(t.y - s.y);
             match strategy {
                 1 => f64::from(hp),
                 2 => -f64::from(hp),
-                3 => crate::ai::power::strength(&v, t),
+                3 => (t.ai.measures)
+                    .map_or_else(|| power::strength(&v, t), |m| f64::from(m.strength)),
                 4 => {
+                    let k = (t.ai.measures.and_then(|m| m.defense))
+                        .map_or_else(|| power::defense_k_of(self, t), f64::from);
+                    let armor = hull(t).map_or(0, |h| h.armor);
                     let man = f64::from(crate::ai::buy::skill_of(self, t, 1));
                     -(remap(
                         man,
@@ -270,8 +295,8 @@ impl World {
                         self.rules.balance.swarm.high,
                         self.rules.balance.swarm.low,
                     ) * self.rules.balance.swarm.weight
-                        * crate::ai::power::defense_k_of(self, t)
-                        - crate::ai::power::armor_of(self, t))
+                        * k
+                        - f64::from(armor))
                 }
                 5 => -d,
                 _ => d,
@@ -301,15 +326,24 @@ impl World {
     /// Отозвать перехватчики с корабля `t`: заходов 0, источник пуст.
     pub(crate) fn call_off(&mut self, t: ShipId) {
         if let Some(t) = self.ships.get_mut(&t) {
-            t.ai.swarm = (0, 0);
+            set_swarm(t, 0, 0);
         }
     }
 
-    /// Гибель корабля `id`: перехватчики от него и на него сбрасываются.
     pub(crate) fn swarm_forget(&mut self, id: ShipId) {
+        let player = self.ships.get(&id).is_some_and(crate::death::human);
         for t in self.ships.values_mut() {
-            if t.id == id || t.ai.swarm.1 == id {
-                t.ai.swarm = (0, 0);
+            if t.id == id {
+                set_swarm(t, 0, 0);
+            } else if t.ai.swarm.1 == id {
+                let passes = t.ai.swarm.0;
+                set_swarm(t, passes, 0);
+                t.ai.swarm_paid = player && passes > 0;
+            }
+            if let Some(c) = capital_mut(t)
+                && c.target == id
+            {
+                c.target = 0;
             }
         }
     }

@@ -204,17 +204,17 @@ impl World {
             .map(|s| s.ai.faction_name.clone())
         {
             format!("Planet.{f}.Info.TextAboutPlanet")
-        } else if !inhabited {
-            "Planet.NotCivil.Info.TextAboutPlanet".to_string()
         } else if p.owner == 5 {
             "Planet.Kling.Info.TextAboutPlanet".to_string()
+        } else if !inhabited {
+            "Planet.NotCivil.Info.TextAboutPlanet".to_string()
         } else {
             "Planet.Civil.Info.TextAboutPlanet".to_string()
         };
         let text = self.lines_opt(&key).unwrap_or_default();
         let done = self.explored(me.id, pid);
         let cells = |i: usize| {
-            let n = (p.surface[i] - done[i / 2]).max(0);
+            let n = (i64::from(p.surface[i]) - i64::from(done[i / 2])).max(0);
             if n == 0 {
                 "-".to_string()
             } else {
@@ -369,7 +369,22 @@ impl World {
     /// карточки магазина жёлтым); у снаряжения 43…68 и 73 — новой строкой надёжность по хрупкости.
     fn item_summary(&self, it: &GearItem) -> String {
         let v = View::new(self);
-        let c = crate::card::card(&v, it);
+        let c = crate::card::view_card(&v, it);
+        let adds = crate::card::module_adds(&v, it);
+        let signed = |s: &str| {
+            let color = if s.starts_with('-') {
+                "255,0,0"
+            } else {
+                "0,255,0"
+            };
+            format!("<color={color}>{s}</color>")
+        };
+        let gun_add = |name: &str| {
+            c.gun_add
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or_else(String::new, |(_, s)| signed(s))
+        };
         let val = |label: &str| {
             c.stats
                 .iter()
@@ -377,33 +392,33 @@ impl World {
                 .map_or(0, |s| s.value.round_ties_even() as i64)
         };
         let one = |key: &str, label: &str| {
-            let value = val(label);
+            let (mm, special) = adds
+                .iter()
+                .find(|(n, _, _)| n == label)
+                .map_or((0, 0), |(_, m, s)| (*m, *s));
+            // Для сканера и защиты показатель карточки уже без обычного модуля.
+            let value = val(label) - if label == "Percent" { 0 } else { i64::from(mm) };
             let mut text = y(&value.to_string());
-            if matches!(label, "Speed" | "Parsec") || key == "Defend" {
-                if let Some(level) = c
+            if (matches!(label, "Speed" | "Parsec") || key == "Defend")
+                && let Some(level) = c
                     .stats
                     .iter()
                     .find(|s| s.label == label)
                     .and_then(|s| s.level)
-                {
-                    let base = level.round_ties_even() as i64;
-                    if value != base {
-                        let color = if value > base { "0,255,0" } else { "255,0,0" };
-                        text = format!("<color={color}>{value}</color>");
-                    }
-                }
-                let b = self.item_bonus(
-                    it,
-                    match label {
-                        "Speed" => "bonSpeed",
-                        "Percent" => "bonDef",
-                        _ => "bonJump",
-                    },
-                );
-                if b != 0 {
-                    text.push_str(&format!("<color=255,167,84>{b:+}</color>"));
+            {
+                let base = level.round_ties_even() as i64;
+                if value != base {
+                    let color = if value > base { "0,255,0" } else { "255,0,0" };
+                    text = format!("<color={color}>{value}</color>");
                 }
             }
+            if mm != 0 {
+                text.push_str(&signed(&format!("{mm:+}")));
+            }
+            if special != 0 {
+                text.push_str(&format!("<color=255,167,84>{special:+}</color>"));
+            }
+            text.push_str(&gun_add(label));
             self.sl(&format!("FormInfo.Equipment.{key}"))
                 .replace("<val>", &text)
         };
@@ -439,11 +454,12 @@ impl World {
             k if (crate::speed::WEAPON_FIRST..=crate::speed::WEAPON_LAST).contains(&k) => {
                 let (lo, hi) = (val("MinDamage"), val("MaxDamage"));
                 let dmg = self.sl("FormInfo.Equipment.Damage");
-                let dmg = if lo == hi {
-                    dmg.replace("<min>-<max>", &y(&hi.to_string()))
+                let top = format!("{}{}", y(&hi.to_string()), gun_add("Bonus"));
+                let dmg = if self.gun_marks(it) & crate::combat_events::mark::NO_DELTA != 0 {
+                    dmg.replace("<min>-<max>", &top)
                 } else {
                     dmg.replace("<min>", &y(&lo.to_string()))
-                        .replace("<max>", &y(&hi.to_string()))
+                        .replace("<max>", &top)
                 };
                 let mut v = vec![dmg, one("Radius", "Radius")];
                 // Особый модуль без текста замены — «Модификация: <имя>» новой строкой.
@@ -588,7 +604,7 @@ impl Q<'_> {
     fn races(&self) -> Vec<i32> {
         let v: Vec<i32> = RACE_NAMES
             .iter()
-            .filter(|(n, _)| !self.on(n))
+            .filter(|(n, r)| (self.q.cat != 11 || *r != OWNER_PIRATES) && !self.on(n))
             .map(|&(_, r)| r)
             .collect();
         if v.is_empty() { vec![OWNER_PIRATES] } else { v }
@@ -669,13 +685,13 @@ impl World {
         out
     }
 
-    /// Навык торговли игрока для цен продажи: навык пилота и бонусы снаряжения, 0…6.
+    /// Тот же навык с поправками здоровья, что и за прилавком.
     fn search_trade(&self, s: &Ship) -> usize {
-        (i32::from(s.ai.skills[3]) + self.ship_bonus(s, "bonSkill4")).clamp(0, 6) as usize
+        self.trade_skill(s) as usize
     }
 
-    fn banned_on(&self, p: &Planet, g: usize) -> bool {
-        p.owner != OWNER_PIRATES && !crate::planetcmd::legal(p, g)
+    fn banned_on(&self, p: &Planet, g: usize, me: &Ship) -> bool {
+        !crate::planetcmd::legal_for(p, g, me)
     }
 
     /// Значок в поиске. Для всей семёрки
@@ -774,7 +790,7 @@ impl World {
                     let trade = self.search_trade(me);
                     text.push_str(&self.goods_lines(
                         &p.econ.market,
-                        &|g| self.banned_on(p, g),
+                        &|g| self.banned_on(p, g, me),
                         trade,
                         &|_| true,
                     ));
@@ -1048,7 +1064,7 @@ impl World {
                 let flags_ok = (marks & crate::combat_events::mark::ENERGY == 0 || q.on("TypeEne"))
                     && (marks & crate::combat_events::mark::SPLINTER == 0 || q.on("TypeOsk"))
                     && (!info.is_some_and(|(shot, ..)| shot.ammo()) || q.on("TypeRak"));
-                let no_delta = info.is_some_and(|(_, _, f)| f & crate::ai::buy::NO_DELTA != 0);
+                let no_delta = self.gun_marks(it) & crate::combat_events::mark::NO_DELTA != 0;
                 let dmg_min = if no_delta {
                     it.dmg_max.max(it.dmg_min)
                 } else {
@@ -1237,7 +1253,7 @@ impl World {
             }
             let e = self.search_entry(c, me);
             if let Cand::Ship(id) = c
-                && e.kind == kind::SHIP
+                && (e.kind == kind::SHIP || self.search_ship(id).ai.no_landing)
             {
                 ships.push(id);
             }
@@ -1251,8 +1267,10 @@ impl World {
                 continue;
             }
             take(Cand::Star(st), &mut out, &mut ships);
-            for id in view.ships_in(st) {
-                let s = &self.ships[id];
+            // В отличие от местных действий поиск видит и корабли, летящие в эту звезду.
+            let mut ordered: Vec<_> = self.ships.in_star(st).collect();
+            ordered.sort_unstable_by_key(|s| (s.list_pos, s.id));
+            for s in ordered {
                 if s.planet
                     .and_then(|p| self.planets.get(&p))
                     .is_some_and(|p| p.owner == 6)
@@ -1343,7 +1361,7 @@ impl World {
             }
             for pid in &star.planets {
                 if out.len() >= limit {
-                    break;
+                    return (out, Vec::new(), false);
                 }
                 let Some(p) = self.planets.get(pid) else {
                     continue;
@@ -1362,7 +1380,7 @@ impl World {
                     text.push_str(&about);
                 }
                 text.push_str(
-                    &self.goods_lines(m, &|g| self.banned_on(p, g), trade, &|i| fits(m, i)),
+                    &self.goods_lines(m, &|g| self.banned_on(p, g, me), trade, &|i| fits(m, i)),
                 );
                 out.push(SearchEntry {
                     slots: None,
@@ -1377,7 +1395,7 @@ impl World {
             }
             // Станции — по списку кораблей звезды.
             let mut stations: Vec<&Ship> = (self.ships.in_star(st))
-                .filter(|s| s.is_station() && !s.hyper)
+                .filter(|s| s.is_station())
                 .collect();
             stations.sort_unstable_by_key(|s| (s.list_pos, s.id));
             for s in stations {

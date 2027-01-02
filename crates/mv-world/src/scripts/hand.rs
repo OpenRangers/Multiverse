@@ -230,13 +230,27 @@ impl Host<'_> {
         {
             self.w.return_hand();
         }
+        // До создания дыры проверяем возможность списания. Магазин, находки
+        // и хранилище доступны поиску, но применять там артефакт нельзя.
+        if !self.w.ai.script_items.contains_key(&id)
+            && !self.w.ships[&sid]
+                .gear
+                .equipment
+                .iter()
+                .chain(&self.w.ships[&sid].gear.artifacts)
+                .any(|it| it.id == id)
+        {
+            return none;
+        }
         let Some(hole) = self.w.open_black_hole(sid) else {
             return none;
         };
-        if let Some(it) = self.take_anywhere(id) {
-            self.w.refresh(sid);
-            self.w.destroyed_gear(&it);
-        }
+        let Some(it) = self.take_anywhere(id) else {
+            self.w.holes.remove(&hole);
+            return none;
+        };
+        self.w.refresh(sid);
+        self.w.destroyed_gear(&it);
         Value::Dword(super::api_more::REF_HOLE | hole)
     }
 
@@ -263,7 +277,8 @@ impl Host<'_> {
             self.w.return_hand();
         }
         let packed = self.w.drone_records.get(&id).map(|d| d.id);
-        let open = self.w.ships[&sid].in_space();
+        let s = &self.w.ships[&sid];
+        let open = s.in_space() && s.docked.is_none();
         match self.w.release_player_drone(sid, id) {
             Ok(()) => {
                 self.w.refresh(sid);
@@ -274,9 +289,6 @@ impl Host<'_> {
             }
             Err(crate::cmd::Reject::NoHangarPlace) => {
                 self.sound_note("Sound.NoMoney", "FormShip.NotUseTranclucator")
-            }
-            Err(crate::cmd::Reject::OnlyInSpace) => {
-                self.sound_note("Sound.NoMoney", "FormShip.UseOnlyInSpace")
             }
             Err(_) => return Value::Empty,
         }

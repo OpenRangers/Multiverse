@@ -280,9 +280,7 @@ pub fn sell_overload(
                 t.deals[1] = t.deals[1].saturating_add(1);
                 sale_price_with(&v.w.rules.balance.factors, &m[k], level) * i64::from(n)
             }
-            None => i64::from(rd(
-                f64::from(t.cargo[k].cost) / f64::from(have) * f64::from(n)
-            )),
+            None => i64::from(crate::death::drop_price(&t.cargo[k], n)),
         };
         money += sum;
         if p.is_some_and(|p| !crate::planetcmd::legal_for(p, k, s)) {
@@ -294,9 +292,8 @@ pub fn sell_overload(
             n,
             sum,
         });
-        t.cargo[k].cost = (f64::from(t.cargo[k].cost) * keep).round_ties_even() as i32;
         t.cargo[k].paid = (f64::from(t.cargo[k].paid) * keep).round_ties_even() as u32;
-        t.cargo[k].count -= n;
+        crate::death::take_cargo(&mut t.cargo[k], n);
         t.weight = t.weight.saturating_sub(n);
         free += i64::from(n);
         any = true;

@@ -1,5 +1,5 @@
 use crate::forms::{Form, Kind, Rect, build, draw::push_clipped, res::Res};
-use crate::gfx::{Draw, Gfx, TexId};
+use crate::gfx::{Draw, Gfx, OwnTex};
 
 const STEP_MS: u64 = 20;
 const STEP: f64 = 0.008;
@@ -115,7 +115,7 @@ pub struct Film {
     us: u32,
     frames: u32,
     t0: Option<u64>,
-    tex: Option<TexId>,
+    tex: OwnTex,
     applied: Option<u32>,
     /// Ролик кончился: виден последний кадр, ход перелёта идёт.
     ended: bool,
@@ -135,7 +135,7 @@ impl Film {
                 us,
                 frames,
                 t0: None,
-                tex: None,
+                tex: OwnTex::default(),
                 applied: None,
                 ended: false,
             },
@@ -203,14 +203,14 @@ fn bar_images() -> impl Iterator<Item = String> {
 
 /// Части полосы не зависят от ещё неизвестного дня вылета. Пока
 /// корабль летит к границе, их можно раскодировать в очереди формы.
-pub fn prepare_bar(res: &mut Res) {
+pub fn prepare_bar(res: &mut Res, size: (i32, i32)) {
     let Some(f) = build::build(&res.cfg, "Jump") else {
         return;
     };
     let shutters = has_shutters(&f) && super::settings::live().anim_change_form;
     let mut request = |name: &str| {
         if let Some(image) = f.find(name).and_then(|id| f.nodes[id].param("Image")) {
-            res.pic(crate::forms::layout::key_of(image));
+            res.preload_key(size, crate::forms::layout::key_of(image));
         }
     };
     if shutters {
@@ -292,7 +292,7 @@ pub fn open_screen(
                 .and_then(|id| f.nodes[id].param("Image"))
                 .map(|v| crate::forms::layout::key_of(v).to_string());
             if let Some(k) = key {
-                res.load_sync(&k);
+                res.load_sync(&crate::forms::draw::screen_key(f.size, &k));
             }
         }
         set_shutters(&mut f, 0.0);
@@ -374,11 +374,11 @@ impl Jump {
         if film.applied != Some(k)
             && let Some((index, im)) = film.vid.take_frame(k)
         {
-            film.tex = Some(gfx.video_frame(film.tex, im));
+            film.tex.0 = Some(gfx.video_frame(film.tex.0, im));
             film.applied = Some(index);
         }
         let mut out = Vec::new();
-        if let Some(t) = film.tex {
+        if let Some(t) = film.tex.0 {
             let full = Rect::new(0, 0, size.0, size.1);
             let (w, h) = gfx.tex_size(t);
             let dst = super::script_video::cover(size, (w as i32, h as i32));
